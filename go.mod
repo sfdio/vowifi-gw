@@ -8,6 +8,7 @@ require (
 	github.com/1239t/swu-go v0.0.1
 	github.com/ebfe/scard v0.0.0-20241214075232-7af069cabc25
 	github.com/emiago/sipgo v1.5.0
+	github.com/gobwas/ws v1.3.2
 	github.com/google/uuid v1.6.0
 	github.com/icholy/digest v1.1.0
 	github.com/warthog618/sms v0.3.0
@@ -23,7 +24,6 @@ require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gobwas/pool v0.2.1 // indirect
-	github.com/gobwas/ws v1.3.2 // indirect
 	github.com/google/btree v1.1.2 // indirect
 	github.com/iniwex5/netlink v1.3.3 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
