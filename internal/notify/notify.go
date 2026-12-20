@@ -247,6 +247,32 @@ func (n *Notifier) Send(e Event) error {
 	if !n.Enabled() {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tx, err := n.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := n.EnqueueTx(ctx, tx, e); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	n.Kick()
+	return nil
+}
+
+// EnqueueTx queues e for every configured channel inside tx, the caller's
+// transaction that also stores what e is about (the SMS row), so both commit
+// or neither does. It is idempotent per (channel, key). Call Kick after the
+// commit to deliver at once. tx must belong to the database the Notifier
+// was created on.
+func (n *Notifier) EnqueueTx(ctx context.Context, tx *sql.Tx, e Event) error {
+	if !n.Enabled() {
+		return nil
+	}
 	now := n.now()
 	if e.At == "" {
 		e.At = now.UTC().Format(time.RFC3339)
@@ -254,20 +280,24 @@ func (n *Notifier) Send(e Event) error {
 	if e.Key == "" {
 		e.Key = "rand:" + uuid.NewString()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	for _, channel := range n.channels() {
 		payload, err := json.Marshal(ApplyPrivacy(e, n.privacy(channel)))
 		if err != nil {
 			return err
 		}
-		if _, err := n.db.ExecContext(ctx, `INSERT INTO notify_outbox (channel, event_key, event_type, sim, payload, next_attempt_at, deadline_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (channel, event_key) DO NOTHING`,
+		if _, err := tx.ExecContext(ctx, `INSERT INTO notify_outbox (channel, event_key, event_type, sim, payload, next_attempt_at, deadline_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (channel, event_key) DO NOTHING`,
 			channel, e.Key, e.Type, e.SIM, string(payload), now.UnixMilli(), now.Add(n.cfg.Retry.MaxAge).UnixMilli(), now.UnixMilli(), now.UnixMilli()); err != nil {
 			return fmt.Errorf("notify: queue %s: %w", channel, err)
 		}
 	}
-	n.kick()
 	return nil
+}
+
+// Kick wakes the delivery worker (after committing EnqueueTx rows).
+func (n *Notifier) Kick() {
+	if n.Enabled() {
+		n.kick()
+	}
 }
 
 func (n *Notifier) kick() {

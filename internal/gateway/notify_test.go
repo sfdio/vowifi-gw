@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -80,6 +81,91 @@ func TestNotificationsGoThroughOutboxOnce(t *testing.T) {
 		contents[e.Type+":"+e.Content] = true
 	}
 	if !contents["sms:hi"] || !contents["sms:hello world"] || !contents["call:"] {
+		t.Fatalf("deliveries %+v", got)
+	}
+}
+
+// TestSMSAndOutboxCommitTogether: the outbox row exists as soon as StoreSMS
+// returns (before the RP-ACK), survives a restart with the worker down, and
+// a message stored by an older version without its outbox row is queued
+// when the network retransmits it.
+func TestSMSAndOutboxCommitTogether(t *testing.T) {
+	var mu sync.Mutex
+	var got []notify.Event
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e notify.Event
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		mu.Lock()
+		got = append(got, e)
+		mu.Unlock()
+	}))
+	defer hook.Close()
+	path := filepath.Join(t.TempDir(), "gw.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config.Notify{Webhook: &config.Webhook{URL: hook.URL}}
+	n, err := notify.New(cfg, st.DB(), log, notify.Options{Poll: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Close() // worker down: nothing is delivered before the "crash"
+	engine := &fakeEngine{}
+	s := NewSession(config.SIM{ID: "sim1"}, Deps{Store: st, Notify: n, Log: log, Factory: func(h mobilecore.Host) Engine { engine.host = h; return engine }})
+	if err := engine.host.StoreSMS(`{"type":"sms","message_id":"m1","sender":"+15550100001","content":"hi","at":"2026-01-02T03:04:05Z"}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []string{partEvent("q1", 8, 6, 2, 1, "a"), partEvent("q2", 8, 6, 2, 2, "b")} {
+		if err := engine.host.StoreSMS(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var rows int
+	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM notify_outbox WHERE status='pending'`).Scan(&rows)
+	if rows != 2 {
+		t.Fatalf("outbox rows after StoreSMS returned: %d, want 2", rows)
+	}
+	// A message an older version stored without queuing its notification.
+	if _, err := st.SaveSMS(context.Background(), store.SMS{SIM: "sim1", MessageID: "legacy", Direction: "in", Peer: "+15550100003", Content: "lost"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.host.StoreSMS(`{"type":"sms","message_id":"legacy","sender":"+15550100003","content":"lost","at":"2026-01-02T03:04:06Z"}`); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	_ = st.Close()
+
+	// "Restart": the pending rows are delivered once.
+	st, err = store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	n2, err := notify.New(cfg, st.DB(), log, notify.Options{Poll: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n2.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		c := len(got)
+		mu.Unlock()
+		if c >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	contents := map[string]int{}
+	for _, e := range got {
+		contents[e.Content]++
+	}
+	if len(got) != 3 || contents["hi"] != 1 || contents["ab"] != 1 || contents["lost"] != 1 {
 		t.Fatalf("deliveries %+v", got)
 	}
 }

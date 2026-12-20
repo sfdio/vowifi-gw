@@ -19,7 +19,7 @@ func part(bits, ref, total, seq int, content string) SMSPart {
 // save stores p and returns the single message it produced (nil if none).
 func save(t *testing.T, s *Store, p SMSPart, now time.Time) (*SMS, bool) {
 	t.Helper()
-	res, err := s.SaveSMSPart(context.Background(), p, now)
+	res, err := s.SaveSMSPart(context.Background(), p, now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestConcatReferenceReuseWhileOpenDoesNotMerge(t *testing.T) {
 	b1, b2 := part(8, 5, 2, 1, "B-one "), part(8, 5, 2, 2, "B-two")
 	b1.MessageID, b2.MessageID = "b1", "b2"
 	b1.At, b2.At = "2026-01-02T03:10:00Z", "2026-01-02T03:10:00Z"
-	res, err := s.SaveSMSPart(context.Background(), b1, now)
+	res, err := s.SaveSMSPart(context.Background(), b1, now, nil)
 	if err != nil || !res.Inserted || len(res.Messages) != 1 || res.Messages[0].Content != IncompleteMarker+"A-one "+MissingPartMarker {
 		t.Fatalf("old message not closed: %+v %v", res, err)
 	}
@@ -106,7 +106,7 @@ func TestConcatReferenceReuseWhileOpenDoesNotMerge(t *testing.T) {
 	save(t, s, c2, now)
 	d1 := part(8, 6, 2, 1, "D-one ")
 	d1.MessageID, d1.At = "d1", "2026-01-02T05:30:00Z"
-	res, err = s.SaveSMSPart(context.Background(), d1, now)
+	res, err = s.SaveSMSPart(context.Background(), d1, now, nil)
 	if err != nil || len(res.Messages) != 1 || !strings.Contains(res.Messages[0].Content, "C-two") || strings.Contains(res.Messages[0].Content, "D-one") {
 		t.Fatalf("spread check: %+v %v", res, err)
 	}
@@ -194,7 +194,7 @@ func TestConcat8And16BitReferencesAreDistinct(t *testing.T) {
 		t.Fatal("merged across senders")
 	}
 	for _, bad := range []SMSPart{{SIM: "sim1", MessageID: "bad", Total: 2, Seq: 3}, {SIM: "sim1", MessageID: "bad0", Total: 2, Seq: 0}, {SIM: "sim1", MessageID: "badt", Total: 0, Seq: 0}} {
-		if _, err := s.SaveSMSPart(ctx, bad, now); err != ErrInvalidPart {
+		if _, err := s.SaveSMSPart(ctx, bad, now, nil); err != ErrInvalidPart {
 			t.Fatalf("invalid metadata %+v err=%v", bad, err)
 		}
 	}
@@ -221,14 +221,14 @@ func TestConcatTimeoutStoresIncompleteAndSurvivesRestart(t *testing.T) {
 	if n, _ := s.OpenSMSParts(ctx, "sim1"); n != 2 {
 		t.Fatalf("open parts after restart %d", n)
 	}
-	if out, err := s.ExpireSMSParts(ctx, "sim1", start.Add(23*time.Hour), 24*time.Hour); err != nil || len(out) != 0 {
+	if out, err := s.ExpireSMSParts(ctx, "sim1", start.Add(23*time.Hour), 24*time.Hour, nil); err != nil || len(out) != 0 {
 		t.Fatalf("expired early: %+v %v", out, err)
 	}
 	// Seq 2 arrives after restart; still incomplete.
 	if c, _ := save(t, s, part(16, 300, 4, 2, "P2"), start.Add(time.Hour)); c != nil {
 		t.Fatalf("%+v", c)
 	}
-	out, err := s.ExpireSMSParts(ctx, "sim1", start.Add(24*time.Hour), 24*time.Hour)
+	out, err := s.ExpireSMSParts(ctx, "sim1", start.Add(24*time.Hour), 24*time.Hour, nil)
 	if err != nil || len(out) != 1 {
 		t.Fatalf("expire: %+v %v", out, err)
 	}
@@ -236,7 +236,7 @@ func TestConcatTimeoutStoresIncompleteAndSurvivesRestart(t *testing.T) {
 	if out[0].Content != want || !strings.HasPrefix(out[0].MessageID, "concat-") {
 		t.Fatalf("incomplete message %+v, want %q", out[0], want)
 	}
-	if again, _ := s.ExpireSMSParts(ctx, "sim1", start.Add(25*time.Hour), 24*time.Hour); len(again) != 0 {
+	if again, _ := s.ExpireSMSParts(ctx, "sim1", start.Add(25*time.Hour), 24*time.Hour, nil); len(again) != 0 {
 		t.Fatal("expired twice")
 	}
 	// The missing part arriving after the sweep completes the stored
@@ -258,7 +258,7 @@ func TestConcatTimeoutStoresIncompleteAndSurvivesRestart(t *testing.T) {
 		t.Fatalf("late retransmission: %+v", c)
 	}
 	// Finished parts are purged after the retention window.
-	if _, err := s.ExpireSMSParts(ctx, "sim1", start.Add(9*24*time.Hour), 24*time.Hour); err != nil {
+	if _, err := s.ExpireSMSParts(ctx, "sim1", start.Add(9*24*time.Hour), 24*time.Hour, nil); err != nil {
 		t.Fatal(err)
 	}
 	var rows int
@@ -293,5 +293,59 @@ INSERT INTO sms_parts (sim, sender, ref_bits, ref, total, seq, message_id, conte
 	p2.Sender = "15550100001"
 	if c, _ := save(t, s, p2, time.Unix(0, 0)); c == nil || c.Content != "old part" {
 		t.Fatalf("migrated part not joined: %+v", c)
+	}
+}
+
+func TestOutboxHookIsPartOfTheTransaction(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0)
+	fail := func(context.Context, *sql.Tx, SMS) error { return fmt.Errorf("outbox unavailable") }
+	var queued []string
+	ok := func(_ context.Context, tx *sql.Tx, m SMS) error {
+		queued = append(queued, m.MessageID)
+		_, err := tx.Exec(`SELECT 1`)
+		return err
+	}
+	// Single SMS: a failed enqueue rolls the message back (no RP-ACK; the
+	// network retransmits).
+	m := SMS{SIM: "sim1", MessageID: "m1", Peer: "+15550100001", Content: "hi"}
+	if _, err := s.SaveInboundSMS(ctx, m, fail); err == nil {
+		t.Fatal("enqueue failure ignored")
+	}
+	if list, _ := s.ListSMS(ctx, "", 0); len(list) != 0 {
+		t.Fatalf("message committed without its notification: %+v", list)
+	}
+	if inserted, err := s.SaveInboundSMS(ctx, m, ok); err != nil || !inserted {
+		t.Fatal(err)
+	}
+	// A retransmission re-runs the (idempotent) enqueue.
+	if inserted, err := s.SaveInboundSMS(ctx, m, ok); err != nil || inserted || len(queued) != 2 {
+		t.Fatalf("retransmission: %v %v %v", inserted, err, queued)
+	}
+
+	// Multipart: the completing part rolls back with its message.
+	save(t, s, part(8, 50, 2, 1, "a"), now)
+	if _, err := s.SaveSMSPart(ctx, part(8, 50, 2, 2, "b"), now, fail); err == nil {
+		t.Fatal("enqueue failure ignored")
+	}
+	if n, _ := s.OpenSMSParts(ctx, "sim1"); n != 1 {
+		t.Fatalf("completing part committed without notification (open parts %d)", n)
+	}
+	res, err := s.SaveSMSPart(ctx, part(8, 50, 2, 2, "b"), now, ok)
+	if err != nil || len(res.Messages) != 1 || queued[2] != res.Messages[0].MessageID {
+		t.Fatalf("retransmitted part: %+v %v %v", res, err, queued)
+	}
+
+	// Timeout sweep: same rule.
+	save(t, s, part(8, 51, 2, 1, "c"), now)
+	if _, err := s.ExpireSMSParts(ctx, "sim1", now.Add(48*time.Hour), time.Hour, fail); err == nil {
+		t.Fatal("enqueue failure ignored by sweep")
+	}
+	if n, _ := s.OpenSMSParts(ctx, "sim1"); n != 1 {
+		t.Fatal("sweep committed without notification")
+	}
+	if out, err := s.ExpireSMSParts(ctx, "sim1", now.Add(48*time.Hour), time.Hour, ok); err != nil || len(out) != 1 {
+		t.Fatalf("sweep retry: %+v %v", out, err)
 	}
 }

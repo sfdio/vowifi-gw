@@ -125,6 +125,36 @@ func (s *Store) SaveSMS(ctx context.Context, m SMS) (inserted bool, err error) {
 	return n == 1, nil
 }
 
+// SaveInboundSMS stores a received message and runs hook (the notification
+// outbox insert) in the same transaction. hook also runs when the message
+// is a duplicate: its outbox insert is idempotent, and this re-queues a
+// notification lost by an earlier crash between storing and queuing.
+// The caller acknowledges the SMS to the network only after a nil return.
+func (s *Store) SaveInboundSMS(ctx context.Context, m SMS, hook OutboxHook) (inserted bool, err error) {
+	if m.MessageID == "" {
+		return false, ErrEmptyMessageID
+	}
+	if m.At == "" {
+		m.At = time.Now().UTC().Format(time.RFC3339)
+	}
+	m.Direction = "in"
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `INSERT INTO sms (sim, message_id, direction, peer, content, at, state) VALUES (?,?,?,?,?,?,?) ON CONFLICT (sim, direction, message_id) DO NOTHING`,
+		m.SIM, m.MessageID, m.Direction, m.Peer, m.Content, m.At, m.State)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	if err := runHook(ctx, tx, hook, []SMS{m}); err != nil {
+		return false, err
+	}
+	return n == 1, tx.Commit()
+}
+
 // ListSMS returns newest first.
 func (s *Store) ListSMS(ctx context.Context, sim string, limit int) ([]SMS, error) {
 	if limit <= 0 || limit > 1000 {

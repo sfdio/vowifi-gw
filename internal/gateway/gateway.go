@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -258,7 +259,7 @@ func (s *Session) StoreSMS(eventJSON string) error {
 				part.Alphabet, part.Payload = event.ConcatAlphabet, raw
 			}
 		}
-		res, err := s.store.SaveSMSPart(ctx, part, s.now())
+		res, err := s.store.SaveSMSPart(ctx, part, s.now(), s.outboxHook)
 		switch {
 		case errors.Is(err, store.ErrInvalidPart):
 			// Never withhold the acknowledgement for a malformed header:
@@ -272,45 +273,40 @@ func (s *Session) StoreSMS(eventJSON string) error {
 				s.log.Info("SMS part stored", "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
 			}
 			for _, m := range res.Messages {
-				s.smsStored(m)
+				s.log.Info("SMS stored", "message_id", m.MessageID, "revision", m.Revision)
 			}
+			s.notify.Kick()
 			return nil
 		}
 	}
-	inserted, err := s.store.SaveSMS(ctx, store.SMS{SIM: s.ID, MessageID: event.MessageID, Direction: "in", Peer: event.Sender, Content: event.Content, At: event.At})
+	// The SMS row and its outbox rows commit in one transaction; the core
+	// sends the RP-ACK only after this returns nil, so a crash before the
+	// commit means a network retransmission, never a stored-but-unnotified
+	// message. A retransmission re-runs the idempotent outbox insert.
+	inserted, err := s.store.SaveInboundSMS(ctx, store.SMS{SIM: s.ID, MessageID: event.MessageID, Peer: event.Sender, Content: event.Content, At: event.At}, s.outboxHook)
 	if err != nil {
 		return err
 	}
-	m := store.SMS{SIM: s.ID, MessageID: event.MessageID, Peer: event.Sender, Content: event.Content, At: event.At}
 	if inserted {
-		s.log.Info("SMS stored", "message_id", m.MessageID)
+		s.log.Info("SMS stored", "message_id", event.MessageID)
 	}
-	// Queue the notification on retransmissions too: the outbox dedupes by
-	// message id, and a failed enqueue withholds the RP-ACK so the network's
-	// retransmission tries again.
-	if err := s.notifySMS(m); err != nil {
-		return fmt.Errorf("SMS stored but notification not queued: %w", err)
-	}
+	s.notify.Kick()
 	return nil
 }
 
-// smsStored logs and notifies one newly reassembled or expired multipart
-// message.
-func (s *Session) smsStored(m store.SMS) {
-	s.log.Info("SMS stored", "message_id", m.MessageID)
-	if err := s.notifySMS(m); err != nil {
-		s.log.Error("SMS notification not queued", "message_id", m.MessageID, "error", err)
-	}
+// outboxHook queues the notification of m in the transaction storing m.
+func (s *Session) outboxHook(ctx context.Context, tx *sql.Tx, m store.SMS) error {
+	return s.notify.EnqueueTx(ctx, tx, s.smsNotification(m))
 }
 
-func (s *Session) notifySMS(m store.SMS) error {
+func (s *Session) smsNotification(m store.SMS) notify.Event {
 	key := "sms:" + s.ID + ":" + m.MessageID
 	if m.Revision > 0 {
 		// A late part completed / extended a message already notified
 		// incomplete: notify the new text once per revision.
 		key += fmt.Sprintf(":r%d", m.Revision)
 	}
-	return s.notify.Send(notify.Event{Key: key, Type: "sms", SIM: s.ID, Peer: m.Peer, Content: m.Content, At: m.At})
+	return notify.Event{Key: key, Type: "sms", SIM: s.ID, Peer: m.Peer, Content: m.Content, At: m.At}
 }
 
 func (s *Session) now() time.Time {
@@ -335,14 +331,16 @@ func (s *Session) concatSweeper() {
 	defer ticker.Stop()
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		expired, err := s.store.ExpireSMSParts(ctx, s.ID, s.now(), s.concatTimeout)
+		expired, err := s.store.ExpireSMSParts(ctx, s.ID, s.now(), s.concatTimeout, s.outboxHook)
 		cancel()
 		if err != nil {
 			s.log.Warn("expiring SMS parts failed", "error", err)
 		}
 		for _, m := range expired {
 			s.log.Warn("multipart SMS stored incomplete after timeout", "message_id", m.MessageID)
-			s.smsStored(m)
+		}
+		if len(expired) > 0 {
+			s.notify.Kick()
 		}
 		select {
 		case <-s.done:

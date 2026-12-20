@@ -238,7 +238,12 @@ type PartResult struct {
 // reference bits, reference, total, sequence), in one transaction with any
 // message it completes. A retransmitted part (same message_id) or a second
 // copy of an open sequence number with identical text is ignored.
-func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time) (PartResult, error) {
+//
+// hook (may be nil) runs inside the same transaction for every message in
+// the result, so the message and its notification outbox rows commit
+// together: a crash leaves both or neither, and the caller acknowledges the
+// part to the network only after this returns nil.
+func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook OutboxHook) (PartResult, error) {
 	var res PartResult
 	if p.MessageID == "" {
 		return res, ErrEmptyMessageID
@@ -300,6 +305,9 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time) (Part
 		} else if ok {
 			res.Inserted = true
 			res.Messages = append(res.Messages, *m)
+			if err := runHook(ctx, tx, hook, res.Messages); err != nil {
+				return PartResult{}, err
+			}
 			return res, tx.Commit()
 		}
 	}
@@ -317,7 +325,26 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time) (Part
 		}
 		res.Messages = append(res.Messages, *m)
 	}
+	if err := runHook(ctx, tx, hook, res.Messages); err != nil {
+		return PartResult{}, err
+	}
 	return res, tx.Commit()
+}
+
+// OutboxHook queues the notification of m inside the transaction that
+// stores m.
+type OutboxHook func(ctx context.Context, tx *sql.Tx, m SMS) error
+
+func runHook(ctx context.Context, tx *sql.Tx, hook OutboxHook, msgs []SMS) error {
+	if hook == nil {
+		return nil
+	}
+	for _, m := range msgs {
+		if err := hook(ctx, tx, m); err != nil {
+			return fmt.Errorf("store: queue notification: %w", err)
+		}
+	}
+	return nil
 }
 
 func langOrNone(p SMSPart, locking bool) int {
@@ -511,7 +538,8 @@ func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []sto
 // before now-timeout as an SMS marked IncompleteMarker (gaps shown as
 // MissingPartMarker) and returns those rows for notification. It also drops
 // parts of finished messages older than the duplicate-detection window.
-func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, timeout time.Duration) ([]SMS, error) {
+// hook runs in the same transaction for each of them (see SaveSMSPart).
+func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, timeout time.Duration, hook OutboxHook) ([]SMS, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -551,6 +579,9 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 		out = append(out, *m)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_parts WHERE sim=? AND assembled_id<>'' AND received_at < ?`, sim, now.Add(-assembledPartRetention).UnixMilli()); err != nil {
+		return nil, err
+	}
+	if err := runHook(ctx, tx, hook, out); err != nil {
 		return nil, err
 	}
 	return out, tx.Commit()
