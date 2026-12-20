@@ -243,9 +243,14 @@ func TestSMSMultipartMetadataAndIdempotentPartIdentity(t *testing.T) {
 	if events[0]["sim_id"] == events[3]["sim_id"] || events[0]["message_id"] == events[3]["message_id"] {
 		t.Fatal("multipart identity crossed SIM boundary")
 	}
+	// A malformed header (sequence > total) must not withhold the RP-ACK
+	// forever: the text is kept as a standalone message.
 	message.ConcatSequence = 3
-	if err := engine.storeIncomingSMSMessage(context.Background(), card, message); err == nil || len(events) != 4 {
-		t.Fatal("invalid fragment acknowledged/persisted")
+	if err := engine.storeIncomingSMSMessage(context.Background(), card, message); err != nil || len(events) != 5 {
+		t.Fatalf("invalid fragment not stored as standalone: %v", err)
+	}
+	if _, ok := events[4]["concat_total"]; ok || events[4]["content"] != "same text" {
+		t.Fatalf("invalid fragment kept concat metadata: %+v", events[4])
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -843,6 +844,8 @@ func decodeIncomingSMS(tpdu []byte) (imscore.InboundSMS, bool, error) {
 		decoded.ConcatTotal = message.Concat.Total
 		decoded.ConcatSequence = message.Concat.Sequence
 		decoded.ConcatReferenceBits = message.Concat.ReferenceBits
+		decoded.ConcatAlphabet, decoded.ConcatPayload = message.Concat.Alphabet, message.Concat.Payload
+		decoded.ConcatLockingShift, decoded.ConcatSingleShift = message.Concat.LockingShift, message.Concat.SingleShift
 	}
 	if message.StatusCode != nil {
 		decoded.StatusCode = byte(*message.StatusCode)
@@ -865,10 +868,16 @@ func (e *Engine) storeIncomingSMSMessage(ctx context.Context, card cardConfig, m
 	at := message.Timestamp
 	identityFields := []string{card.ICCID, message.Sender, message.Content, at.UTC().Format(time.RFC3339Nano)}
 	if message.ConcatTotal != 0 || message.ConcatSequence != 0 || message.ConcatReference != 0 {
-		if message.ConcatTotal < 1 || message.ConcatTotal > 255 || message.ConcatSequence < 1 || message.ConcatSequence > message.ConcatTotal || message.ConcatReference < 0 || message.ConcatReference > 65535 {
-			return errors.New("invalid incoming SMS concatenation metadata; acknowledgement withheld")
+		if !validConcat(message) {
+			// Withholding the RP-ACK for a malformed header (sequence 0,
+			// sequence > total, total 0) makes the network retransmit the
+			// same part forever and can hold up every later SMS for this
+			// subscriber. Keep the text as a standalone message instead.
+			message.ConcatReference, message.ConcatTotal, message.ConcatSequence, message.ConcatReferenceBits = 0, 0, 0, 0
+			message.ConcatAlphabet, message.ConcatPayload = "", nil
+		} else {
+			identityFields = append(identityFields, fmt.Sprintf("%d/%d/%d", message.ConcatReference, message.ConcatTotal, message.ConcatSequence))
 		}
-		identityFields = append(identityFields, fmt.Sprintf("%d/%d/%d", message.ConcatReference, message.ConcatTotal, message.ConcatSequence))
 	}
 	// Include the SIM and service-centre timestamp, so retransmission after a
 	// reconnect or app restart keeps the same durable storage identity.
@@ -880,6 +889,12 @@ func (e *Engine) storeIncomingSMSMessage(ctx context.Context, card cardConfig, m
 		fields["concat_reference"], fields["concat_total"], fields["concat_sequence"] = message.ConcatReference, message.ConcatTotal, message.ConcatSequence
 		if message.ConcatReferenceBits != 0 {
 			fields["concat_ref_bits"] = message.ConcatReferenceBits
+		}
+		if message.ConcatAlphabet != "" {
+			fields["concat_alphabet"], fields["concat_payload"] = message.ConcatAlphabet, hex.EncodeToString(message.ConcatPayload)
+			if message.ConcatAlphabet == "gsm7" {
+				fields["concat_lock"], fields["concat_shift"] = message.ConcatLockingShift, message.ConcatSingleShift
+			}
 		}
 	}
 	event := marshalJSON(fields)
@@ -893,6 +908,17 @@ func (e *Engine) storeIncomingSMSMessage(ctx context.Context, card cardConfig, m
 	case err := <-stored:
 		return err
 	}
+}
+
+func validConcat(m imscore.InboundSMS) bool {
+	return m.ConcatTotal >= 1 && m.ConcatTotal <= 255 && m.ConcatSequence >= 1 && m.ConcatSequence <= m.ConcatTotal && m.ConcatReference >= 0 && m.ConcatReference <= 65535
+}
+
+// DecodeConcatUserData decodes the joined undecoded payloads of consecutive
+// parts of one concatenated SMS (event fields concat_alphabet,
+// concat_payload, concat_lock, concat_shift).
+func DecodeConcatUserData(alphabet string, payloads [][]byte, lockingShift, singleShift int) (string, error) {
+	return device.DecodeConcatenated(alphabet, payloads, lockingShift, singleShift)
 }
 
 func selectIMSPath(snapshot swu.SessionSnapshot, stack, override string) (net.IP, []string, error) {

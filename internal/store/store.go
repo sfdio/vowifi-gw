@@ -26,6 +26,9 @@ type SMS struct {
 	Content   string `json:"content"`
 	At        string `json:"at"`
 	State     string `json:"state,omitempty"`
+	// Revision > 0 marks a rewrite of an earlier incomplete multipart
+	// message by a late part (the number of parts it now has).
+	Revision int `json:"-"`
 }
 
 // Call is one call-log row.
@@ -83,6 +86,10 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schema + concatSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: migrate: %w", err)
+	}
+	if err := migrateConcat(context.Background(), db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: migrate sms_parts: %w", err)
 	}
 	// Messages are private: keep the database owner-only.
 	for _, suffix := range []string{"", "-wal", "-shm"} {

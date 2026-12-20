@@ -887,16 +887,40 @@ func decodeUserData(
 		if err != nil {
 			return err
 		}
-		text, err := decodeGSM7WithHeader(septets, header)
+		perPart := septets
+		if message.Concat != nil {
+			message.Concat.Alphabet, message.Concat.Payload = "gsm7", append([]byte(nil), septets...)
+			message.Concat.LockingShift, message.Concat.SingleShift = headerLanguageOrNone(header, 0x25), headerLanguageOrNone(header, 0x24)
+			// An escape whose extension character went into the next part
+			// (senders should not split it, some do): this part's own
+			// text drops it; the joined septets decode it correctly.
+			if n := len(perPart); n > 0 && perPart[n-1] == 0x1b {
+				perPart = perPart[:n-1]
+			}
+		}
+		text, err := decodeGSM7WithHeader(perPart, header)
 		message.Text = text
 		return err
 	case smsAlphabetUCS2:
 		message.Encoding = SMSEncodingUCS2PDU
 		payload := data[headerBytes:]
+		if message.Concat != nil {
+			message.Concat.Alphabet, message.Concat.Payload = "ucs2", append([]byte(nil), payload...)
+		}
 		text, ok := decodeUTF16Bytes(payload)
 		if ok {
 			message.Text = text
 			return nil
+		}
+		// A surrogate pair (emoji, rare CJK) may be split across two
+		// parts of a concatenated message. Accept the part with the lone
+		// boundary half dropped from its own text; the joined payload
+		// decodes the character.
+		if message.Concat != nil {
+			if text, ok := decodeUTF16Bytes(trimBoundarySurrogates(payload)); ok {
+				message.Text = text
+				return nil
+			}
 		}
 		// Some gateways label UTF-8 or a local 8-bit character set as UCS-2.
 		// Only accept a fallback when it is unambiguously readable text.
@@ -908,6 +932,11 @@ func decodeUserData(
 		return errors.New("UCS2 SMS has invalid UTF-16 data")
 	default:
 		payload := data[headerBytes:]
+		if message.Concat != nil && !hasApplicationPortAddressing(header) {
+			// Port-addressed binary parts stay per-part hex; their joined
+			// hex is the joined payload already.
+			message.Concat.Alphabet, message.Concat.Payload = "8bit", append([]byte(nil), payload...)
+		}
 		if text, encoding, detected := decodeTextBytes(payload, header); detected {
 			message.Text = text
 			message.Encoding = encoding
@@ -978,6 +1007,65 @@ func decodeGSM7WithHeader(septets, header []byte) (string, error) {
 	}
 	decoded, err := gsm7.Decode(septets, options...)
 	return string(decoded), err
+}
+
+func headerLanguageOrNone(header []byte, identifier byte) int {
+	if value, ok := userDataHeaderLanguage(header, identifier); ok {
+		return value
+	}
+	return -1
+}
+
+// trimBoundarySurrogates drops a leading UTF-16 low surrogate and a trailing
+// high surrogate (big-endian units): the halves of a pair split across parts.
+func trimBoundarySurrogates(payload []byte) []byte {
+	if len(payload)%2 != 0 {
+		return payload
+	}
+	if len(payload) >= 2 && payload[0] >= 0xdc && payload[0] <= 0xdf {
+		payload = payload[2:]
+	}
+	if n := len(payload); n >= 2 && payload[n-2] >= 0xd8 && payload[n-2] <= 0xdb {
+		payload = payload[:n-2]
+	}
+	return payload
+}
+
+// DecodeConcatenated decodes the joined user data of consecutive parts of a
+// concatenated SMS, as carried in SMSConcatInfo.Payload: alphabet is
+// "gsm7", "ucs2" or "8bit"; lockingShift / singleShift are -1 when absent.
+// Joining before decoding keeps escapes and surrogate pairs that straddle a
+// part boundary intact.
+func DecodeConcatenated(alphabet string, payloads [][]byte, lockingShift, singleShift int) (string, error) {
+	var joined []byte
+	for _, p := range payloads {
+		joined = append(joined, p...)
+	}
+	switch alphabet {
+	case "gsm7":
+		var header []byte
+		if lockingShift >= 0 {
+			header = append(header, 0x25, 1, byte(lockingShift))
+		}
+		if singleShift >= 0 {
+			header = append(header, 0x24, 1, byte(singleShift))
+		}
+		return decodeGSM7WithHeader(joined, header)
+	case "ucs2":
+		if text, ok := decodeUTF16Bytes(joined); ok {
+			return text, nil
+		}
+		if text, _, ok := decodeTextBytes(joined, nil); ok {
+			return text, nil
+		}
+		return "", errors.New("concatenated UCS2 SMS has invalid UTF-16 data")
+	case "8bit":
+		if text, _, ok := decodeTextBytes(joined, nil); ok {
+			return text, nil
+		}
+		return strings.ToUpper(hex.EncodeToString(joined)), nil
+	}
+	return "", fmt.Errorf("unknown SMS alphabet %q", alphabet)
 }
 
 func userDataHeaderLanguage(header []byte, identifier byte) (int, bool) {

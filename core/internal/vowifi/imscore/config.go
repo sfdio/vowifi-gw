@@ -105,6 +105,12 @@ type InboundSMS struct {
 	ConcatSequence  int
 	// ConcatReferenceBits is 8 or 16 (UDH IEI 0x00 / 0x08); 0 if unknown.
 	ConcatReferenceBits int
+	// ConcatAlphabet / ConcatPayload are the part's undecoded user data
+	// (see device.SMSConcatInfo); the gateway decodes the joined payloads.
+	ConcatAlphabet     string
+	ConcatPayload      []byte
+	ConcatLockingShift int
+	ConcatSingleShift  int
 }
 
 // SIPResponder sends a fully-formed UAS response through the serialized

@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -140,6 +141,7 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 		s.deviceCheck = func(t config.Transport) error { return DeviceAvailable(t, openTransport) }
 	}
 	s.kick = make(chan struct{}, 1)
+	store.SetConcatDecoder(mobilecore.DecodeConcatUserData)
 	if s.concatTimeout <= 0 {
 		s.concatTimeout = config.DefaultConcatTimeout
 	}
@@ -221,6 +223,18 @@ type smsEvent struct {
 	ConcatTotal     int `json:"concat_total"`
 	ConcatSequence  int `json:"concat_sequence"`
 	ConcatRefBits   int `json:"concat_ref_bits"`
+	// The part's undecoded user data (hex), joined before decoding.
+	ConcatAlphabet string `json:"concat_alphabet"`
+	ConcatPayload  string `json:"concat_payload"`
+	ConcatLock     *int   `json:"concat_lock"`
+	ConcatShift    *int   `json:"concat_shift"`
+}
+
+func langOrNone(v *int) int {
+	if v == nil {
+		return -1
+	}
+	return *v
 }
 
 // StoreSMS durably and idempotently stores an inbound SMS before returning.
@@ -237,17 +251,31 @@ func (s *Session) StoreSMS(eventJSON string) error {
 	if event.ConcatTotal > 1 {
 		// Store the part durably (the core RP-ACKs it once we return) and
 		// notify only the reassembled message.
-		complete, inserted, err := s.store.SaveSMSPart(ctx, store.SMSPart{SIM: s.ID, MessageID: event.MessageID, Sender: event.Sender, Content: event.Content, At: event.At, RefBits: event.ConcatRefBits, Ref: event.ConcatReference, Total: event.ConcatTotal, Seq: event.ConcatSequence}, s.now())
-		if err != nil {
+		part := store.SMSPart{SIM: s.ID, MessageID: event.MessageID, Sender: event.Sender, Content: event.Content, At: event.At, RefBits: event.ConcatRefBits, Ref: event.ConcatReference, Total: event.ConcatTotal, Seq: event.ConcatSequence,
+			LockingShift: langOrNone(event.ConcatLock), SingleShift: langOrNone(event.ConcatShift)}
+		if event.ConcatAlphabet != "" {
+			if raw, err := hex.DecodeString(event.ConcatPayload); err == nil {
+				part.Alphabet, part.Payload = event.ConcatAlphabet, raw
+			}
+		}
+		res, err := s.store.SaveSMSPart(ctx, part, s.now())
+		switch {
+		case errors.Is(err, store.ErrInvalidPart):
+			// Never withhold the acknowledgement for a malformed header:
+			// the network would retransmit the part forever. Keep its text
+			// as a standalone message.
+			s.log.Warn("SMS part with invalid concatenation header stored as a standalone message", "message_id", event.MessageID)
+		case err != nil:
 			return err
+		default:
+			if res.Inserted {
+				s.log.Info("SMS part stored", "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
+			}
+			for _, m := range res.Messages {
+				s.smsStored(m)
+			}
+			return nil
 		}
-		if inserted {
-			s.log.Info("SMS part stored", "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
-		}
-		if complete != nil {
-			s.smsStored(*complete)
-		}
-		return nil
 	}
 	inserted, err := s.store.SaveSMS(ctx, store.SMS{SIM: s.ID, MessageID: event.MessageID, Direction: "in", Peer: event.Sender, Content: event.Content, At: event.At})
 	if err != nil {
@@ -276,7 +304,13 @@ func (s *Session) smsStored(m store.SMS) {
 }
 
 func (s *Session) notifySMS(m store.SMS) error {
-	return s.notify.Send(notify.Event{Key: "sms:" + s.ID + ":" + m.MessageID, Type: "sms", SIM: s.ID, Peer: m.Peer, Content: m.Content, At: m.At})
+	key := "sms:" + s.ID + ":" + m.MessageID
+	if m.Revision > 0 {
+		// A late part completed / extended a message already notified
+		// incomplete: notify the new text once per revision.
+		key += fmt.Sprintf(":r%d", m.Revision)
+	}
+	return s.notify.Send(notify.Event{Key: key, Type: "sms", SIM: s.ID, Peer: m.Peer, Content: m.Content, At: m.At})
 }
 
 func (s *Session) now() time.Time {

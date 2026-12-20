@@ -48,9 +48,13 @@ func TestStoreSMSReassemblesMultipart(t *testing.T) {
 	if list, _ = st.ListSMS(ctx, "sim1", 0); len(list) != 2 {
 		t.Fatalf("messages %+v", list)
 	}
-	// Bad metadata withholds the acknowledgement (error to the core).
-	if err := engine.host.StoreSMS(partEvent("d", 8, 1, 2, 3, "x")); err == nil {
-		t.Fatal("invalid part accepted")
+	// Bad metadata never withholds the acknowledgement (the network would
+	// retransmit forever): the text is kept as a standalone message.
+	if err := engine.host.StoreSMS(partEvent("d", 8, 1, 2, 3, "x")); err != nil {
+		t.Fatalf("invalid part rejected: %v", err)
+	}
+	if list, _ = st.ListSMS(ctx, "sim1", 0); len(list) != 3 || list[0].Content != "x" && list[1].Content != "x" && list[2].Content != "x" {
+		t.Fatalf("messages %+v", list)
 	}
 }
 
@@ -85,4 +89,23 @@ func TestConcatSweeperStoresIncompleteAfterTimeout(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("sweeper never stored the incomplete message")
+}
+
+func TestStoreSMSJoinsRawPayloadAcrossParts(t *testing.T) {
+	_, engine, st := newTestSession(t, config.SIM{ID: "sim1", Transport: config.Transport{Type: "at", Device: "/dev/null"}})
+	// UCS-2 "Hi😀!" with the surrogate pair split between parts; the core's
+	// own per-part texts lack the emoji.
+	events := []string{
+		`{"type":"sms","message_id":"u1","sender":"+15550100001","content":"Hi","at":"2026-01-02T03:04:00Z","concat_reference":9,"concat_total":2,"concat_sequence":1,"concat_ref_bits":8,"concat_alphabet":"ucs2","concat_payload":"00480069d83d"}`,
+		`{"type":"sms","message_id":"u2","sender":"tel:+15550100001","content":"!","at":"2026-01-02T03:04:00Z","concat_reference":9,"concat_total":2,"concat_sequence":2,"concat_ref_bits":8,"concat_alphabet":"ucs2","concat_payload":"de000021"}`,
+	}
+	for _, e := range events {
+		if err := engine.host.StoreSMS(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, _ := st.ListSMS(context.Background(), "sim1", 0)
+	if len(list) != 1 || list[0].Content != "Hi\U0001F600!" {
+		t.Fatalf("messages %+v", list)
+	}
 }

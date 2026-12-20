@@ -52,6 +52,17 @@ type SMSConcatInfo struct {
 	// ReferenceBits is 8 (IEI 0x00) or 16 (IEI 0x08): the two reference
 	// spaces are distinct, so reassembly keys on both.
 	ReferenceBits int `json:"reference_bits,omitempty"`
+	// Alphabet ("gsm7", "ucs2" or "8bit") and Payload carry this part's user
+	// data without its header, undecoded: GSM-7 as unpacked septets (one per
+	// byte, fill bits already removed), UCS-2 and 8-bit as raw octets. The
+	// receiver joins payloads before decoding, so a GSM-7 escape or a UTF-16
+	// surrogate pair split across a part boundary decodes correctly.
+	Alphabet string `json:"alphabet,omitempty"`
+	Payload  []byte `json:"-"`
+	// LockingShift / SingleShift are the national language table ids from
+	// the part's header (IEI 0x25 / 0x24), -1 when absent (GSM-7 only).
+	LockingShift int `json:"-"`
+	SingleShift  int `json:"-"`
 }
 
 // SMSSubmitTPDU is one modem-independent SMS-SUBMIT transfer unit. TPDU does
