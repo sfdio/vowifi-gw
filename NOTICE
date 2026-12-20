@@ -27,9 +27,13 @@ depends on the following third-party work, each under its own license:
 4. Carrier profile data (core/internal/vowifi/carrier/data) — MIT, see
    core/internal/vowifi/carrier/data/LICENSE and UPSTREAM.md.
 
-5. Go module dependencies (sipgo, gVisor, modernc.org/sqlite, go.bug.st/serial,
-   ebfe/scard, etc.) are resolved via go.mod/go.sum and keep their upstream
-   licenses.
+5. Go module dependencies are resolved via go.mod/go.sum and keep their
+   upstream licenses, notably: emiago/sipgo (BSD-2-Clause), gVisor
+   (Apache-2.0), modernc.org/sqlite (BSD-3-Clause), github.com/ebfe/scard
+   (BSD-2-Clause, only with -tags pcsc; links libpcsclite), gobwas/ws (MIT),
+   golang.org/x/* (BSD-3-Clause), go.yaml.in/yaml/v3 (MIT/Apache-2.0).
+
+6. chenpinetree/SimCallHub (MIT) was reviewed; no code from it is included.
 
 No code from GPL-licensed projects (e.g. gsm-sip-bridge, mdd-sim-gateway) or
 from projects with restrictive/proprietary licenses was copied into this tree.
