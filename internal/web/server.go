@@ -1,0 +1,361 @@
+// Package web serves the vowifid panel (embedded static page) and JSON API.
+package web
+
+import (
+	"context"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
+
+	"github.com/sfdio/vowifi-gw/internal/config"
+	"github.com/sfdio/vowifi-gw/internal/store"
+)
+
+//go:embed static
+var staticFiles embed.FS
+
+// PCMFrameBytes is one 20 ms frame of 8 kHz mono s16le.
+const PCMFrameBytes = 320
+
+// SIM is what the server needs from a gateway session.
+type SIM interface {
+	Status() json.RawMessage
+	Start() error
+	Stop() error
+	CallAction(action, peer, digit string) (json.RawMessage, error)
+	SendSMS(ctx context.Context, to, text string) (json.RawMessage, error)
+	AcquireAudio() (func(), bool)
+	ReadPCM() []byte
+	WritePCM([]byte) error
+}
+
+// Server is the HTTP handler.
+type Server struct {
+	cfg   config.Web
+	sims  map[string]SIM
+	order []string
+	store *store.Store
+	log   *slog.Logger
+	mux   *http.ServeMux
+}
+
+// New builds the handler. order lists SIM ids in configuration order.
+func New(cfg config.Web, sims map[string]SIM, order []string, st *store.Store, log *slog.Logger) *Server {
+	s := &Server{cfg: cfg, sims: sims, order: order, store: st, log: log, mux: http.NewServeMux()}
+	static, _ := fs.Sub(staticFiles, "static")
+	s.mux.Handle("GET /", http.FileServerFS(static))
+	s.mux.HandleFunc("GET /api/sims", s.auth(s.handleSIMs))
+	s.mux.HandleFunc("GET /api/status", s.auth(s.handleStatus))
+	s.mux.HandleFunc("POST /api/start", s.auth(s.handleStartStop(true)))
+	s.mux.HandleFunc("POST /api/stop", s.auth(s.handleStartStop(false)))
+	s.mux.HandleFunc("GET /api/sms", s.auth(s.handleListSMS))
+	s.mux.HandleFunc("POST /api/sms", s.auth(s.handleSendSMS))
+	s.mux.HandleFunc("GET /api/calls", s.auth(s.handleListCalls))
+	s.mux.HandleFunc("POST /api/call", s.auth(s.handleCall))
+	s.mux.HandleFunc("GET /api/audio", s.auth(s.handleAudio))
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	s.mux.ServeHTTP(w, r)
+}
+
+// auth accepts a bearer token (header, or ?token= for WebSocket) or HTTP
+// Basic credentials. With neither configured (loopback only, enforced by
+// config validation) requests pass.
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.authorized(r) {
+			next(w, r)
+			return
+		}
+		if s.cfg.Username != "" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="vowifid", charset="UTF-8"`)
+		}
+		writeError(w, http.StatusUnauthorized, errors.New("unauthorized"))
+	}
+}
+
+func equal(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
+func (s *Server) authorized(r *http.Request) bool {
+	if s.cfg.Token == "" && s.cfg.Username == "" {
+		return true
+	}
+	if s.cfg.Token != "" {
+		if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && equal(bearer, s.cfg.Token) {
+			return true
+		}
+		if q := r.URL.Query().Get("token"); q != "" && equal(q, s.cfg.Token) {
+			return true
+		}
+	}
+	if s.cfg.Username != "" {
+		if user, pass, ok := r.BasicAuth(); ok && equal(user, s.cfg.Username) && equal(pass, s.cfg.Password) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+func (s *Server) sim(r *http.Request) (string, SIM, error) {
+	id := r.URL.Query().Get("sim")
+	if id == "" && len(s.order) > 0 {
+		id = s.order[0]
+	}
+	sim, ok := s.sims[id]
+	if !ok {
+		return "", nil, errors.New("unknown sim")
+	}
+	return id, sim, nil
+}
+
+func (s *Server) handleSIMs(w http.ResponseWriter, _ *http.Request) {
+	out := make([]json.RawMessage, 0, len(s.order))
+	for _, id := range s.order {
+		out = append(out, s.sims[id].Status())
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	_, sim, err := s.sim(r)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(sim.Status())
+}
+
+func (s *Server) handleStartStop(start bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, sim, err := s.sim(r)
+		if err != nil {
+			writeError(w, http.StatusNotFound, err)
+			return
+		}
+		if start {
+			err = sim.Start()
+		} else {
+			err = sim.Stop()
+		}
+		if err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, json.RawMessage(sim.Status()))
+	}
+}
+
+func limit(r *http.Request) int {
+	n, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	return n
+}
+
+func (s *Server) handleListSMS(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListSMS(r.Context(), r.URL.Query().Get("sim"), limit(r))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListCalls(r.Context(), r.URL.Query().Get("sim"), limit(r))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func decodeBody(r *http.Request, into any) error {
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(into)
+}
+
+func (s *Server) handleSendSMS(w http.ResponseWriter, r *http.Request) {
+	_, sim, err := s.sim(r)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	var body struct {
+		To   string `json:"to"`
+		Text string `json:"text"`
+	}
+	if err := decodeBody(r, &body); err != nil || strings.TrimSpace(body.To) == "" || body.Text == "" {
+		writeError(w, http.StatusBadRequest, errors.New("to and text are required"))
+		return
+	}
+	out, err := sim.SendSMS(r.Context(), strings.TrimSpace(body.To), body.Text)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCall(w http.ResponseWriter, r *http.Request) {
+	_, sim, err := s.sim(r)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	var body struct {
+		Action string `json:"action"`
+		Peer   string `json:"peer"`
+		Digit  string `json:"digit"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	out, err := sim.CallAction(body.Action, strings.TrimSpace(body.Peer), body.Digit)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// lockedWriter serializes WebSocket frame writes from the PCM pump and the
+// control-frame handler.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// handleAudio bridges call audio over a WebSocket: binary messages in both
+// directions are 8 kHz mono s16le PCM, 320 bytes (20 ms) per frame. Only one
+// client may hold the audio bridge at a time.
+func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
+	_, sim, err := s.sim(r)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	release, ok := sim.AcquireAudio()
+	if !ok {
+		writeError(w, http.StatusConflict, errors.New("audio is in use by another client"))
+		return
+	}
+	defer release()
+	conn, _, _, err := ws.UpgradeHTTP(r, w)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	out := &lockedWriter{w: conn}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	go func() { // downlink: core -> browser
+		defer cancel()
+		for ctx.Err() == nil {
+			frame := sim.ReadPCM()
+			if frame == nil {
+				continue
+			}
+			out.mu.Lock()
+			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			err := wsutil.WriteServerMessage(conn, ws.OpBinary, frame)
+			out.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	reader := &wsutil.Reader{Source: conn, State: ws.StateServerSide}
+	control := wsutil.ControlFrameHandler(out, ws.StateServerSide)
+	var pending []byte
+	for ctx.Err() == nil {
+		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		header, err := reader.NextFrame()
+		if err != nil {
+			return
+		}
+		if header.OpCode.IsControl() {
+			if err := control(header, reader); err != nil {
+				return
+			}
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(reader, 64<<10))
+		if err != nil {
+			return
+		}
+		if header.OpCode != ws.OpBinary && header.OpCode != ws.OpContinuation {
+			continue
+		}
+		pending = append(pending, data...)
+		for len(pending) >= PCMFrameBytes {
+			// Errors (no active call yet) are expected; keep the socket.
+			_ = sim.WritePCM(append([]byte(nil), pending[:PCMFrameBytes]...))
+			pending = pending[PCMFrameBytes:]
+		}
+	}
+}
+
+// ListenAndServe runs the server until ctx ends.
+func ListenAndServe(ctx context.Context, cfg config.Web, handler http.Handler, log *slog.Logger) error {
+	srv := &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	log.Info("web panel listening", "addr", listener.Addr().String(), "tls", cfg.TLSCert != "")
+	if cfg.TLSCert != "" {
+		err = srv.ServeTLS(listener, cfg.TLSCert, cfg.TLSKey)
+	} else {
+		err = srv.Serve(listener)
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
