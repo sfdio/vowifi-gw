@@ -222,3 +222,55 @@ func TestHealthConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestWebhookDefaultsToHTTPS(t *testing.T) {
+	parse := func(hook string) (*Config, error) {
+		return Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nnotify:\n  webhook: " + hook + "\n"))
+	}
+	cfg, err := parse(`{url: "hooks.example.test/sms"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Notify.Webhook.URL; got != "https://hooks.example.test/sms" {
+		t.Fatalf("url = %q, want https default", got)
+	}
+	if !cfg.Notify.Webhook.EffectivePrivacy().BodyIncluded() {
+		t.Fatal("https webhook should include body by default")
+	}
+	for _, ok := range []string{`{url: "http://127.0.0.1:9000/x"}`, `{url: "http://localhost/x"}`, `{url: "http://[::1]/x"}`} {
+		if _, err := parse(ok); err != nil {
+			t.Errorf("%s rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{`{url: "http://192.0.2.10/x"}`, `{url: "http://hooks.example.test/x"}`, `{url: "ftp://hooks.example.test/x"}`, `{url: ""}`} {
+		if _, err := parse(bad); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+	cfg, err = parse(`{url: "http://192.0.2.10/x", allow_insecure_http: true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Notify.Webhook.EffectivePrivacy().BodyIncluded() {
+		t.Fatal("insecure remote http should hide body by default")
+	}
+}
+
+func TestWebTLSDefault(t *testing.T) {
+	cfg, err := Parse([]byte("sims: [{transport: {type: pcsc}}]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Web.TLSEnabled() || cfg.Web.TLS != "auto" {
+		t.Fatalf("tls default = %q", cfg.Web.TLS)
+	}
+	cfg, err = Parse([]byte("web: {tls: \"off\"}\nsims: [{transport: {type: pcsc}}]\n"))
+	if err != nil || cfg.Web.TLSEnabled() {
+		t.Fatalf("tls off: %v", err)
+	}
+	for _, bad := range []string{"web: {tls: maybe}\n", "web: {tls: \"off\", tls_cert: a, tls_key: b}\n"} {
+		if _, err := Parse([]byte(bad + "sims: [{transport: {type: pcsc}}]\n")); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}

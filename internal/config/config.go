@@ -156,7 +156,14 @@ type Web struct {
 	Token    string `yaml:"token"`
 	TLSCert  string `yaml:"tls_cert"`
 	TLSKey   string `yaml:"tls_key"`
+	// TLS is "auto" (default) or "off". With auto and no tls_cert/tls_key,
+	// vowifid serves HTTPS with a self-signed certificate it creates and
+	// keeps in data_dir/tls. "off" serves plain HTTP.
+	TLS string `yaml:"tls"`
 }
+
+// TLSEnabled reports whether the panel is served over HTTPS.
+func (w Web) TLSEnabled() bool { return w.TLSCert != "" || w.TLS != "off" }
 
 // Notify configures outbound notifications on incoming SMS / calls. They
 // go through a persistent outbox and are retried with exponential backoff.
@@ -226,9 +233,15 @@ type Telegram struct {
 }
 
 type Webhook struct {
+	// URL is the endpoint. A URL without a scheme gets https://. Plain
+	// http:// is accepted only for loopback hosts, or for remote hosts when
+	// AllowInsecureHTTP is set.
 	URL     string            `yaml:"url"`
 	Headers map[string]string `yaml:"headers"`
-	Privacy `yaml:",inline"`
+	// AllowInsecureHTTP permits http:// to a non-loopback host. Headers
+	// (tokens) and any included text then cross the network in clear text.
+	AllowInsecureHTTP bool `yaml:"allow_insecure_http"`
+	Privacy           `yaml:",inline"`
 }
 
 // ApplyDefaults fills unset retry and retention values.
@@ -438,6 +451,16 @@ func (c *Config) Validate() error {
 	if (c.Web.TLSCert == "") != (c.Web.TLSKey == "") {
 		return errors.New("web: tls_cert and tls_key must be set together")
 	}
+	switch c.Web.TLS {
+	case "", "auto":
+		c.Web.TLS = "auto"
+	case "off":
+		if c.Web.TLSCert != "" {
+			return errors.New("web: tls: off conflicts with tls_cert")
+		}
+	default:
+		return errors.New(`web.tls must be "auto" or "off"`)
+	}
 	c.Notify.ApplyDefaults()
 	if r := c.Notify.Retry; r.Initial < 0 || r.MaxBackoff < r.Initial || r.MaxAge < r.Initial {
 		return errors.New("notify.retry: need 0 < initial <= max_backoff and initial <= max_age")
@@ -448,8 +471,10 @@ func (c *Config) Validate() error {
 	if t := c.Notify.Telegram; t != nil && (t.BotToken == "" || t.ChatID == "") {
 		return errors.New("notify.telegram: bot_token and chat_id are required")
 	}
-	if w := c.Notify.Webhook; w != nil && !strings.HasPrefix(w.URL, "http://") && !strings.HasPrefix(w.URL, "https://") {
-		return errors.New("notify.webhook: url must be http(s)")
+	if w := c.Notify.Webhook; w != nil {
+		if err := w.normalizeURL(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -550,3 +575,28 @@ func loopback(listen string) bool {
 
 // AutoStartEnabled defaults to true.
 func (s SIM) AutoStartEnabled() bool { return s.AutoStart == nil || *s.AutoStart }
+
+// normalizeURL defaults the scheme to https and refuses plain http to a
+// remote host unless allow_insecure_http is set.
+func (w *Webhook) normalizeURL() error {
+	raw := strings.TrimSpace(w.URL)
+	if raw == "" {
+		return errors.New("notify.webhook: url is required")
+	}
+	lower := strings.ToLower(raw)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		if strings.Contains(raw, "://") {
+			return errors.New("notify.webhook: url must be https (or http to a loopback host)")
+		}
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return errors.New("notify.webhook: invalid url")
+	}
+	w.URL = raw
+	if w.PlainHTTP() && !w.AllowInsecureHTTP {
+		return errors.New("notify.webhook: plain http:// to a remote host is refused; use https://, or set allow_insecure_http: true")
+	}
+	return nil
+}
