@@ -91,6 +91,7 @@ type Engine struct {
 	generation               int64
 	retrying                 bool
 	terminal                 bool
+	errorKind                string
 	imei                     string
 	audio                    *net.UDPConn
 	audioToken               string
@@ -141,6 +142,7 @@ func (e *Engine) Start(configJSON string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	run := &runningSession{ctx: ctx, cancel: cancel, done: make(chan struct{}), config: config}
 	e.run, e.phase, e.lastError, e.generation = run, "sim", "", config.Generation
+	e.errorKind = ""
 	e.retrying, e.terminal = false, false
 	e.ikeStage, e.attempt = "", 0
 	e.ikeAuthDiagnostic, e.connectionPolicy = nil, nil
@@ -194,6 +196,9 @@ func (e *Engine) Status() string {
 	}
 	if e.lastError != "" {
 		status["error"] = e.lastError
+		if e.errorKind != "" {
+			status["error_kind"] = e.errorKind
+		}
 	}
 	var service *imscore.Service
 	run := e.run
@@ -248,6 +253,7 @@ func (e *Engine) phaseChanged(run *runningSession, phase string, err error) {
 	} else {
 		e.lastError = err.Error()
 	}
+	e.errorKind = errorKind(err)
 	e.mu.Unlock()
 	e.host.OnEvent(e.Status())
 }
@@ -279,7 +285,7 @@ func (e *Engine) serve(run *runningSession) {
 	}
 	profile, err := carrier.ResolveWithError(carrier.SIMIdentity{MCC: config.MCC, MNC: config.MNC, IMSI: config.IMSI, ICCID: config.ICCID, GID1: config.GID1, GID2: config.GID2, SPN: config.SPN})
 	if err != nil {
-		e.phaseChanged(run, "failed", err)
+		e.phaseChanged(run, "failed", ConfigError{err})
 		return
 	}
 	overrides, err := carrier.LoadOverrides([]byte(config.Overrides))
@@ -288,7 +294,7 @@ func (e *Engine) serve(run *runningSession) {
 		err = nil
 	}
 	if err != nil {
-		e.phaseChanged(run, "failed", err)
+		e.phaseChanged(run, "failed", ConfigError{err})
 		return
 	}
 	override, matched := overrides.Match(config.MCC, config.MNC)
@@ -298,7 +304,7 @@ func (e *Engine) serve(run *runningSession) {
 		err = validateReaderVoWiFiStartCapabilities(effective)
 	}
 	if err != nil {
-		e.phaseChanged(run, "failed", err)
+		e.phaseChanged(run, "failed", ConfigError{err})
 		return
 	}
 	e.mu.Lock()
@@ -416,6 +422,30 @@ func normalizeCard(card cardConfig) cardConfig {
 		card.SMSCTarget = "tel:" + card.SMSC
 	}
 	return card
+}
+
+// ConfigError marks a failure caused by the configuration (unsupported
+// carrier, invalid carrier overrides, inconsistent effective settings):
+// restarting with the same configuration fails the same way.
+type ConfigError struct{ Err error }
+
+func (c ConfigError) Error() string { return c.Err.Error() }
+func (c ConfigError) Unwrap() error { return c.Err }
+
+// errorKind classifies a failure for hosts that restart sessions on their
+// own: "config" must not be retried unchanged, "auth" (IKE peer
+// authentication) should be retried slowly, "" is an ordinary failure.
+func errorKind(err error) string {
+	var configErr ConfigError
+	switch {
+	case err == nil:
+		return ""
+	case errors.As(err, &configErr):
+		return "config"
+	case errors.Is(err, swu.ErrPeerAuthentication):
+		return "auth"
+	}
+	return ""
 }
 
 func (e *Engine) beginConnectionAttempt(run *runningSession, config engineConfig, effective *readerVoWiFiEffectiveConfig) bool {

@@ -79,7 +79,16 @@ type Session struct {
 
 	concatTimeout time.Duration
 	clock         func() time.Time
-	closeOnce     sync.Once
+
+	// unattended recovery (supervisor.go)
+	recovery       config.Recovery
+	superviseEvery time.Duration
+	deviceCheck    func(config.Transport) error
+	kick           chan struct{}
+	rec            recoveryState
+	startErr       error // last synchronous Engine.Start error
+	startErrKind   string
+	closeOnce      sync.Once
 }
 
 // Deps are shared by all sessions.
@@ -97,6 +106,12 @@ type Deps struct {
 	ConcatTimeout time.Duration
 	// Clock overrides time.Now (tests).
 	Clock func() time.Time
+	// Recovery configures unattended restarts (zero value: defaults).
+	Recovery config.Recovery
+	// SuperviseEvery is the supervisor's check interval (default 1s).
+	SuperviseEvery time.Duration
+	// DeviceCheck overrides DeviceAvailable (tests).
+	DeviceCheck func(config.Transport) error
 }
 
 // NewSession wires a SIM. The engine is created but not started.
@@ -113,6 +128,18 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 	s := &Session{ID: cfg.ID, cfg: cfg, store: deps.Store, notify: deps.Notify, log: deps.Log.With("sim", cfg.ID), calls: make(chan callJob, 64), done: make(chan struct{})}
 	s.generation.Store(1)
 	s.concatTimeout, s.clock = deps.ConcatTimeout, deps.Clock
+	s.recovery = deps.Recovery
+	s.recovery.ApplyDefaults()
+	s.superviseEvery = deps.SuperviseEvery
+	if s.superviseEvery <= 0 {
+		s.superviseEvery = time.Second
+	}
+	s.deviceCheck = deps.DeviceCheck
+	if s.deviceCheck == nil {
+		openTransport := deps.OpenTransport
+		s.deviceCheck = func(t config.Transport) error { return DeviceAvailable(t, openTransport) }
+	}
+	s.kick = make(chan struct{}, 1)
 	if s.concatTimeout <= 0 {
 		s.concatTimeout = config.DefaultConcatTimeout
 	}
@@ -123,6 +150,9 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 		s.egress = deps.Egress(cfg)
 	}
 	go s.callWorker()
+	if !s.recovery.Disabled {
+		go s.supervise()
+	}
 	if s.store != nil {
 		go s.concatSweeper()
 	}
@@ -310,6 +340,9 @@ func (s *Session) OnEvent(eventJSON string) {
 		return
 	}
 	s.observeCall(event.Call)
+	if event.Phase == "failed" || event.Phase == "stopped" {
+		s.kickSupervisor()
+	}
 }
 
 func (s *Session) observeCall(call *callStatusView) {
@@ -417,12 +450,16 @@ func (s *Session) Start() error {
 	s.mu.Lock()
 	if s.running && s.engineActiveLocked() {
 		s.mu.Unlock()
-		return errors.New("session already running")
+		return errAlreadyRunning
 	}
 	s.want = true
+	// A manual start clears a give-up or config-error hold.
+	s.rec = recoveryState{restarts: s.rec.restarts}
 	s.mu.Unlock()
 	return s.startOp()
 }
+
+var errAlreadyRunning = errors.New("session already running")
 
 // startOp starts the engine. Caller holds op.
 func (s *Session) startOp() error {
@@ -430,7 +467,7 @@ func (s *Session) startOp() error {
 	if s.running {
 		if s.engineActiveLocked() {
 			s.mu.Unlock()
-			return errors.New("session already running")
+			return errAlreadyRunning
 		}
 		// The previous run ended on its own (terminal failure); release it.
 		_ = s.engine.Stop()
@@ -461,8 +498,10 @@ func (s *Session) startOp() error {
 		return err
 	}
 	if err := s.engine.Start(cfg); err != nil {
+		s.startErr, s.startErrKind = err, classifyStartErr(err)
 		return err
 	}
+	s.startErr, s.startErrKind = nil, ""
 	s.running, s.blocked, s.fails = true, false, 0
 	return nil
 }
@@ -598,6 +637,7 @@ func (s *Session) Stop() error {
 	defer s.op.Unlock()
 	s.mu.Lock()
 	s.want, s.blocked, s.fails = false, false, 0
+	s.rec = recoveryState{restarts: s.rec.restarts}
 	err := s.stopEngineLocked()
 	s.mu.Unlock()
 	if s.egress != nil {
@@ -625,6 +665,7 @@ func (s *Session) Status() json.RawMessage {
 	status["sim"] = s.ID
 	s.mu.Lock()
 	status["running"] = s.running && s.engineActiveLocked()
+	status["recovery"] = s.recoveryViewLocked()
 	blocked := s.blocked
 	s.mu.Unlock()
 	if s.egress != nil {

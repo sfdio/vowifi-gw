@@ -189,3 +189,20 @@ notify:
 		t.Fatal("tiny concat_timeout accepted")
 	}
 }
+
+func TestRecoveryConfig(t *testing.T) {
+	cfg, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := cfg.Recovery; r.Disabled || r.InitialBackoff != 5*time.Second || r.MaxBackoff != 10*time.Minute || r.GiveUpAfter != 0 || r.StableAfter != 10*time.Minute {
+		t.Fatalf("defaults %+v", r)
+	}
+	cfg, err = Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nrecovery: {max_backoff: 2m, give_up_after: 6h}\n"))
+	if err != nil || cfg.Recovery.MaxBackoff != 2*time.Minute || cfg.Recovery.GiveUpAfter != 6*time.Hour {
+		t.Fatalf("%+v %v", cfg.Recovery, err)
+	}
+	if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nrecovery: {initial_backoff: 1h, max_backoff: 1m}\n")); err == nil {
+		t.Fatal("initial_backoff > max_backoff accepted")
+	}
+}

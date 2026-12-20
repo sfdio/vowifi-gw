@@ -93,7 +93,7 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 	order := make([]string, 0, len(cfg.SIMs))
 	sessions := make([]*gateway.Session, 0, len(cfg.SIMs))
 	for _, simCfg := range cfg.SIMs {
-		session := gateway.NewSession(simCfg, gateway.Deps{Store: st, Notify: notifier, Log: log, Egress: egressFor, ConcatTimeout: cfg.SMS.ConcatTimeout})
+		session := gateway.NewSession(simCfg, gateway.Deps{Store: st, Notify: notifier, Log: log, Egress: egressFor, ConcatTimeout: cfg.SMS.ConcatTimeout, Recovery: cfg.Recovery})
 		sessions = append(sessions, session)
 		sims[simCfg.ID] = session
 		order = append(order, simCfg.ID)

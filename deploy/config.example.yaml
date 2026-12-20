@@ -21,6 +21,11 @@ notify:
   # retry: {initial: 5s, max_backoff: 30m, max_age: 24h}   # persistent outbox, exponential backoff
   # retention: 168h               # how long sent/failed outbox rows are kept
 
+# recovery:              # unattended restart of failed SIM sessions (see README)
+#   max_backoff: 10m
+#   give_up_after: 0     # 0 = keep retrying
+#   # disabled: true
+
 # sms:
 #   concat_timeout: 24h   # multipart SMS missing parts after this are stored with "[incomplete]"
 

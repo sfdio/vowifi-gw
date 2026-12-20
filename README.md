@@ -199,7 +199,7 @@ vowifid 只生成 JSON 配置文件，并把它们作为独立的外部程序启
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/sims` | 所有 SIM 状态 |
-| GET | `/api/status?sim=ID` | phase、registered、call_ready、carrier、epdg、call、egress、egress_blocked… |
+| GET | `/api/status?sim=ID` | phase、registered、call_ready、carrier、epdg、call、egress、egress_blocked、recovery… |
 | POST | `/api/start` `/api/stop` | 启动 / 停止会话 |
 | GET/POST | `/api/sms` | 列表；发送 `{"to":"+1555…","text":"…"}` |
 | GET | `/api/calls` | 通话记录 |
@@ -211,6 +211,33 @@ vowifid 只生成 JSON 配置文件，并把它们作为独立的外部程序启
 监听非回环地址时必须配置认证；配置 `tls_cert`/`tls_key` 可直接启用 HTTPS。
 **浏览器只有在 HTTPS 或 localhost 下才允许使用麦克风**，远程使用请配 TLS 或用 `ssh -L 7575:127.0.0.1:7575`。
 同一时间只允许一个音频客户端。
+
+## 无人值守恢复
+
+每张 SIM 有一个监督协程：用户要求运行（启动过且没点停止）但引擎自己结束了——读卡器 / 串口初始化失败、
+设备被拔出、卡被取出、IKE 认证反复失败、引擎进入终止的 `failed` 阶段——就关闭并重新打开传输、
+用新的 reader generation 重启引擎，按指数退避（默认 5s 起翻倍，上限 10 分钟，±20% 抖动）。
+IKE 对端认证失败至少等 1 分钟再试，避免频繁冲击 ePDG。连续处于 `ready` 达 `stable_after` 后退避清零。
+
+- 重启前先确认设备在：AT 串口检查设备节点是否存在（会跟随 `/dev/serial/by-id/…` 符号链接，
+  **建议 `transport.device` 用 by-id 路径**，模组重新枚举成别的 ttyUSB 也能找回）；PC/SC 尝试打开读卡器（需有卡）。
+  设备不在时状态为 `waiting_device`，每秒检查一次，回来后立即重启。
+- 不可重试的配置错误不会自动重试（状态 `config_error`）：引擎同步校验失败（IMEI、代理格式等）、
+  运营商不支持、`carrier_overrides` 解析失败、生效配置不一致。YAML 语法错误或缺必填字段在启动时就会让 vowifid 退出。
+- 出口仍然 fail-closed：出口不健康时 SIM 由出口监控保持停止，监督协程不会启动它。
+- 用户点“停止”后不再自动重启；手动“启动”会清除 `gave_up` / `config_error`。
+
+```yaml
+recovery:
+  # disabled: true
+  initial_backoff: 5s
+  max_backoff: 10m
+  give_up_after: 0      # 连续失败多久后放弃（0 = 永不放弃）
+  stable_after: 10m     # ready 持续多久后重置退避
+```
+
+`/api/status` 里的 `recovery`：`{"enabled":true,"state":"|waiting|waiting_device|gave_up|config_error","restarts":N,"consecutive_failures":N,"next_retry_at":"…","last_error":"…"}`；
+核心状态另有 `error_kind`（`config` / `auth`）。面板“状态”一栏显示自动恢复情况。
 
 ## 长短信（级联短信）
 

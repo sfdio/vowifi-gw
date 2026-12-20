@@ -144,6 +144,17 @@ async function loadSIMs() {
   if (current) select.value = current;
 }
 
+const recoveryStates = { "": "正常", waiting: "等待重启", waiting_device: "等待设备/读卡器", gave_up: "已放弃（请手动启动）", config_error: "配置错误（不自动重试）" };
+function recoveryText(r) {
+  if (!r) return "";
+  if (!r.enabled) return "已关闭";
+  let text = (recoveryStates[r.state] ?? r.state) + " · 重启 " + r.restarts + " 次";
+  if (r.consecutive_failures) text += " · 连续失败 " + r.consecutive_failures;
+  if (r.next_retry_at) text += " · 下次 " + fmtTime(r.next_retry_at);
+  if (r.state && r.last_error) text += " · " + r.last_error;
+  return text;
+}
+
 let lastCallState = "";
 async function refreshStatus() {
   const s = await api(q("/api/status"));
@@ -151,7 +162,7 @@ async function refreshStatus() {
   kv($("status"), [
     ["phase", s.phase], ["运行中", !!s.running], ["已注册", !!s.registered], ["可收发短信", !!s.messaging_ready],
     ["可通话", !!s.call_ready], ["运营商", s.carrier], ["ePDG", s.epdg], ["本机号码", s.msisdn],
-    ["IKE 阶段", s.ike_stage], ["错误", s.error],
+    ["IKE 阶段", s.ike_stage], ["错误", s.error], ["自动恢复", recoveryText(s.recovery)],
   ]);
   renderEgress(s);
   const c = s.call || {};

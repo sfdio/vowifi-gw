@@ -24,6 +24,8 @@ type Config struct {
 	Web     Web    `yaml:"web"`
 	Notify  Notify `yaml:"notify"`
 	SMS     SMS    `yaml:"sms"`
+	// Recovery configures unattended restarts of failed SIM sessions.
+	Recovery Recovery `yaml:"recovery"`
 	// Egress holds proxy-core settings shared by all SIMs.
 	Egress Egress `yaml:"egress"`
 	// Proxies is the proxy library SIMs pick their egress from.
@@ -82,6 +84,35 @@ type SMS struct {
 	// ConcatTimeout: after this, a multipart SMS with parts still missing is
 	// stored (and notified) with an "[incomplete]" marker. Default 24h.
 	ConcatTimeout time.Duration `yaml:"concat_timeout"`
+}
+
+// Recovery: a SIM whose session ends on its own (reader / serial error, card
+// removed, repeated IKE failures) is restarted with exponential backoff.
+type Recovery struct {
+	Disabled       bool          `yaml:"disabled"`
+	InitialBackoff time.Duration `yaml:"initial_backoff"` // default 5s
+	MaxBackoff     time.Duration `yaml:"max_backoff"`     // default 10m
+	// GiveUpAfter stops retrying after failing continuously this long
+	// (0, the default, retries forever).
+	GiveUpAfter time.Duration `yaml:"give_up_after"`
+	// StableAfter: this long in phase ready resets the backoff (default 10m).
+	StableAfter time.Duration `yaml:"stable_after"`
+}
+
+// ApplyDefaults fills unset durations.
+func (r *Recovery) ApplyDefaults() {
+	if r.InitialBackoff == 0 {
+		r.InitialBackoff = 5 * time.Second
+	}
+	if r.MaxBackoff == 0 {
+		r.MaxBackoff = 10 * time.Minute
+	}
+	if r.MaxBackoff < r.InitialBackoff {
+		r.MaxBackoff = r.InitialBackoff
+	}
+	if r.StableAfter == 0 {
+		r.StableAfter = 10 * time.Minute
+	}
 }
 
 // Web configures the HTTP panel and JSON API.
@@ -247,6 +278,10 @@ func (c *Config) Validate() error {
 		return errors.New("at least one entry under sims is required")
 	}
 	c.Egress.applyDefaults()
+	if r := c.Recovery; r.InitialBackoff < 0 || r.MaxBackoff < 0 || r.GiveUpAfter < 0 || r.StableAfter < 0 || (r.MaxBackoff > 0 && r.InitialBackoff > r.MaxBackoff) {
+		return errors.New("recovery: durations must be positive and initial_backoff <= max_backoff")
+	}
+	c.Recovery.ApplyDefaults()
 	if c.SMS.ConcatTimeout == 0 {
 		c.SMS.ConcatTimeout = DefaultConcatTimeout
 	}
