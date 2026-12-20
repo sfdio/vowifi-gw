@@ -304,3 +304,148 @@ func TestMaskCodes(t *testing.T) {
 		}
 	}
 }
+
+func outboxPayload(t *testing.T, db *sql.DB, key string) (string, bool) {
+	t.Helper()
+	var payload string
+	var purged bool
+	if err := db.QueryRow(`SELECT payload, body_purged FROM notify_outbox WHERE event_key=?`, key).Scan(&payload, &purged); err != nil {
+		t.Fatal(err)
+	}
+	return payload, purged
+}
+
+func TestBodyPurgedAfterSentAndFailedAndRefilledOnRetry(t *testing.T) {
+	var status atomic.Int32
+	status.Store(200)
+	var mu sync.Mutex
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer srv.Close()
+	db := openDB(t, "")
+	n := newNotifier(t, fastRetry(config.Notify{Webhook: &config.Webhook{URL: srv.URL}}), db)
+	n.SetBodySource(func(_ context.Context, e Event) (string, bool) {
+		return "refetched 424242", e.Key == "sms:sim1:failed"
+	})
+	_ = n.Send(Event{Key: "sms:sim1:sent", Type: "sms", SIM: "sim1", Peer: "x", Content: "secret 111111"})
+	waitFor(t, "sent", func() bool { items, _ := n.List(context.Background(), StatusSent, 0); return len(items) == 1 })
+	if p, purged := outboxPayload(t, db, "sms:sim1:sent"); strings.Contains(p, "111111") || !purged {
+		t.Fatalf("body kept after delivery: %s", p)
+	}
+	status.Store(400)
+	_ = n.Send(Event{Key: "sms:sim1:failed", Type: "sms", SIM: "sim1", Peer: "x", Content: "secret 222222"})
+	waitFor(t, "failed", func() bool { items, _ := n.List(context.Background(), StatusFailed, 0); return len(items) == 1 })
+	if p, purged := outboxPayload(t, db, "sms:sim1:failed"); strings.Contains(p, "222222") || !purged {
+		t.Fatalf("body kept after failure: %s", p)
+	}
+	// A manual retry fetches the text again from the body source.
+	status.Store(200)
+	if moved, _ := n.Retry(context.Background(), 0); moved != 1 {
+		t.Fatal("not re-queued")
+	}
+	waitFor(t, "retry delivered", func() bool { items, _ := n.List(context.Background(), StatusSent, 0); return len(items) == 2 })
+	mu.Lock()
+	last := bodies[len(bodies)-1]
+	mu.Unlock()
+	if !strings.Contains(last, "refetched 424242") {
+		t.Fatalf("retry sent %s", last)
+	}
+	// The API listing never carries bodies.
+	items, _ := n.List(context.Background(), "", 0)
+	raw, _ := json.Marshal(items)
+	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "refetched") {
+		t.Fatalf("listing leaks bodies: %s", raw)
+	}
+}
+
+func TestExpiredBeforeAttemptIsNotDelivered(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	db := openDB(t, "")
+	var mu sync.Mutex
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	cfg := fastRetry(config.Notify{Webhook: &config.Webhook{URL: srv.URL}})
+	// Queue while the worker is down, then come back after max_age.
+	n, err := New(cfg, db, quiet, Options{Poll: 20 * time.Millisecond, Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Close()
+	_ = n.Send(Event{Key: "sms:sim1:old", Type: "sms", SIM: "sim1", Peer: "x", Content: "code 123456"})
+	mu.Lock()
+	now = now.Add(2 * time.Hour)
+	mu.Unlock()
+	n2, err := New(cfg, db, quiet, Options{Poll: 20 * time.Millisecond, Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n2.Close()
+	waitFor(t, "expiry", func() bool {
+		items, _ := n2.List(context.Background(), StatusFailed, 0)
+		return len(items) == 1 && strings.Contains(items[0].LastError, "expired")
+	})
+	if hits.Load() != 0 {
+		t.Fatal("stale notification delivered after max_age")
+	}
+	if p, _ := outboxPayload(t, db, "sms:sim1:old"); strings.Contains(p, "123456") {
+		t.Fatal("expired row kept its body")
+	}
+}
+
+func TestRetryScheduledBeforeClockWentBackIsDue(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	db := openDB(t, "")
+	n := newNotifier(t, fastRetry(config.Notify{Webhook: &config.Webhook{URL: srv.URL}}), db)
+	n.Close()
+	_ = n.Send(Event{Key: "k", Type: "call", SIM: "sim1", Peer: "x"})
+	// As if the retry was scheduled under a clock a day ahead.
+	_, _ = db.Exec(`UPDATE notify_outbox SET next_attempt_at=next_attempt_at+86400000, deadline_at=deadline_at+86400000`)
+	n2 := newNotifier(t, fastRetry(config.Notify{Webhook: &config.Webhook{URL: srv.URL}}), db)
+	_ = n2
+	waitFor(t, "delivery", func() bool { return hits.Load() == 1 })
+}
+
+func TestPlainHTTPWebhookHidesBodyByDefault(t *testing.T) {
+	yes := true
+	for _, tc := range []struct {
+		w    config.Webhook
+		body bool
+	}{
+		{config.Webhook{URL: "https://hooks.example.invalid/x"}, true},
+		{config.Webhook{URL: "http://127.0.0.1:9/x"}, true},
+		{config.Webhook{URL: "http://localhost:9/x"}, true},
+		{config.Webhook{URL: "http://hooks.example.invalid/x"}, false},
+		{config.Webhook{URL: "http://192.0.2.10/x"}, false},
+		{config.Webhook{URL: "http://192.0.2.10/x", Privacy: config.Privacy{IncludeBody: &yes}}, true},
+	} {
+		if got := tc.w.EffectivePrivacy().BodyIncluded(); got != tc.body {
+			t.Errorf("%s include_body=%v, want %v", tc.w.URL, got, tc.body)
+		}
+	}
+}
+
+func TestTransportErrorDoesNotLeakWebhookURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	addr := srv.URL
+	srv.Close() // connection refused
+	db := openDB(t, "")
+	cfg := fastRetry(config.Notify{Webhook: &config.Webhook{URL: addr + "/hook?secret=topsecret"}})
+	cfg.Retry.MaxAge = 30 * time.Millisecond
+	n := newNotifier(t, cfg, db)
+	_ = n.Send(Event{Key: "k", Type: "call", SIM: "sim1", Peer: "x"})
+	waitFor(t, "failure", func() bool { items, _ := n.List(context.Background(), StatusFailed, 0); return len(items) == 1 })
+	items, _ := n.List(context.Background(), StatusFailed, 0)
+	if strings.Contains(items[0].LastError, "topsecret") || items[0].LastError == "" {
+		t.Fatalf("last_error %q", items[0].LastError)
+	}
+}

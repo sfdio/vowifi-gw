@@ -156,8 +156,11 @@ type Retry struct {
 
 // Privacy controls what a channel receives.
 type Privacy struct {
-	// IncludeBody sends the SMS text (default true, for backward
-	// compatibility). false sends only sender, SIM and time.
+	// IncludeBody sends the SMS text. Unset, it defaults to true (the
+	// gateway's purpose is forwarding SMS, verification codes included),
+	// except for a webhook over plain http:// to a non-loopback host, where
+	// it defaults to false so message text never crosses a network in clear
+	// text unless explicitly allowed. false sends only sender, SIM and time.
 	IncludeBody *bool `yaml:"include_body"`
 	// MaskCodes replaces the digits of likely one-time codes (runs of 4-8
 	// digits) with '*'.
@@ -166,6 +169,31 @@ type Privacy struct {
 
 // BodyIncluded applies the default (true).
 func (p Privacy) BodyIncluded() bool { return p.IncludeBody == nil || *p.IncludeBody }
+
+// EffectivePrivacy is the webhook's privacy with the transport-dependent
+// include_body default applied (see Privacy.IncludeBody).
+func (w Webhook) EffectivePrivacy() Privacy {
+	p := w.Privacy
+	if p.IncludeBody == nil && w.PlainHTTP() {
+		no := false
+		p.IncludeBody = &no
+	}
+	return p
+}
+
+// PlainHTTP reports a webhook URL that is http:// to a non-loopback host.
+func (w Webhook) PlainHTTP() bool {
+	u, err := url.Parse(w.URL)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
+}
 
 type Telegram struct {
 	BotToken string `yaml:"bot_token"`

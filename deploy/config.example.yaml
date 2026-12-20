@@ -17,9 +17,9 @@ notify:
   # webhook:
   #   url: https://hooks.example.test/vowifi
   #   headers: {Authorization: "Bearer placeholder"}
-  #   include_body: false         # default true: the SMS text goes to the third party
-  # retry: {initial: 5s, max_backoff: 30m, max_age: 24h}   # persistent outbox, exponential backoff
-  # retention: 168h               # how long sent/failed outbox rows are kept
+  #   include_body: false         # default true (false for http:// to a remote host): the SMS text goes to the third party
+  # retry: {initial: 5s, max_backoff: 30m, max_age: 24h}   # persistent outbox; not delivered within max_age -> failed, never sent late
+  # retention: 168h               # how long sent/failed outbox rows are kept (their SMS text is dropped at once)
 
 # recovery:              # unattended restart of failed SIM sessions (see README)
 #   max_backoff: 10m

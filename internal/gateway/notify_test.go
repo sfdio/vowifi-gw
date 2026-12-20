@@ -169,3 +169,21 @@ func TestSMSAndOutboxCommitTogether(t *testing.T) {
 		t.Fatalf("deliveries %+v", got)
 	}
 }
+
+func TestBodySourceResolvesStoredSMS(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "gw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.SaveSMS(context.Background(), store.SMS{SIM: "sim1", MessageID: "concat-ab", Direction: "in", Peer: "x", Content: "full text"}); err != nil {
+		t.Fatal(err)
+	}
+	src := BodySource(st)
+	for key, want := range map[string]bool{"sms:sim1:concat-ab": true, "sms:sim1:concat-ab:r3": true, "sms:sim2:concat-ab": false, "call:sim1:concat-ab": false} {
+		text, ok := src(context.Background(), notify.Event{Key: key, SIM: "sim1", Type: "sms"})
+		if ok != want || (ok && text != "full text") {
+			t.Errorf("%s: %q %v", key, text, ok)
+		}
+	}
+}

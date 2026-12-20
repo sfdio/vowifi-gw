@@ -155,6 +155,13 @@ func (s *Store) SaveInboundSMS(ctx context.Context, m SMS, hook OutboxHook) (ins
 	return n == 1, tx.Commit()
 }
 
+// InboundSMSContent returns the text of a stored received message.
+func (s *Store) InboundSMSContent(ctx context.Context, sim, messageID string) (string, bool) {
+	var content string
+	err := s.db.QueryRowContext(ctx, `SELECT content FROM sms WHERE sim=? AND direction='in' AND message_id=?`, sim, messageID).Scan(&content)
+	return content, err == nil
+}
+
 // ListSMS returns newest first.
 func (s *Store) ListSMS(ctx context.Context, sim string, limit int) ([]SMS, error) {
 	if limit <= 0 || limit > 1000 {

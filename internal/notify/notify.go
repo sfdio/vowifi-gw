@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -104,6 +105,7 @@ CREATE TABLE IF NOT EXISTS notify_outbox (
   UNIQUE (channel, event_key)
 );
 CREATE INDEX IF NOT EXISTS notify_outbox_due ON notify_outbox(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS notify_outbox_status_updated ON notify_outbox(status, updated_at);
 CREATE INDEX IF NOT EXISTS notify_outbox_updated ON notify_outbox(updated_at);
 `
 
@@ -127,6 +129,8 @@ type Notifier struct {
 	stopped   chan struct{}
 	closeOnce sync.Once
 	lastPurge time.Time
+
+	bodySource atomic.Pointer[func(ctx context.Context, e Event) (string, bool)]
 }
 
 // New creates the outbox table in db (the gateway's SQLite database) and
@@ -153,8 +157,58 @@ func New(cfg config.Notify, db *sql.DB, log *slog.Logger, opts ...Options) (*Not
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("notify: create outbox: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		return nil, fmt.Errorf("notify: migrate outbox: %w", err)
+	}
+	n.logPrivacy()
 	go n.run()
 	return n, nil
+}
+
+func migrate(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(notify_outbox)`)
+	if err != nil {
+		return err
+	}
+	has := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		has = has || name == "body_purged"
+	}
+	rows.Close()
+	if !has {
+		_, err = db.Exec(`ALTER TABLE notify_outbox ADD COLUMN body_purged INTEGER NOT NULL DEFAULT 0`)
+	}
+	return err
+}
+
+// logPrivacy states once, at start, what each channel receives.
+func (n *Notifier) logPrivacy() {
+	for _, channel := range n.channels() {
+		p := n.privacy(channel)
+		switch {
+		case channel == ChannelWebhook && n.cfg.Webhook.PlainHTTP() && n.cfg.Webhook.IncludeBody == nil:
+			n.log.Warn("notify.webhook is plain http to a remote host: SMS text is not sent (set include_body: true to send it anyway, or use https)")
+		case p.IncludeBody == nil:
+			n.log.Info("notify: SMS text is sent to this channel (include_body not set; set include_body: false or mask_codes: true to limit it)", "channel", channel)
+		}
+	}
+}
+
+// SetBodySource lets a re-queued notification whose stored body was purged
+// after it finished (sent / failed) fetch the text again from where it is
+// kept (the SMS table), at delivery time. Without it such a retry is sent
+// without the text.
+func (n *Notifier) SetBodySource(f func(ctx context.Context, e Event) (string, bool)) {
+	if n != nil {
+		n.bodySource.Store(&f)
+	}
 }
 
 // Enabled reports whether any channel is configured.
@@ -179,7 +233,7 @@ func (n *Notifier) privacy(channel string) config.Privacy {
 		}
 	case ChannelWebhook:
 		if n.cfg.Webhook != nil {
-			return n.cfg.Webhook.Privacy
+			return n.cfg.Webhook.EffectivePrivacy()
 		}
 	}
 	return config.Privacy{}
@@ -350,6 +404,7 @@ type dueRow struct {
 	payload  string
 	attempts int
 	deadline int64
+	purged   bool
 }
 
 // deliverDue attempts every due row once.
@@ -360,7 +415,11 @@ func (n *Notifier) deliverDue() {
 			return
 		default:
 		}
-		rows, err := n.db.Query(`SELECT id, channel, payload, attempts, deadline_at FROM notify_outbox WHERE status='pending' AND next_attempt_at<=? ORDER BY next_attempt_at, id LIMIT 50`, n.now().UnixMilli())
+		now := n.now()
+		// A retry scheduled further ahead than the longest possible backoff
+		// was computed before the wall clock went backwards: due now.
+		horizon := now.Add(n.cfg.Retry.MaxBackoff + n.cfg.Retry.MaxBackoff/10 + time.Second)
+		rows, err := n.db.Query(`SELECT id, channel, payload, attempts, deadline_at, body_purged FROM notify_outbox WHERE status='pending' AND (next_attempt_at<=? OR next_attempt_at>?) ORDER BY next_attempt_at, id LIMIT 50`, now.UnixMilli(), horizon.UnixMilli())
 		if err != nil {
 			n.log.Warn("notification outbox scan failed", "error", err)
 			return
@@ -368,7 +427,7 @@ func (n *Notifier) deliverDue() {
 		var batch []dueRow
 		for rows.Next() {
 			var r dueRow
-			if err := rows.Scan(&r.id, &r.channel, &r.payload, &r.attempts, &r.deadline); err == nil {
+			if err := rows.Scan(&r.id, &r.channel, &r.payload, &r.attempts, &r.deadline, &r.purged); err == nil {
 				batch = append(batch, r)
 			}
 		}
@@ -383,28 +442,78 @@ func (n *Notifier) deliverDue() {
 }
 
 func (n *Notifier) attempt(r dueRow) {
+	now := n.now()
+	if now.UnixMilli() > r.deadline {
+		// Past retry.max_age before it could be attempted (the daemon or the
+		// network was down): a stale SMS / call alert is worse than none.
+		n.finish(r, StatusFailed, r.attempts, "expired: not delivered within retry.max_age", now)
+		n.log.Warn("notification expired before delivery", "id", r.id, "channel", r.channel)
+		return
+	}
 	var e Event
 	err := json.Unmarshal([]byte(r.payload), &e)
 	if err == nil {
+		if r.purged {
+			e = n.refillBody(e, r.channel)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		err = n.deliverChannel(ctx, r.channel, e)
 		cancel()
 	}
-	now := n.now()
+	now = n.now()
 	attempts := r.attempts + 1
 	if err == nil {
-		_, _ = n.db.Exec(`UPDATE notify_outbox SET status='sent', attempts=?, last_error='', updated_at=? WHERE id=?`, attempts, now.UnixMilli(), r.id)
+		n.finish(r, StatusSent, attempts, "", now)
 		return
 	}
 	next := now.Add(n.backoff(attempts))
-	status := StatusPending
 	if permanent(err) || next.UnixMilli() > r.deadline {
-		status = StatusFailed
 		n.log.Warn("notification failed permanently", "id", r.id, "channel", r.channel, "attempts", attempts, "error", err)
-	} else {
-		n.log.Warn("notification failed; will retry", "id", r.id, "channel", r.channel, "attempts", attempts, "retry_in", next.Sub(now).Round(time.Millisecond), "error", err)
+		n.finish(r, StatusFailed, attempts, truncate(err.Error(), 500), now)
+		return
 	}
-	_, _ = n.db.Exec(`UPDATE notify_outbox SET status=?, attempts=?, last_error=?, next_attempt_at=?, updated_at=? WHERE id=?`, status, attempts, truncate(err.Error(), 500), next.UnixMilli(), now.UnixMilli(), r.id)
+	n.log.Warn("notification failed; will retry", "id", r.id, "channel", r.channel, "attempts", attempts, "retry_in", next.Sub(now).Round(time.Millisecond), "error", err)
+	_, _ = n.db.Exec(`UPDATE notify_outbox SET attempts=?, last_error=?, next_attempt_at=?, updated_at=? WHERE id=?`, attempts, truncate(err.Error(), 500), next.UnixMilli(), now.UnixMilli(), r.id)
+}
+
+// finish records a terminal state and drops the message text from the
+// stored payload: it is only needed while delivery is pending.
+func (n *Notifier) finish(r dueRow, status string, attempts int, lastError string, now time.Time) {
+	payload, _ := stripBody(r.payload)
+	_, _ = n.db.Exec(`UPDATE notify_outbox SET status=?, attempts=?, last_error=?, payload=?, body_purged=1, updated_at=? WHERE id=?`, status, attempts, lastError, payload, now.UnixMilli(), r.id)
+}
+
+// stripBody removes the message text from a stored payload.
+func stripBody(payload string) (string, bool) {
+	var e Event
+	if err := json.Unmarshal([]byte(payload), &e); err != nil {
+		return "{}", true
+	}
+	if e.Content == "" {
+		return payload, false
+	}
+	e.Content = ""
+	raw, _ := json.Marshal(e)
+	return string(raw), true
+}
+
+// refillBody restores the text of a re-queued SMS notification whose stored
+// body was purged, from the body source, with the channel's privacy applied.
+func (n *Notifier) refillBody(e Event, channel string) Event {
+	if e.Type != "sms" || e.BodyHidden {
+		return e
+	}
+	if src := n.bodySource.Load(); src != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		content, ok := (*src)(ctx, e)
+		cancel()
+		if ok {
+			e.Content = content
+			return ApplyPrivacy(e, n.privacy(channel))
+		}
+	}
+	e.Content, e.BodyHidden = "", true
+	return e
 }
 
 // backoff is initial*2^(attempts-1) capped at max_backoff, plus up to 10%
@@ -425,12 +534,34 @@ func (n *Notifier) backoff(attempts int) time.Duration {
 
 func (n *Notifier) purge() {
 	now := n.now()
-	if now.Sub(n.lastPurge) < time.Hour {
+	if !n.lastPurge.IsZero() && now.Sub(n.lastPurge) < time.Hour && now.After(n.lastPurge) {
 		return
 	}
 	n.lastPurge = now
 	if _, err := n.db.Exec(`DELETE FROM notify_outbox WHERE status IN ('sent','failed') AND updated_at < ?`, now.Add(-n.cfg.Retention).UnixMilli()); err != nil {
 		n.log.Warn("notification outbox purge failed", "error", err)
+	}
+	// Rows finished by an older version still hold their text.
+	rows, err := n.db.Query(`SELECT id, payload FROM notify_outbox WHERE status IN ('sent','failed') AND body_purged=0 LIMIT 1000`)
+	if err != nil {
+		n.log.Warn("notification outbox purge failed", "error", err)
+		return
+	}
+	type row struct {
+		id      int64
+		payload string
+	}
+	var todo []row
+	for rows.Next() {
+		var r row
+		if rows.Scan(&r.id, &r.payload) == nil {
+			todo = append(todo, r)
+		}
+	}
+	rows.Close()
+	for _, r := range todo {
+		payload, _ := stripBody(r.payload)
+		_, _ = n.db.Exec(`UPDATE notify_outbox SET payload=?, body_purged=1 WHERE id=?`, payload, r.id)
 	}
 }
 
@@ -508,6 +639,12 @@ func rewrap(err error, text string) error {
 func (n *Notifier) do(req *http.Request) error {
 	resp, err := n.client.Do(req)
 	if err != nil {
+		// *url.Error quotes the full URL, which can carry a webhook secret
+		// (or the bot token); keep only the operation and the cause.
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			return fmt.Errorf("%s: %w", uerr.Op, uerr.Err)
+		}
 		return err
 	}
 	defer resp.Body.Close()

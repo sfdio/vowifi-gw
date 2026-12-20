@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -297,6 +298,21 @@ func (s *Session) StoreSMS(eventJSON string) error {
 // outboxHook queues the notification of m in the transaction storing m.
 func (s *Session) outboxHook(ctx context.Context, tx *sql.Tx, m store.SMS) error {
 	return s.notify.EnqueueTx(ctx, tx, s.smsNotification(m))
+}
+
+// BodySource resolves the text of an SMS notification whose stored body was
+// purged from the outbox (notify.Notifier.SetBodySource), from the SMS table.
+func BodySource(st *store.Store) func(context.Context, notify.Event) (string, bool) {
+	return func(ctx context.Context, e notify.Event) (string, bool) {
+		rest, ok := strings.CutPrefix(e.Key, "sms:"+e.SIM+":")
+		if !ok || st == nil {
+			return "", false
+		}
+		if i := strings.LastIndex(rest, ":r"); i > 0 {
+			rest = rest[:i]
+		}
+		return st.InboundSMSContent(ctx, e.SIM, rest)
+	}
 }
 
 func (s *Session) smsNotification(m store.SMS) notify.Event {

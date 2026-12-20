@@ -73,6 +73,7 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 		return err
 	}
 	defer notifier.Close()
+	notifier.SetBodySource(gateway.BodySource(st))
 
 	lib, err := egress.NewLibrary(cfg.Proxies, cfg.DataDir, log)
 	if err != nil {
