@@ -147,6 +147,28 @@ CGO_ENABLED=1 go test -race ./core/internal/vowifi/imscore/ ./internal/...
 CGO_ENABLED=1 go vet -tags pcsc ./... && CGO_ENABLED=1 go test -tags pcsc ./internal/...
 ```
 
+## 致谢与借鉴
+
+### 直接使用的代码
+| 项目 | 许可证 | 用到的部分 |
+| --- | --- | --- |
+| [iebb/NekokoLPA2](https://github.com/iebb/NekokoLPA2) | MIT | `mobilecore/` 整体导入为 `core/`（提交 ef0673a5）：IKEv2/EAP-AKA、ESP、IMS 注册、SMS、通话与 RTP |
+| swu-go（随 NekokoLPA2 附带，作者 iniwex5） | MIT | `core/third_party/swu-go`：SWu IKEv2/IPsec |
+| opencore-amr | Apache-2.0 | `core/third_party/opencore-amr`（Linux 默认不编译） |
+| 运营商配置数据（随 NekokoLPA2 附带） | MIT | `core/internal/vowifi/carrier/data` |
+| emiago/sipgo、gVisor、modernc.org/sqlite、ebfe/scard、gobwas/ws 等 | 见 go.mod | 作为依赖引用 |
+
+### 只借鉴思路（没有复制任何代码）
+| 项目 | 许可证 | 借鉴的地方 |
+| --- | --- | --- |
+| [selvakn/gsm-sip-bridge](https://github.com/selvakn/gsm-sip-bridge) | GPL | 通话中 re-INVITE/UPDATE、会话定时器的处理思路 |
+| [MddIdd/mdd-sim-gateway](https://github.com/MddIdd/mdd-sim-gateway) | GPL | 每张卡独立出口代理，出口不通不漏流量 |
+| [MengMengCode/VoCat](https://github.com/MengMengCode/VoCat) | Vocat Research & Evaluation | 单二进制 + SQLite + 内嵌前端的部署形态、测试与 CI 组织方式 |
+| [yibaiba/hideck](https://github.com/yibaiba/hideck) | PolyForm Noncommercial | 多渠道通知、通话录音的功能设计 |
+| [chenpinetree/SimCallHub](https://github.com/chenpinetree/SimCallHub) | MIT | 轻量 Go SIP 网关的整体设计（未使用代码） |
+
+各项目的版权归原作者所有。完整的第三方声明见 [NOTICE](NOTICE)。
+
 ## 许可
 
 MIT（见 `LICENSE`）。第三方组件见 `NOTICE`：NekokoLPA2 mobilecore（MIT）、swu-go（MIT）、

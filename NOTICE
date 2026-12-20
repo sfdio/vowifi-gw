@@ -39,3 +39,11 @@ No code from GPL-licensed projects (e.g. gsm-sip-bridge, mdd-sim-gateway) or
 from projects with restrictive/proprietary licenses was copied into this tree.
 Some ideas (e.g. per-SIM SOCKS5 egress) were inspired by reading their public
 documentation/design only.
+
+
+Projects consulted for design ideas only (no code copied):
+- selvakn/gsm-sip-bridge (GPL) - in-dialog re-INVITE/UPDATE and session timer handling
+- MddIdd/mdd-sim-gateway (GPL) - per-SIM egress proxy that fails closed
+- MengMengCode/VoCat (Vocat Research & Evaluation License) - single binary + SQLite + embedded UI layout, test/CI practice
+- yibaiba/hideck (PolyForm Noncommercial) - notification channels and call recording feature design
+- chenpinetree/SimCallHub (MIT) - lightweight Go SIP gateway design
