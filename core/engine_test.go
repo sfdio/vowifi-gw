@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/1239t/swu-go/pkg/swu"
-	"proletarius.local/core/internal/vowifi/carrier"
-	"proletarius.local/core/internal/vowifi/imscore"
-	imssim "proletarius.local/core/internal/vowifi/sim"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/imscore"
+	imssim "github.com/sfdio/vowifi-gw/core/internal/vowifi/sim"
 )
 
 type fakeHost struct {

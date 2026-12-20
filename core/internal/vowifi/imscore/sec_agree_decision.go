@@ -6,7 +6,7 @@ import (
 
 	"github.com/emiago/sipgo/sip"
 
-	"proletarius.local/core/internal/vowifi/imsheaders"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/imsheaders"
 )
 
 type secAgreeDecision struct {

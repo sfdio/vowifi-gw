@@ -15,7 +15,7 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/icholy/digest"
 
-	"proletarius.local/core/internal/vowifi/simauth"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/simauth"
 )
 
 // maxChallengeRounds bounds the REGISTER challenge/retry loop: RFC 3310's

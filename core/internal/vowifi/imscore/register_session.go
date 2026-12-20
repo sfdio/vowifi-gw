@@ -12,8 +12,8 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/google/uuid"
 
-	"proletarius.local/core/internal/vowifi/ipsec3gpp"
-	"proletarius.local/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/ipsec3gpp"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
 )
 
 func resolveStableSIPInstance(cfg Config) string {

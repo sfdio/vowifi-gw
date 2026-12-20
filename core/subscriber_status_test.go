@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"proletarius.local/core/internal/vowifi/imscore"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/imscore"
 )
 
 func TestSubscriberStatusPrefersRegisteredIdentityOverSIM(t *testing.T) {

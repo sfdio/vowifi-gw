@@ -10,9 +10,9 @@ import (
 
 	"github.com/emiago/sipgo/sip"
 
-	"proletarius.local/core/internal/vowifi/messaging"
-	"proletarius.local/core/internal/vowifi/policy"
-	"proletarius.local/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
 )
 
 // Service is the RE-recovered imscore IMS messaging surface.

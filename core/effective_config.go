@@ -9,9 +9,9 @@ import (
 	"github.com/1239t/swu-go/pkg/crypto"
 	"github.com/1239t/swu-go/pkg/ikev2"
 
-	"proletarius.local/core/internal/vowifi"
-	"proletarius.local/core/internal/vowifi/carrier"
-	"proletarius.local/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 )
 
 const readerProfileSourceOverride = "carrier-override"

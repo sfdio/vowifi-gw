@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/emiago/sipgo/sip"
-	"proletarius.local/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
 )
 
 func runSecureUDPRegister(ctx context.Context, cfg Config, swu voiceclient.SWUTCPDialer, state *registerState, request *sip.Request, networks ...IMSNetwork) (*registerResult, error) {

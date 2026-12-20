@@ -3,7 +3,7 @@ package imscore
 import (
 	"strings"
 
-	"proletarius.local/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 )
 
 // buildTemplateSecurityClient renders the template's complete, ordered offer.

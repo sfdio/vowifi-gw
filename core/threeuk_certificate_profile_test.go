@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/1239t/swu-go/pkg/swu"
-	"proletarius.local/core/internal/vowifi/carrier"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
 )
 
 func threeUKCertificateFixture() (engineConfig, *readerVoWiFiEffectiveConfig) {

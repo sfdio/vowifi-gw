@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/emiago/sipgo/sip"
-	"proletarius.local/core/internal/vowifi/messaging"
-	"proletarius.local/core/internal/vowifi/policy"
-	"proletarius.local/core/internal/vowifi/sim"
-	"proletarius.local/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/sim"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
 )
 
 // IMSConfig is the author v1.1.2 imscore service configuration surface.

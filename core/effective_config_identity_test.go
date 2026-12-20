@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"proletarius.local/core/internal/vowifi"
-	"proletarius.local/core/internal/vowifi/carrier"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
 )
 
 func TestLebaraSessionIMSIReachesIKEEAPAndIMSWithoutChangingCard(t *testing.T) {

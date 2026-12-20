@@ -9,8 +9,8 @@ import (
 
 	"github.com/1239t/swu-go/pkg/swu"
 	"go.uber.org/zap"
-	"proletarius.local/core/internal/vowifi"
-	"proletarius.local/core/internal/vowifi/carrier"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
 )
 
 func TestPublishedCapabilitiesReachEngineBoundary(t *testing.T) {

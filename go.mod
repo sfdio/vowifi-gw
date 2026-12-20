@@ -1,8 +1,8 @@
-module proletarius.local/core
+module github.com/sfdio/vowifi-gw
 
 go 1.26.3
 
-replace github.com/1239t/swu-go => ./third_party/swu-go
+replace github.com/1239t/swu-go => ./core/third_party/swu-go
 
 require (
 	github.com/1239t/swu-go v0.0.1

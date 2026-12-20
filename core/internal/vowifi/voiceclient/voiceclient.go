@@ -43,8 +43,8 @@ import (
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 
-	"proletarius.local/core/internal/vowifi/messaging"
-	"proletarius.local/core/internal/vowifi/sim"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/sim"
 )
 
 // Config configures a Client.

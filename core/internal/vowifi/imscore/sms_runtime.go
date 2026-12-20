@@ -12,7 +12,7 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/google/uuid"
 
-	"proletarius.local/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
 )
 
 const imsSMSContentType = "application/vnd.3gpp.sms"

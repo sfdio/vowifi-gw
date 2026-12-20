@@ -3,7 +3,7 @@ package mobilecore
 import (
 	"errors"
 	"net"
-	"proletarius.local/core/internal/vowifi/imscore"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/imscore"
 	"time"
 )
 

@@ -1,6 +1,6 @@
 package policy
 
-import "proletarius.local/core/internal/vowifi/carrier"
+import "github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
 
 type SIPReRegisterRule = carrier.SIPReRegisterRule
 

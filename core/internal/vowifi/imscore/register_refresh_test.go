@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/emiago/sipgo/sip"
-	"proletarius.local/core/internal/vowifi/ipsec3gpp"
-	"proletarius.local/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/ipsec3gpp"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 )
 
 func refreshTestService(t *testing.T, protected bool, respond func(*transportRuntime, *sip.Request)) *Service {

@@ -15,8 +15,8 @@ import (
 
 	"github.com/emiago/sipgo/sip"
 
-	"proletarius.local/core/internal/vowifi/ipsec3gpp"
-	imsPolicy "proletarius.local/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/ipsec3gpp"
+	imsPolicy "github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 )
 
 type payloadAndEOFConn struct {

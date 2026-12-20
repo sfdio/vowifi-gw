@@ -17,11 +17,11 @@ import (
 
 	"github.com/1239t/swu-go/pkg/logger"
 	"github.com/1239t/swu-go/pkg/swu"
-	"proletarius.local/core/internal/device"
-	"proletarius.local/core/internal/vowifi"
-	"proletarius.local/core/internal/vowifi/carrier"
-	"proletarius.local/core/internal/vowifi/imscore"
-	"proletarius.local/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/core/internal/device"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/imscore"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
 )
 
 // Host must execute every APDU batch under one reader/profile lease, handling

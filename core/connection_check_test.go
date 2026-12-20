@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"proletarius.local/core/internal/vowifi/imscore"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/imscore"
 )
 
 func TestInternalCycleCancellationCanRecoverButOwnerStopCannot(t *testing.T) {

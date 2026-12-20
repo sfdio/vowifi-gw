@@ -3,7 +3,7 @@ package mobilecore
 import (
 	"strings"
 
-	"proletarius.local/core/internal/vowifi/subscriber"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/subscriber"
 )
 
 // appendSubscriberStatus exposes only evidence attached to this successful

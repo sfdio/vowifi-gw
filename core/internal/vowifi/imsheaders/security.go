@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"proletarius.local/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 )
 
 // SecurityMechanism captures the cryptographic parameters of one ipsec-3gpp

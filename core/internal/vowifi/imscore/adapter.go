@@ -4,8 +4,8 @@ import (
 	"context"
 	"strings"
 
-	"proletarius.local/core/internal/vowifi/messaging"
-	"proletarius.local/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
 )
 
 // VoiceClientAdapter wraps the legacy voiceclient stack behind an imscore-like

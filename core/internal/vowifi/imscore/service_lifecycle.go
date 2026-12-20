@@ -10,7 +10,7 @@ import (
 	"github.com/1239t/swu-go/pkg/logger"
 	"github.com/emiago/sipgo/sip"
 
-	"proletarius.local/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
 )
 
 // Start runs the full IMS Core lifecycle: REGISTER FSM, ipsec transport runtime,

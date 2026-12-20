@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/emiago/sipgo/sip"
-	"proletarius.local/core/internal/vowifi/ipsec3gpp"
-	"proletarius.local/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/ipsec3gpp"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 )
 
 func TestBuildTemplateSecurityClientPreservesCompleteOffer(t *testing.T) {

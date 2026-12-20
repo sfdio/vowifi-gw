@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"proletarius.local/core/internal/vowifi/ipsec3gpp"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/ipsec3gpp"
 )
 
 // Paired SWu boundaries carry real gVisor IP packets without any OS socket.

@@ -15,11 +15,11 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/google/uuid"
 
-	"proletarius.local/core/internal/device"
-	"proletarius.local/core/internal/vowifi/ipsec3gpp"
-	"proletarius.local/core/internal/vowifi/messaging"
-	"proletarius.local/core/internal/vowifi/policy"
-	"proletarius.local/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/core/internal/device"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/ipsec3gpp"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
 )
 
 type sipWriteTask struct {

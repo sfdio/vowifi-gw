@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/emiago/sipgo/sip"
-	imsPolicy "proletarius.local/core/internal/vowifi/policy"
+	imsPolicy "github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 )
 
 type teardownReadConn struct {

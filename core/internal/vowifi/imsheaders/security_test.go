@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"proletarius.local/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 )
 
 const sampleSecurityServer = "ipsec-3gpp;q=0.88;alg=hmac-md5-96;mod=trans," +

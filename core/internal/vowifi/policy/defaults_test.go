@@ -3,7 +3,7 @@ package policy
 import (
 	"testing"
 
-	"proletarius.local/core/internal/vowifi/carrier"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
 )
 
 func TestDefaultGiffgaffTemplate(t *testing.T) {

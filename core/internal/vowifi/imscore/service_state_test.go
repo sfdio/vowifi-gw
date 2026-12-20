@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"proletarius.local/core/internal/vowifi/ipsec3gpp"
-	"proletarius.local/core/internal/vowifi/sim"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/ipsec3gpp"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/sim"
 )
 
 type serviceStateTestDialer struct{}

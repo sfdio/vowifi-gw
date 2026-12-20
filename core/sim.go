@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	swusim "github.com/1239t/swu-go/pkg/sim"
-	imssim "proletarius.local/core/internal/vowifi/sim"
+	imssim "github.com/sfdio/vowifi-gw/core/internal/vowifi/sim"
 )
 
 type simAdapter struct {

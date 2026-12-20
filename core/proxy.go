@@ -6,7 +6,7 @@ import (
 	"github.com/1239t/swu-go/pkg/ipsec"
 	"github.com/1239t/swu-go/pkg/swu"
 	"net"
-	"proletarius.local/core/internal/vowifi/socks5"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/socks5"
 	"strconv"
 	"sync"
 )

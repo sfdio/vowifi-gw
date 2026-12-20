@@ -1,0 +1,37 @@
+vowifi-gw — third-party notices
+================================
+
+This project is licensed under the MIT License (see LICENSE). It contains or
+depends on the following third-party work, each under its own license:
+
+1. NekokoLPA2 mobilecore (MIT)
+   Upstream: https://github.com/iebb/NekokoLPA2 (directory mobilecore/)
+   Imported at commit ef0673a5e3e939d941b8e068cc33636787e9c809 into core/.
+   License texts: core/LICENSE (mobilecore, Copyright (c) 2026 Nekoko) and
+   core/LICENSE.NekokoLPA2 (repository root license, Copyright (c) 2026
+   Gigassss and contributors). Original notices: core/NOTICE.md.
+   The NekokoLPA cat mascot artwork is NOT included and is not licensed for use
+   as this project's logo (see upstream NOTICE).
+   Modifications made here: module path renamed, Linux host added, SIP
+   in-dialog handling (re-INVITE / UPDATE / PRACK / session timers) changed in
+   core/internal/vowifi/imscore. See git history for exact changes.
+
+2. swu-go (core/third_party/swu-go), MIT, Copyright (c) 2026 iniwex5 — see core/third_party/swu-go/LICENSE and
+   core/third_party/swu-go/PATCHES.md.
+
+3. opencore-amr (core/third_party/opencore-amr) — Apache License 2.0, see
+   core/third_party/opencore-amr/LICENSE and UPSTREAM.txt. Only built when the
+   `amrcodec` build tag is used on a supported target; the default Linux build
+   uses the PCMA-only stub.
+
+4. Carrier profile data (core/internal/vowifi/carrier/data) — MIT, see
+   core/internal/vowifi/carrier/data/LICENSE and UPSTREAM.md.
+
+5. Go module dependencies (sipgo, gVisor, modernc.org/sqlite, go.bug.st/serial,
+   ebfe/scard, etc.) are resolved via go.mod/go.sum and keep their upstream
+   licenses.
+
+No code from GPL-licensed projects (e.g. gsm-sip-bridge, mdd-sim-gateway) or
+from projects with restrictive/proprietary licenses was copied into this tree.
+Some ideas (e.g. per-SIM SOCKS5 egress) were inspired by reading their public
+documentation/design only.

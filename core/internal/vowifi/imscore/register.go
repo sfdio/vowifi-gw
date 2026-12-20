@@ -18,13 +18,13 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/icholy/digest"
 
-	"proletarius.local/core/internal/vowifi/imsheaders"
-	"proletarius.local/core/internal/vowifi/ipsec3gpp"
-	"proletarius.local/core/internal/vowifi/policy"
-	"proletarius.local/core/internal/vowifi/sim"
-	"proletarius.local/core/internal/vowifi/simauth"
-	"proletarius.local/core/internal/vowifi/subscriber"
-	"proletarius.local/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/imsheaders"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/ipsec3gpp"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/sim"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/simauth"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/subscriber"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
 )
 
 const (

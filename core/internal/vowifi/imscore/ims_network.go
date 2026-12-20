@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"proletarius.local/core/internal/vowifi/ipsec3gpp"
-	"proletarius.local/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/ipsec3gpp"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
 )
 
 // IMSNetwork abstracts userspace or system IMS dataplane sockets.

@@ -36,7 +36,7 @@ import (
 
 	"github.com/icholy/digest"
 
-	"proletarius.local/core/internal/vowifi/sim"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/sim"
 )
 
 // randAUTNLen is the fixed length of each of RAND and AUTN per 3GPP AKA.

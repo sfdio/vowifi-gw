@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"proletarius.local/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
 )
 
 // USSD over IMS isn't implemented yet -- these exist only so *Client

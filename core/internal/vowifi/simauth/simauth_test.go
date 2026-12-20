@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/icholy/digest"
-	"proletarius.local/core/internal/vowifi/sim"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/sim"
 )
 
 // Shared fixture with Rust aka_nonce: includes URL alphabet and server data.

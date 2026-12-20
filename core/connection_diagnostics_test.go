@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/1239t/swu-go/pkg/swu"
-	"proletarius.local/core/internal/vowifi/carrier"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
 )
 
 const authRequestFixture = `{"stage":"initial","message_id":1,"payload_types":[35,40,41,47],"notify_types":[16384,16417],"idi_types":[1],"idr_types":[2],"idi_anonymous":true,"idr_is_apn":true,"certreq_count":1,"certreq_encodings":[4],"certreq_ca_hash_count":0,"eap_codes":[],"eap_types":[],"certificate_required":true,"eap_only_offered":false,"fragmented":false,"packet_count":1,"send_state":"prepared"}`

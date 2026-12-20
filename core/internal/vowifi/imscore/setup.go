@@ -6,7 +6,7 @@ import (
 
 	"github.com/1239t/swu-go/pkg/logger"
 
-	"proletarius.local/core/internal/vowifi/policy"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 )
 
 // SetupService constructs an imscore Service from resolved IMS configuration.

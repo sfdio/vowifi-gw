@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/1239t/swu-go/pkg/swu"
-	"proletarius.local/core/internal/vowifi/carrier"
+	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
 )
 
 // Prepared describes a built request, not successful network delivery. Never
