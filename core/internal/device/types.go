@@ -49,6 +49,9 @@ type SMSConcatInfo struct {
 	Reference int `json:"reference"`
 	Total     int `json:"total"`
 	Sequence  int `json:"sequence"`
+	// ReferenceBits is 8 (IEI 0x00) or 16 (IEI 0x08): the two reference
+	// spaces are distinct, so reassembly keys on both.
+	ReferenceBits int `json:"reference_bits,omitempty"`
 }
 
 // SMSSubmitTPDU is one modem-independent SMS-SUBMIT transfer unit. TPDU does

@@ -1137,6 +1137,7 @@ func (rt *transportRuntime) handleIncomingRequest(req *sip.Request) {
 			incoming.ConcatReference = message.Concat.Reference
 			incoming.ConcatTotal = message.Concat.Total
 			incoming.ConcatSequence = message.Concat.Sequence
+			incoming.ConcatReferenceBits = message.Concat.ReferenceBits
 		}
 		if message.ServiceCenterTimestamp != nil {
 			at = *message.ServiceCenterTimestamp

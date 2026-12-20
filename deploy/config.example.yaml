@@ -17,6 +17,9 @@ notify:
   #   url: https://hooks.example.test/vowifi
   #   headers: {Authorization: "Bearer placeholder"}
 
+# sms:
+#   concat_timeout: 24h   # multipart SMS missing parts after this are stored with "[incomplete]"
+
 # ---- Managed egress (optional) ----
 # vowifid runs sing-box (and optionally Xray-core) as separate child
 # processes; see README "出口代理". Everything below is a placeholder.

@@ -1121,15 +1121,17 @@ func parseConcatHeader(header []byte) *SMSConcatInfo {
 		switch {
 		case identifier == 0x00 && length == 3:
 			return &SMSConcatInfo{
-				Reference: int(value[0]),
-				Total:     int(value[1]),
-				Sequence:  int(value[2]),
+				Reference:     int(value[0]),
+				Total:         int(value[1]),
+				Sequence:      int(value[2]),
+				ReferenceBits: 8,
 			}
 		case identifier == 0x08 && length == 4:
 			return &SMSConcatInfo{
-				Reference: int(value[0])<<8 | int(value[1]),
-				Total:     int(value[2]),
-				Sequence:  int(value[3]),
+				Reference:     int(value[0])<<8 | int(value[1]),
+				Total:         int(value[2]),
+				Sequence:      int(value[3]),
+				ReferenceBits: 16,
 			}
 		}
 		index += length

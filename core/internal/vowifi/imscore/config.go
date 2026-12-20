@@ -103,6 +103,8 @@ type InboundSMS struct {
 	ConcatReference int
 	ConcatTotal     int
 	ConcatSequence  int
+	// ConcatReferenceBits is 8 or 16 (UDH IEI 0x00 / 0x08); 0 if unknown.
+	ConcatReferenceBits int
 }
 
 // SIPResponder sends a fully-formed UAS response through the serialized

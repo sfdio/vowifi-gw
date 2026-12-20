@@ -23,6 +23,7 @@ type Config struct {
 	DataDir string `yaml:"data_dir"`
 	Web     Web    `yaml:"web"`
 	Notify  Notify `yaml:"notify"`
+	SMS     SMS    `yaml:"sms"`
 	// Egress holds proxy-core settings shared by all SIMs.
 	Egress Egress `yaml:"egress"`
 	// Proxies is the proxy library SIMs pick their egress from.
@@ -71,6 +72,16 @@ type SIMEgress struct {
 	Proxy   string `yaml:"proxy"`   // name of a proxies entry
 	Node    string `yaml:"node"`    // node name inside a subscription, or "auto" (default)
 	Country string `yaml:"country"` // ISO 3166 alpha-2, display only
+}
+
+// DefaultConcatTimeout bounds how long parts of a multipart SMS wait.
+const DefaultConcatTimeout = 24 * time.Hour
+
+// SMS configures inbound SMS handling.
+type SMS struct {
+	// ConcatTimeout: after this, a multipart SMS with parts still missing is
+	// stored (and notified) with an "[incomplete]" marker. Default 24h.
+	ConcatTimeout time.Duration `yaml:"concat_timeout"`
 }
 
 // Web configures the HTTP panel and JSON API.
@@ -192,6 +203,12 @@ func (c *Config) Validate() error {
 		return errors.New("at least one entry under sims is required")
 	}
 	c.Egress.applyDefaults()
+	if c.SMS.ConcatTimeout == 0 {
+		c.SMS.ConcatTimeout = DefaultConcatTimeout
+	}
+	if c.SMS.ConcatTimeout < time.Minute {
+		return errors.New("sms: concat_timeout must be at least 1m")
+	}
 	for i := range c.Proxies {
 		if c.Proxies[i].Refresh == 0 {
 			c.Proxies[i].Refresh = 6 * time.Hour

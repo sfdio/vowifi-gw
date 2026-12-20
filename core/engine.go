@@ -812,6 +812,7 @@ func decodeIncomingSMS(tpdu []byte) (imscore.InboundSMS, bool, error) {
 		decoded.ConcatReference = message.Concat.Reference
 		decoded.ConcatTotal = message.Concat.Total
 		decoded.ConcatSequence = message.Concat.Sequence
+		decoded.ConcatReferenceBits = message.Concat.ReferenceBits
 	}
 	if message.StatusCode != nil {
 		decoded.StatusCode = byte(*message.StatusCode)
@@ -847,6 +848,9 @@ func (e *Engine) storeIncomingSMSMessage(ctx context.Context, card cardConfig, m
 	fields := map[string]any{"type": "sms", "message_id": fmt.Sprintf("%x", digest[:]), "sim_id": fmt.Sprintf("%x", simDigest[:]), "sender": message.Sender, "content": message.Content, "at": at.UTC().Format(time.RFC3339Nano), "generation": card.Generation}
 	if message.ConcatTotal > 0 {
 		fields["concat_reference"], fields["concat_total"], fields["concat_sequence"] = message.ConcatReference, message.ConcatTotal, message.ConcatSequence
+		if message.ConcatReferenceBits != 0 {
+			fields["concat_ref_bits"] = message.ConcatReferenceBits
+		}
 	}
 	event := marshalJSON(fields)
 	stored := make(chan error, 1)

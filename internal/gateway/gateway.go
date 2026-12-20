@@ -67,16 +67,19 @@ type Session struct {
 
 	// op serializes Start/Stop and egress reconciliation; mu guards the
 	// fields below and is never held across slow egress work.
-	op        sync.Mutex
-	mu        sync.Mutex
-	running   bool
-	want      bool   // the user wants the SIM running
-	blocked   bool   // engine held stopped because the egress is unhealthy
-	fails     int    // consecutive failed periodic egress checks
-	lastCall  string // call_id|state last written to the call log
-	calls     chan store.Call
-	done      chan struct{}
-	closeOnce sync.Once
+	op       sync.Mutex
+	mu       sync.Mutex
+	running  bool
+	want     bool   // the user wants the SIM running
+	blocked  bool   // engine held stopped because the egress is unhealthy
+	fails    int    // consecutive failed periodic egress checks
+	lastCall string // call_id|state last written to the call log
+	calls    chan store.Call
+	done     chan struct{}
+
+	concatTimeout time.Duration
+	clock         func() time.Time
+	closeOnce     sync.Once
 }
 
 // Deps are shared by all sessions.
@@ -89,6 +92,11 @@ type Deps struct {
 	OpenTransport func(config.Transport) (apdu.Transport, error)
 	// Egress returns the managed egress for a SIM, or nil.
 	Egress func(config.SIM) Egress
+	// ConcatTimeout is how long parts of a multipart SMS wait for the rest
+	// before the message is stored marked incomplete (default 24h).
+	ConcatTimeout time.Duration
+	// Clock overrides time.Now (tests).
+	Clock func() time.Time
 }
 
 // NewSession wires a SIM. The engine is created but not started.
@@ -104,6 +112,10 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 	}
 	s := &Session{ID: cfg.ID, cfg: cfg, store: deps.Store, notify: deps.Notify, log: deps.Log.With("sim", cfg.ID), calls: make(chan store.Call, 64), done: make(chan struct{})}
 	s.generation.Store(1)
+	s.concatTimeout, s.clock = deps.ConcatTimeout, deps.Clock
+	if s.concatTimeout <= 0 {
+		s.concatTimeout = config.DefaultConcatTimeout
+	}
 	open := deps.OpenTransport
 	s.bridge = apdu.NewBridge(func() (apdu.Transport, error) { return open(cfg.Transport) }, 1)
 	s.engine = deps.Factory(s)
@@ -111,6 +123,9 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 		s.egress = deps.Egress(cfg)
 	}
 	go s.callWorker()
+	if s.store != nil {
+		go s.concatSweeper()
+	}
 	if s.egress != nil {
 		go s.egressMonitor()
 	}
@@ -170,6 +185,12 @@ type smsEvent struct {
 	Content    string `json:"content"`
 	At         string `json:"at"`
 	Generation int64  `json:"generation"`
+	// Concatenated SMS (UDH IEI 0x00 / 0x08): the core delivers and
+	// acknowledges every part on its own; reassembly happens here.
+	ConcatReference int `json:"concat_reference"`
+	ConcatTotal     int `json:"concat_total"`
+	ConcatSequence  int `json:"concat_sequence"`
+	ConcatRefBits   int `json:"concat_ref_bits"`
 }
 
 // StoreSMS durably and idempotently stores an inbound SMS before returning.
@@ -183,15 +204,74 @@ func (s *Session) StoreSMS(eventJSON string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if event.ConcatTotal > 1 {
+		// Store the part durably (the core RP-ACKs it once we return) and
+		// notify only the reassembled message.
+		complete, inserted, err := s.store.SaveSMSPart(ctx, store.SMSPart{SIM: s.ID, MessageID: event.MessageID, Sender: event.Sender, Content: event.Content, At: event.At, RefBits: event.ConcatRefBits, Ref: event.ConcatReference, Total: event.ConcatTotal, Seq: event.ConcatSequence}, s.now())
+		if err != nil {
+			return err
+		}
+		if inserted {
+			s.log.Info("SMS part stored", "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
+		}
+		if complete != nil {
+			s.smsStored(*complete)
+		}
+		return nil
+	}
 	inserted, err := s.store.SaveSMS(ctx, store.SMS{SIM: s.ID, MessageID: event.MessageID, Direction: "in", Peer: event.Sender, Content: event.Content, At: event.At})
 	if err != nil {
 		return err
 	}
 	if inserted {
-		s.log.Info("SMS stored", "message_id", event.MessageID)
-		s.notify.Send(notify.Event{Type: "sms", SIM: s.ID, Peer: event.Sender, Content: event.Content, At: event.At})
+		s.smsStored(store.SMS{SIM: s.ID, MessageID: event.MessageID, Peer: event.Sender, Content: event.Content, At: event.At})
 	}
 	return nil
+}
+
+// smsStored logs and notifies one newly stored (or reassembled) message.
+func (s *Session) smsStored(m store.SMS) {
+	s.log.Info("SMS stored", "message_id", m.MessageID)
+	s.notify.Send(notify.Event{Type: "sms", SIM: s.ID, Peer: m.Peer, Content: m.Content, At: m.At})
+}
+
+func (s *Session) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
+}
+
+// concatSweeper stores multipart messages whose missing parts never came
+// (after concatTimeout) with store.IncompleteMarker. It runs once at start so
+// parts left over from before a restart are handled too.
+func (s *Session) concatSweeper() {
+	interval := s.concatTimeout / 4
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		expired, err := s.store.ExpireSMSParts(ctx, s.ID, s.now(), s.concatTimeout)
+		cancel()
+		if err != nil {
+			s.log.Warn("expiring SMS parts failed", "error", err)
+		}
+		for _, m := range expired {
+			s.log.Warn("multipart SMS stored incomplete after timeout", "message_id", m.MessageID)
+			s.smsStored(m)
+		}
+		select {
+		case <-s.done:
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 type statusEvent struct {
