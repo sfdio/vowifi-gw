@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	mobilecore "github.com/sfdio/vowifi-gw/core"
 	"github.com/sfdio/vowifi-gw/internal/apdu"
 	"github.com/sfdio/vowifi-gw/internal/config"
 	"github.com/sfdio/vowifi-gw/internal/egress"
@@ -31,7 +32,7 @@ func main() {
 	check := flag.Bool("check", false, "validate the configuration and exit")
 	flag.Parse()
 	if *showVersion {
-		fmt.Printf("vowifid %s (pcsc=%v)\n", version, apdu.PCSCAvailable)
+		fmt.Printf("vowifid %s (pcsc=%v amr-nb=%v)\n", version, apdu.PCSCAvailable, mobilecore.AMRNBAvailable())
 		return
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))

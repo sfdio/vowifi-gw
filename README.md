@@ -30,19 +30,25 @@ deploy/                   示例配置、systemd 单元
 需要 Go 1.26（`go.mod` 声明 `go 1.26.3`，旧版 Go 设置 `GOTOOLCHAIN=auto` 会自动下载）。
 
 ```sh
-# 方式 A：仅 AT 串口（Quectel），纯 Go，无需 cgo
-CGO_ENABLED=0 go build -o vowifid ./cmd/vowifid
+# 推荐：cgo 构建，自动编译内置的 AMR-NB 编解码器（需要 gcc/g++，无需系统 AMR 库）
+sudo apt-get install -y gcc g++
+CGO_ENABLED=1 go build -o vowifid ./cmd/vowifid
 
-# 方式 B：同时支持 PC/SC 读卡器（需要 cgo 与 libpcsclite）
-sudo apt-get install -y gcc libpcsclite-dev pkg-config pcscd
+# 同时支持 PC/SC 读卡器（另需 libpcsclite）
+sudo apt-get install -y gcc g++ libpcsclite-dev pkg-config pcscd
 CGO_ENABLED=1 go build -tags pcsc -o vowifid ./cmd/vowifid
 
-./vowifid -version      # 显示是否编译了 pcsc 支持
+# 纯 Go（无 cgo）：只有 AT 串口，语音只协商 PCMA
+CGO_ENABLED=0 go build -o vowifid ./cmd/vowifid
+
+./vowifid -version      # 显示是否编译了 pcsc 与 AMR-NB
 ```
 
-AMR-NB：Linux 构建使用核心自带的 stub（只协商 PCMA/G.711 A-law + telephone-event）。
-opencore-amr 源码保留在 `core/third_party/opencore-amr`，但只有 macOS/iOS 的 cgo 路径；
-如运营商强制 AMR，需要自行为 Linux 增加 cgo 绑定（TODO）。
+语音编解码：PCMA（G.711 A-law）始终是首选。`CGO_ENABLED=1` 的 Linux 构建会用 cgo 直接编译
+`core/third_party/opencore-amr` 里的 AMR-NB 源码（`core/internal/amrnb`，首次编译约十几秒，之后有缓存），
+此时 SDP offer 为 `PCMA(8)`、`AMR/8000 mode-set=7(97)`、`telephone-event(101)`，运营商强制 AMR 时也能通话；
+支持 octet-aligned 与 bandwidth-efficient 两种打包。`CGO_ENABLED=0` 或加 `-tags noamrcodec` 时退回只协商 PCMA 的 stub。
+opencore-amr 只带 AMR-WB **解码器**、没有编码器，所以不提供 AMR-WB（双向通话需要编码）。
 
 ## 运行
 
@@ -243,7 +249,8 @@ docker run -d --device /dev/ttyUSB2 --group-add dialout \
 ## 测试
 
 ```sh
-go vet ./... && go test ./...
+CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...
+CGO_ENABLED=1 go vet ./... && CGO_ENABLED=1 go test ./...   # 含 AMR-NB 编解码往返测试
 CGO_ENABLED=1 go test -race ./core/internal/vowifi/imscore/ ./internal/...
 CGO_ENABLED=1 go vet -tags pcsc ./... && CGO_ENABLED=1 go test -tags pcsc ./internal/...
 # 出口的真实二进制集成测试（PATH 里没有 sing-box / xray 时自动跳过）
@@ -259,7 +266,7 @@ go test ./internal/egress/ -run Golden -update
 | --- | --- | --- |
 | [iebb/NekokoLPA2](https://github.com/iebb/NekokoLPA2) | MIT | `mobilecore/` 整体导入为 `core/`（提交 ef0673a5）：IKEv2/EAP-AKA、ESP、IMS 注册、SMS、通话与 RTP |
 | swu-go（随 NekokoLPA2 附带，作者 iniwex5） | MIT | `core/third_party/swu-go`：SWu IKEv2/IPsec |
-| opencore-amr | Apache-2.0 | `core/third_party/opencore-amr`（Linux 默认不编译） |
+| opencore-amr | Apache-2.0 | `core/third_party/opencore-amr`：AMR-NB 编解码（Linux cgo 构建时经 `core/internal/amrnb` 从源码编译） |
 | 运营商配置数据（随 NekokoLPA2 附带） | MIT | `core/internal/vowifi/carrier/data` |
 | emiago/sipgo、gVisor、modernc.org/sqlite、ebfe/scard、gobwas/ws 等 | 见 go.mod | 作为依赖引用 |
 

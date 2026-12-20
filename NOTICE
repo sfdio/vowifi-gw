@@ -20,9 +20,10 @@ depends on the following third-party work, each under its own license:
    core/third_party/swu-go/PATCHES.md.
 
 3. opencore-amr (core/third_party/opencore-amr) — Apache License 2.0, see
-   core/third_party/opencore-amr/LICENSE and UPSTREAM.txt. Only built when the
-   `amrcodec` build tag is used on a supported target; the default Linux build
-   uses the PCMA-only stub.
+   core/third_party/opencore-amr/LICENSE and UPSTREAM.txt. The AMR-NB encoder and
+   decoder are compiled from these unmodified sources by cgo on Linux
+   (core/internal/amrnb) when CGO_ENABLED=1; CGO_ENABLED=0 or -tags noamrcodec
+   builds use the PCMA-only stub.
 
 4. Carrier profile data (core/internal/vowifi/carrier/data) — MIT, see
    core/internal/vowifi/carrier/data/LICENSE and UPSTREAM.md.

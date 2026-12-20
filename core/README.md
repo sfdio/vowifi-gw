@@ -114,6 +114,8 @@ from compiling a framework.
 The iOS session preserves PCMA preference and the existing AMR-NB mode-7
 fallback, including octet-aligned and bandwidth-efficient RTP packetization,
 plus RFC 4733 DTMF. Native PCM remains mono 8 kHz signed16 for either codec.
-Targets without a compiled AMR library advertise PCMA only. Carrier
+On Linux with CGO_ENABLED=1 the same AMR-NB sources are compiled directly by
+cgo (`internal/amrnb`, no prebuilt archive). Targets without a compiled AMR
+library (CGO_ENABLED=0, `-tags noamrcodec`) advertise PCMA only. Carrier
 registration, Bluetooth stability, audio quality and background reachability
 require real-device verification; compilation alone is not proof of them.
