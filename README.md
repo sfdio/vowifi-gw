@@ -303,6 +303,19 @@ docker run -d --device /dev/ttyUSB2 --group-add dialout \
   -p 127.0.0.1:7575:7575 vowifid
 ```
 容器内 `web.listen` 需设为 `0.0.0.0:7575` 并配置 token。PC/SC 方式可挂载宿主的 `/run/pcscd`。
+`--device` 只映射启动时存在的节点：模组拔插后重新枚举的设备进不了容器，需要无人值守恢复时建议用 systemd 部署。
+
+systemd 单元为 `Type=notify`：启动完成后 vowifid 发送 `READY=1`；配置了 `WatchdogSec=120`，
+每 60 秒在数据库能正常应答时发送 `WATCHDOG=1`，进程卡死时由 systemd 重启（`Restart=on-failure`）。
+不在 systemd 下运行时这些通知自动跳过（纯 Go 实现，无需 libsystemd）。
+
+数据库备份：默认每 24 小时用 `VACUUM INTO` 在 `data_dir/backups/` 写一份一致的副本（权限 0600），保留最新 7 份：
+
+```yaml
+backup: {interval: 24h, keep: 7}   # disabled: true 关闭
+```
+
+恢复时停止服务，把某个 `vowifid-<时间>.db` 复制为 `data_dir/vowifid.db`（并删除旧的 `-wal` / `-shm`）再启动。
 
 ## 相对上游的修改（通话）
 

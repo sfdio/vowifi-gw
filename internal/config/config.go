@@ -26,6 +26,8 @@ type Config struct {
 	SMS     SMS    `yaml:"sms"`
 	// Recovery configures unattended restarts of failed SIM sessions.
 	Recovery Recovery `yaml:"recovery"`
+	// Backup configures periodic SQLite backups into data_dir/backups.
+	Backup Backup `yaml:"backup"`
 	// Egress holds proxy-core settings shared by all SIMs.
 	Egress Egress `yaml:"egress"`
 	// Proxies is the proxy library SIMs pick their egress from.
@@ -113,6 +115,14 @@ func (r *Recovery) ApplyDefaults() {
 	if r.StableAfter == 0 {
 		r.StableAfter = 10 * time.Minute
 	}
+}
+
+// Backup: a consistent copy of the database (VACUUM INTO) every Interval
+// (default 24h) into data_dir/backups, keeping the newest Keep (default 7).
+type Backup struct {
+	Disabled bool          `yaml:"disabled"`
+	Interval time.Duration `yaml:"interval"`
+	Keep     int           `yaml:"keep"`
 }
 
 // Web configures the HTTP panel and JSON API.
@@ -282,6 +292,15 @@ func (c *Config) Validate() error {
 		return errors.New("recovery: durations must be positive and initial_backoff <= max_backoff")
 	}
 	c.Recovery.ApplyDefaults()
+	if c.Backup.Interval == 0 {
+		c.Backup.Interval = 24 * time.Hour
+	}
+	if c.Backup.Keep == 0 {
+		c.Backup.Keep = 7
+	}
+	if c.Backup.Interval < time.Hour || c.Backup.Keep < 1 {
+		return errors.New("backup: interval must be at least 1h and keep at least 1")
+	}
 	if c.SMS.ConcatTimeout == 0 {
 		c.SMS.ConcatTimeout = DefaultConcatTimeout
 	}

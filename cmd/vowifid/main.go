@@ -20,6 +20,7 @@ import (
 	"github.com/sfdio/vowifi-gw/internal/egress"
 	"github.com/sfdio/vowifi-gw/internal/gateway"
 	"github.com/sfdio/vowifi-gw/internal/notify"
+	"github.com/sfdio/vowifi-gw/internal/sdnotify"
 	"github.com/sfdio/vowifi-gw/internal/store"
 	"github.com/sfdio/vowifi-gw/internal/web"
 )
@@ -119,6 +120,16 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if !cfg.Backup.Disabled {
+		go st.RunBackups(ctx, filepath.Join(cfg.DataDir, "backups"), cfg.Backup.Interval, cfg.Backup.Keep, log)
+	}
+	// systemd Type=notify / WatchdogSec: no-ops outside systemd. The watchdog
+	// ping is withheld while the database does not answer.
+	go sdnotify.Watchdog(ctx, st.Ping, func(err error) { log.Warn("watchdog health check failed", "error", err) })
+	if _, err := sdnotify.Notify("READY=1"); err != nil {
+		log.Warn("sd_notify READY failed", "error", err)
+	}
+	defer func() { _, _ = sdnotify.Notify("STOPPING=1") }()
 	handler := web.New(cfg.Web, sims, order, st, log).WithNotifications(notifier)
 	err = web.ListenAndServe(ctx, cfg.Web, handler, log)
 	if err != nil && !errors.Is(err, context.Canceled) {

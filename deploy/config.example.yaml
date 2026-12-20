@@ -26,6 +26,11 @@ notify:
 #   give_up_after: 0     # 0 = keep retrying
 #   # disabled: true
 
+# backup:               # VACUUM INTO data_dir/backups (owner-only)
+#   interval: 24h
+#   keep: 7
+#   # disabled: true
+
 # sms:
 #   concat_timeout: 24h   # multipart SMS missing parts after this are stored with "[incomplete]"
 
