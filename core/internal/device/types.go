@@ -83,6 +83,7 @@ type SMSMessage struct {
 	StorageStatus          SMSStorageStatus `json:"storageStatus"`
 	Direction              SMSDirection     `json:"direction"`
 	From                   string           `json:"from,omitempty"`
+	FromKind               string           `json:"fromKind,omitempty"` // type of number: international, national, alphanumeric, …; "" unknown
 	To                     string           `json:"to,omitempty"`
 	ServiceCenter          string           `json:"serviceCenter,omitempty"`
 	Text                   string           `json:"text"`

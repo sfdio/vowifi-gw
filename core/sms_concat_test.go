@@ -121,3 +121,26 @@ func TestGSM7FillBitsAfterHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestSenderKindReachesHost(t *testing.T) {
+	// SMS-DELIVER from alphanumeric sender "AB" (TOA 0xD0, 4 useful
+	// semi-octets), 8-bit concat UDH, UCS-2 "A".
+	tpdu := []byte{0x40, 4, 0xd0, 0x41, 0x21, 0, 8, 0x62, 0x90, 0x60, 0, 0, 0, 0, 8, 5, 0, 3, 42, 2, 1, 0, 0x41}
+	message, handled, err := decodeIncomingSMS(tpdu)
+	if err != nil || !handled || message.Sender != "AB" || message.SenderKind != "alphanumeric" {
+		t.Fatalf("decoded %+v %v", message, err)
+	}
+	var event map[string]any
+	host := &fakeHost{store: func(input string) error { return json.Unmarshal([]byte(input), &event) }}
+	if err := NewEngine(host).storeIncomingSMSMessage(context.Background(), cardConfig{ICCID: "test-sim"}, message); err != nil {
+		t.Fatal(err)
+	}
+	if event["sender_kind"] != "alphanumeric" {
+		t.Fatalf("event %+v", event)
+	}
+	// International numeric sender.
+	tpdu[1], tpdu[2], tpdu[3], tpdu[4] = 3, 0x91, 0x88, 0xf8
+	if message, _, err = decodeIncomingSMS(tpdu); err != nil || message.SenderKind != "international" {
+		t.Fatalf("international: %+v %v", message, err)
+	}
+}

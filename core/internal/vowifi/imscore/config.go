@@ -93,7 +93,9 @@ type Config struct {
 // InboundSMS is a decoded SMS-DELIVER or SMS-STATUS-REPORT TPDU.
 // HasTimestamp distinguishes a decoded service-centre timestamp from zero time.
 type InboundSMS struct {
-	Sender          string
+	Sender string
+	// SenderKind is the TP-OA type of number (device.SMSMessage.FromKind).
+	SenderKind      string
 	Content         string
 	Timestamp       time.Time
 	HasTimestamp    bool

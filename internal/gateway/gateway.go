@@ -228,10 +228,13 @@ type smsEvent struct {
 	Generation int64  `json:"generation"`
 	// Concatenated SMS (UDH IEI 0x00 / 0x08): the core delivers and
 	// acknowledges every part on its own; reassembly happens here.
-	ConcatReference int `json:"concat_reference"`
-	ConcatTotal     int `json:"concat_total"`
-	ConcatSequence  int `json:"concat_sequence"`
-	ConcatRefBits   int `json:"concat_ref_bits"`
+	// SenderKind is the TP-OA type of number (alphanumeric, international,
+	// …), used to keep distinct originators apart when reassembling.
+	SenderKind      string `json:"sender_kind"`
+	ConcatReference int    `json:"concat_reference"`
+	ConcatTotal     int    `json:"concat_total"`
+	ConcatSequence  int    `json:"concat_sequence"`
+	ConcatRefBits   int    `json:"concat_ref_bits"`
 	// The part's undecoded user data (hex), joined before decoding.
 	ConcatAlphabet string `json:"concat_alphabet"`
 	ConcatPayload  string `json:"concat_payload"`
@@ -260,7 +263,7 @@ func (s *Session) StoreSMS(eventJSON string) error {
 	if event.ConcatTotal > 1 {
 		// Store the part durably (the core RP-ACKs it once we return) and
 		// notify only the reassembled message.
-		part := store.SMSPart{SIM: s.ID, MessageID: event.MessageID, Sender: event.Sender, Content: event.Content, At: event.At, RefBits: event.ConcatRefBits, Ref: event.ConcatReference, Total: event.ConcatTotal, Seq: event.ConcatSequence,
+		part := store.SMSPart{SIM: s.ID, MessageID: event.MessageID, Sender: event.Sender, SenderKind: event.SenderKind, Content: event.Content, At: event.At, RefBits: event.ConcatRefBits, Ref: event.ConcatReference, Total: event.ConcatTotal, Seq: event.ConcatSequence,
 			LockingShift: langOrNone(event.ConcatLock), SingleShift: langOrNone(event.ConcatShift)}
 		if event.ConcatAlphabet != "" {
 			if raw, err := hex.DecodeString(event.ConcatPayload); err == nil {

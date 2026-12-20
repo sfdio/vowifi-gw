@@ -640,6 +640,9 @@ func decodeDeliverPDU(
 	firstOctet byte,
 	message *SMSMessage,
 ) error {
+	if cursor.index+1 < len(cursor.data) {
+		message.FromKind = addressKind(cursor.data[cursor.index+1])
+	}
 	address, err := readTPAddress(cursor)
 	if err != nil {
 		return err
@@ -807,6 +810,27 @@ func readTPAddress(cursor *pduCursor) (string, error) {
 		return decodeGSM7(septets)
 	}
 	return decodeNumericAddress(value, int(length), toa), nil
+}
+
+// addressKind names the type of number of a TP address (3GPP TS 23.040
+// §9.1.2.5), so the gateway can tell e.g. an alphanumeric sender ID made of
+// digits from a numeric short code.
+func addressKind(toa byte) string {
+	switch toa & 0x70 {
+	case 0x10:
+		return "international"
+	case 0x20:
+		return "national"
+	case 0x30:
+		return "network"
+	case 0x40:
+		return "subscriber"
+	case 0x50:
+		return "alphanumeric"
+	case 0x60:
+		return "abbreviated"
+	}
+	return ""
 }
 
 func hasZeroGSM7Padding(data []byte, septetCount int) bool {

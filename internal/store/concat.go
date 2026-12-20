@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
 )
 
 // IncompleteMarker prefixes a concatenated SMS stored after its reassembly
@@ -51,6 +50,8 @@ CREATE TABLE IF NOT EXISTS sms_parts (
   payload BLOB,
   lang_lock INTEGER NOT NULL DEFAULT -1,
   lang_shift INTEGER NOT NULL DEFAULT -1,
+  group_id TEXT NOT NULL DEFAULT '',
+  standalone INTEGER NOT NULL DEFAULT 0,
   UNIQUE (sim, message_id)
 );
 CREATE INDEX IF NOT EXISTS sms_parts_received ON sms_parts(received_at);
@@ -58,8 +59,9 @@ CREATE INDEX IF NOT EXISTS sms_parts_assembled ON sms_parts(sim, assembled_id);
 `
 
 // migrateConcat brings an sms_parts table from an earlier version up to
-// date: the raw-payload columns, and the reassembly key on the normalized
-// sender instead of the sender string as received.
+// date: the raw-payload columns, the reassembly key on the normalized
+// sender, and explicit groups (several messages with one key can be open at
+// once).
 func migrateConcat(ctx context.Context, db *sql.DB) error {
 	have := map[string]bool{}
 	rows, err := db.QueryContext(ctx, `PRAGMA table_info(sms_parts)`)
@@ -83,6 +85,8 @@ func migrateConcat(ctx context.Context, db *sql.DB) error {
 		{"payload", `ALTER TABLE sms_parts ADD COLUMN payload BLOB`},
 		{"lang_lock", `ALTER TABLE sms_parts ADD COLUMN lang_lock INTEGER NOT NULL DEFAULT -1`},
 		{"lang_shift", `ALTER TABLE sms_parts ADD COLUMN lang_shift INTEGER NOT NULL DEFAULT -1`},
+		{"group_id", `ALTER TABLE sms_parts ADD COLUMN group_id TEXT NOT NULL DEFAULT ''`},
+		{"standalone", `ALTER TABLE sms_parts ADD COLUMN standalone INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if !have[col.name] {
 			if _, err := db.ExecContext(ctx, col.ddl); err != nil {
@@ -90,49 +94,105 @@ func migrateConcat(ctx context.Context, db *sql.DB) error {
 			}
 		}
 	}
-	// Fill sender_key for rows written before it existed.
-	rows, err = db.QueryContext(ctx, `SELECT id, sender FROM sms_parts WHERE sender_key=''`)
-	if err != nil {
+	if _, err := db.ExecContext(ctx, `DROP INDEX IF EXISTS sms_parts_open; DROP INDEX IF EXISTS sms_parts_open_key;`); err != nil {
 		return err
 	}
-	type fix struct {
-		id  int64
-		key string
-	}
-	var fixes []fix
-	for rows.Next() {
-		var f fix
-		var sender string
-		if err := rows.Scan(&f.id, &sender); err != nil {
-			rows.Close()
-			return err
-		}
-		f.key = NormalizeSender(sender)
-		fixes = append(fixes, f)
-	}
-	rows.Close()
-	for _, f := range fixes {
-		if _, err := db.ExecContext(ctx, `UPDATE sms_parts SET sender_key=? WHERE id=?`, f.key, f.id); err != nil {
+	if !have["group_id"] {
+		// Rows from before groups existed: recompute the sender key with
+		// the current (stricter) normalization and put every row in a
+		// group. Finished rows form the group of their message; open rows
+		// of one key share a group unless a sequence number repeats, in
+		// which case the repeat starts another group.
+		if err := regroupLegacyParts(ctx, db); err != nil {
 			return err
 		}
 	}
-	// Normalizing may make two open parts collide; keep such leftovers apart
-	// (they expire as incomplete) rather than fail the unique index.
-	if _, err := db.ExecContext(ctx, `UPDATE sms_parts SET sender_key = sender_key || '#' || id WHERE assembled_id='' AND id NOT IN (SELECT MIN(id) FROM sms_parts WHERE assembled_id='' GROUP BY sim, sender_key, ref_bits, ref, total, seq)`); err != nil {
-		return err
-	}
-	_, err = db.ExecContext(ctx, `DROP INDEX IF EXISTS sms_parts_open;
-CREATE UNIQUE INDEX IF NOT EXISTS sms_parts_open_key ON sms_parts(sim, sender_key, ref_bits, ref, total, seq) WHERE assembled_id='';`)
+	_, err = db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS sms_parts_open_group ON sms_parts(sim, group_id, seq) WHERE assembled_id='';
+CREATE INDEX IF NOT EXISTS sms_parts_key ON sms_parts(sim, sender_key, ref_bits, ref, total);`)
 	return err
 }
 
-// NormalizeSender is the sender as a reassembly key: the same originator can
-// reach the gateway as "+15550100001", "tel:+1-555-010-0001",
-// "sip:+15550100001@ims.example;user=phone" or (TON unknown) "15550100001"
-// for different parts of one message. Numeric senders reduce to their
-// digits; alphanumeric ones are case-folded with spaces removed.
-func NormalizeSender(sender string) string {
-	s := strings.TrimSpace(sender)
+func regroupLegacyParts(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `SELECT id, sim, sender, ref_bits, ref, total, seq, message_id, assembled_id FROM sms_parts ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	type row struct {
+		id                         int64
+		sim, sender, mid, assembly string
+		bits, ref, total, seq      int
+	}
+	var all []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.sim, &r.sender, &r.bits, &r.ref, &r.total, &r.seq, &r.mid, &r.assembly); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	type openGroup struct {
+		id   string
+		seqs map[int]bool
+	}
+	groups := map[partKey][]*openGroup{}
+	for _, r := range all {
+		key := NormalizeSender(r.sender)
+		group := r.assembly
+		if group == "" {
+			k := partKey{r.sim, key, r.bits, r.ref, r.total}
+			var g *openGroup
+			for _, cand := range groups[k] {
+				if !cand.seqs[r.seq] {
+					g = cand
+					break
+				}
+			}
+			if g == nil {
+				g = &openGroup{id: r.mid, seqs: map[int]bool{}}
+				groups[k] = append(groups[k], g)
+			}
+			g.seqs[r.seq] = true
+			group = g.id
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE sms_parts SET sender_key=?, group_id=? WHERE id=?`, key, group, r.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Sender kinds the core reports for the originating address (TP-OA type of
+// number). Empty means not reported; the kind is then inferred from the
+// address text.
+const (
+	SenderAlphanumeric  = "alphanumeric"
+	SenderInternational = "international"
+)
+
+// NormalizeSender is the sender as a reassembly key (see SenderKey) when
+// the core did not report the type of number.
+func NormalizeSender(sender string) string { return SenderKey(sender, "") }
+
+// SenderKey is the sender as a reassembly key. It only removes formatting
+// that cannot distinguish two originators: "+15550100001",
+// "tel:+1-555-010-0001" and "<sip:+15550100001@ims.example;user=phone>" are
+// one key. It deliberately keeps apart what may be different originators:
+// an international number and the same digits without "+" (TON unknown or
+// national), a numeric short code and an alphanumeric sender ID made of
+// digits, and alphanumeric IDs differing in case or spacing. Parts of one
+// message carry the identical TP-OA, so a stricter key never splits a real
+// message; a looser one can join two.
+func SenderKey(sender, kind string) string {
+	raw := strings.TrimSpace(sender)
+	if kind == SenderAlphanumeric {
+		return "a:" + raw
+	}
+	s := raw
 	if i := strings.IndexByte(s, '<'); i >= 0 {
 		if j := strings.IndexByte(s[i:], '>'); j > 0 {
 			s = s[i+1 : i+j]
@@ -151,26 +211,31 @@ func NormalizeSender(sender string) string {
 	if semi := strings.IndexByte(s, ';'); semi >= 0 {
 		s = s[:semi]
 	}
+	s = strings.TrimSpace(s)
 	var digits strings.Builder
 	numeric := s != ""
-	for _, r := range s {
+	plus := false
+	for i, r := range s {
 		switch {
 		case r >= '0' && r <= '9':
 			digits.WriteRune(r)
-		case r == '+' || r == '-' || r == ' ' || r == '.' || r == '(' || r == ')':
+		case r == '+' && i == 0:
+			plus = true
+		case r == '-' || r == ' ' || r == '.' || r == '(' || r == ')':
 		default:
 			numeric = false
 		}
 	}
-	if numeric && digits.Len() > 0 {
-		return digits.String()
+	if !numeric || digits.Len() == 0 {
+		return "a:" + raw
 	}
-	return strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
-			return -1
-		}
-		return unicode.ToLower(r)
-	}, strings.TrimSpace(sender))
+	switch {
+	case plus || kind == SenderInternational:
+		return "+" + digits.String()
+	case kind != "":
+		return kind + ":" + digits.String()
+	}
+	return digits.String()
 }
 
 // SMSPart is one segment of a concatenated (UDH IEI 0x00 / 0x08) SMS.
@@ -178,12 +243,19 @@ type SMSPart struct {
 	SIM       string
 	MessageID string // the core's idempotent per-part id
 	Sender    string
-	Content   string // this part decoded on its own
-	At        string // service-centre timestamp of this part
-	RefBits   int    // 8 or 16 (0 when the core did not say)
-	Ref       int
-	Total     int
-	Seq       int
+	// SenderKind is the type of number of Sender as the core reported it
+	// (SenderAlphanumeric, SenderInternational, "national", …; "" if
+	// unknown). It keeps distinct originators apart in the reassembly key.
+	SenderKind string
+	Content    string // this part decoded on its own
+	// At is the service-centre timestamp of this part (RFC 3339). Empty,
+	// unparseable or zero means unknown: it then never proves two parts
+	// belong together.
+	At      string
+	RefBits int // 8 or 16 (0 when the core did not say)
+	Ref     int
+	Total   int
+	Seq     int
 	// Alphabet ("gsm7", "ucs2", "8bit") and Payload are the part's undecoded
 	// user data when the core provides it. Parts that all have it are
 	// joined before decoding, which keeps a GSM-7 escape or a UTF-16
@@ -200,7 +272,7 @@ type partKey struct {
 }
 
 func (p SMSPart) key() partKey {
-	return partKey{p.SIM, NormalizeSender(p.Sender), p.RefBits, p.Ref, p.Total}
+	return partKey{p.SIM, SenderKey(p.Sender, p.SenderKind), p.RefBits, p.Ref, p.Total}
 }
 
 // ErrInvalidPart rejects concatenation metadata out of range.
@@ -227,17 +299,31 @@ type PartResult struct {
 	// Inserted is false for a retransmission of a part already stored.
 	Inserted bool
 	// Messages lists every SMS row this part created or rewrote, to be
-	// notified: the completed message; an older open message with the same
-	// reference that this part proved to be a different message (stored
-	// incomplete); or a message stored incomplete after the timeout that a
-	// late part completed or extended (Revision > 0).
+	// notified: the completed message; the part on its own when it could
+	// belong to more than one message (stored incomplete); or a message
+	// stored incomplete after the timeout that a late part completed or
+	// extended (Revision > 0).
 	Messages []SMS
 }
 
-// SaveSMSPart durably stores one part, keyed by (sim, normalized sender,
-// reference bits, reference, total, sequence), in one transaction with any
-// message it completes. A retransmitted part (same message_id) or a second
-// copy of an open sequence number with identical text is ignored.
+// SaveSMSPart durably stores one part in one transaction with any message
+// it completes.
+//
+// Parts are matched to a message conservatively. A part joins a group
+// (open, or stored incomplete after the timeout) only when that group has
+// the same SIM, normalized sender (SenderKey), reference bits, reference
+// and total, is missing this sequence number, uses a compatible encoding,
+// and was submitted together with it: service-centre timestamps within
+// maxPartSpread of every part, or, when either timestamp is unknown, the
+// parts were received within maxPartSpread. Exactly one such group: the
+// part joins it. None: it opens a new group. Several, and they are not
+// copies of one another: the part is ambiguous (two messages with the same
+// reference interleaved) and is stored on its own, incomplete, instead of
+// being guessed into one of them. Several messages with one key can be open
+// at the same time.
+//
+// A retransmission (same message_id, or same sequence number with identical
+// text and timestamp) is ignored.
 //
 // hook (may be nil) runs inside the same transaction for every message in
 // the result, so the message and its notification outbox rows commit
@@ -250,9 +336,6 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	}
 	if p.Total < 1 || p.Total > 255 || p.Seq < 1 || p.Seq > p.Total || p.Ref < 0 || p.Ref > 65535 {
 		return res, ErrInvalidPart
-	}
-	if p.At == "" {
-		p.At = now.UTC().Format(time.RFC3339)
 	}
 	k := p.key()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -269,66 +352,197 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		return res, tx.Commit() // retransmission
 	}
 
-	open, err := loadParts(ctx, tx, `sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=? AND assembled_id=''`, k.sim, k.senderKey, k.refBits, k.ref, k.n)
+	all, err := loadParts(ctx, tx, `sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=?`, k.sim, k.senderKey, k.refBits, k.ref, k.n)
 	if err != nil {
 		return res, err
 	}
-	if len(open) > 0 {
-		sameSeq := -1
-		for i, o := range open {
-			if o.seq == p.Seq {
-				sameSeq = i
+	me := storedPart{seq: p.Seq, messageID: p.MessageID, sender: p.Sender, content: p.Content, at: p.At, alphabet: p.Alphabet, payload: p.Payload, lock: langOrNone(p, true), shift: langOrNone(p, false), receivedAt: now.UnixMilli()}
+	var candidates []*partGroup
+	for _, g := range groupParts(all) {
+		if have, ok := g.bySeq[p.Seq]; ok {
+			if have.content == me.content && sameTime(have, me) {
+				return res, tx.Commit() // the same part under another id
 			}
+			continue
 		}
-		if sameSeq >= 0 && open[sameSeq].content == p.Content && NormalizeSender(open[sameSeq].sender) == k.senderKey && withinSpread(open, p.At) {
-			// The same part resubmitted with a new timestamp: a duplicate.
-			return res, tx.Commit()
+		if g.standalone || len(g.parts) >= k.n || !g.compatible(me) || !g.together(me) {
+			continue
 		}
-		if sameSeq >= 0 || !withinSpread(open, p.At) {
-			// The reference was reused by a different message while the
-			// old one was still open: close the old one as it is.
-			m, err := s.assemble(ctx, tx, k, open, "")
+		candidates = append(candidates, g)
+	}
+
+	var target *partGroup
+	switch {
+	case len(candidates) == 1:
+		target = candidates[0]
+	case len(candidates) > 1 && equivalent(candidates):
+		// Copies of the same message (resubmitted with a new timestamp):
+		// whichever is completed, the text is the same. Fill the oldest.
+		target = candidates[0]
+	case len(candidates) > 1:
+		// Two messages reusing one reference are interleaved and this part
+		// fits both: store it on its own rather than guess.
+		if err := insertPart(ctx, tx, k, p, now, p.MessageID, "", true); err != nil {
+			return res, err
+		}
+		m, err := s.assemble(ctx, tx, k, []storedPart{me}, p.MessageID, "")
+		if err != nil {
+			return res, err
+		}
+		res.Inserted = true
+		res.Messages = append(res.Messages, *m)
+		if err := runHook(ctx, tx, hook, res.Messages); err != nil {
+			return PartResult{}, err
+		}
+		return res, tx.Commit()
+	}
+
+	res.Inserted = true
+	switch {
+	case target == nil:
+		if err := insertPart(ctx, tx, k, p, now, p.MessageID, "", false); err != nil {
+			return res, err
+		}
+		if k.n == 1 {
+			m, err := s.assemble(ctx, tx, k, []storedPart{me}, p.MessageID, "")
 			if err != nil {
 				return res, err
 			}
 			res.Messages = append(res.Messages, *m)
-			open = nil
 		}
-	}
-
-	if len(open) == 0 {
+	case target.assembledID != "":
 		// A part that arrives after its message was stored incomplete
-		// (timeout sweep) completes that message instead of opening a new
-		// group that would itself time out as a second, broken message.
-		if m, ok, err := s.attachLate(ctx, tx, k, p, now); err != nil {
+		// (timeout sweep) completes or extends that message in place.
+		if err := insertPart(ctx, tx, k, p, now, target.id, target.assembledID, false); err != nil {
 			return res, err
-		} else if ok {
-			res.Inserted = true
-			res.Messages = append(res.Messages, *m)
-			if err := runHook(ctx, tx, hook, res.Messages); err != nil {
-				return PartResult{}, err
-			}
-			return res, tx.Commit()
 		}
-	}
-
-	if err := insertPart(ctx, tx, k, p, now, ""); err != nil {
-		return res, err
-	}
-	res.Inserted = true
-	open = append(open, storedPart{seq: p.Seq, messageID: p.MessageID, sender: p.Sender, content: p.Content, at: p.At, alphabet: p.Alphabet, payload: p.Payload, lock: langOrNone(p, true), shift: langOrNone(p, false)})
-	sort.Slice(open, func(i, j int) bool { return open[i].seq < open[j].seq })
-	if len(open) == p.Total {
-		m, err := s.assemble(ctx, tx, k, open, "")
+		parts := sortedWith(target.parts, me)
+		m, err := s.assemble(ctx, tx, k, parts, target.id, target.assembledID)
 		if err != nil {
 			return res, err
 		}
+		m.Revision = len(parts)
 		res.Messages = append(res.Messages, *m)
+	default:
+		if err := insertPart(ctx, tx, k, p, now, target.id, "", false); err != nil {
+			return res, err
+		}
+		parts := sortedWith(target.parts, me)
+		if len(parts) == k.n {
+			m, err := s.assemble(ctx, tx, k, parts, target.id, "")
+			if err != nil {
+				return res, err
+			}
+			res.Messages = append(res.Messages, *m)
+		}
 	}
 	if err := runHook(ctx, tx, hook, res.Messages); err != nil {
 		return PartResult{}, err
 	}
 	return res, tx.Commit()
+}
+
+// partGroup is the stored parts of one (possibly finished) message.
+type partGroup struct {
+	id, assembledID string
+	standalone      bool
+	parts           []storedPart
+	bySeq           map[int]storedPart
+	firstRow        int64
+}
+
+// groupParts splits the parts of one key into their groups, oldest first.
+func groupParts(all []storedPart) []*partGroup {
+	byID := map[string]*partGroup{}
+	var out []*partGroup
+	for _, p := range all {
+		g := byID[p.groupID]
+		if g == nil {
+			g = &partGroup{id: p.groupID, assembledID: p.assembledID, bySeq: map[int]storedPart{}, firstRow: p.rowID}
+			byID[p.groupID] = g
+			out = append(out, g)
+		}
+		g.standalone = g.standalone || p.standalone
+		if p.rowID < g.firstRow {
+			g.firstRow = p.rowID
+		}
+		g.parts = append(g.parts, p)
+		g.bySeq[p.seq] = p
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].firstRow < out[j].firstRow })
+	for _, g := range out {
+		sort.Slice(g.parts, func(i, j int) bool { return g.parts[i].seq < g.parts[j].seq })
+	}
+	return out
+}
+
+// compatible reports whether p could be another part of g's message: the
+// same alphabet (and GSM-7 language tables) wherever both are known.
+func (g *partGroup) compatible(p storedPart) bool {
+	for _, o := range g.parts {
+		if o.alphabet == "" || p.alphabet == "" {
+			continue
+		}
+		if o.alphabet != p.alphabet || o.lock != p.lock || o.shift != p.shift {
+			return false
+		}
+	}
+	return true
+}
+
+// together reports whether p was submitted together with every part of g.
+func (g *partGroup) together(p storedPart) bool {
+	for _, o := range g.parts {
+		if !closeInTime(o, p) {
+			return false
+		}
+	}
+	return true
+}
+
+// closeInTime compares service-centre timestamps when both are known and
+// reception times otherwise.
+func closeInTime(a, b storedPart) bool {
+	ta, oka := sctsOf(a.at)
+	tb, okb := sctsOf(b.at)
+	d := time.Duration(a.receivedAt-b.receivedAt) * time.Millisecond
+	if oka && okb {
+		d = ta.Sub(tb)
+	}
+	return d <= maxPartSpread && d >= -maxPartSpread
+}
+
+func sameTime(a, b storedPart) bool {
+	ta, oka := sctsOf(a.at)
+	tb, okb := sctsOf(b.at)
+	if oka && okb {
+		return ta.Equal(tb)
+	}
+	return !oka && !okb && a.at == b.at && closeInTime(a, b)
+}
+
+// equivalent reports whether the groups hold the same text for every
+// sequence number any of them has: copies of one message.
+func equivalent(groups []*partGroup) bool {
+	for _, g := range groups[1:] {
+		for seq, p := range g.bySeq {
+			if o, ok := groups[0].bySeq[seq]; !ok || o.content != p.content {
+				return false
+			}
+		}
+		for seq := range groups[0].bySeq {
+			if _, ok := g.bySeq[seq]; !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func sortedWith(parts []storedPart, p storedPart) []storedPart {
+	out := append(append([]storedPart(nil), parts...), p)
+	sort.Slice(out, func(i, j int) bool { return out[i].seq < out[j].seq })
+	return out
 }
 
 // OutboxHook queues the notification of m inside the transaction that
@@ -357,61 +571,26 @@ func langOrNone(p SMSPart, locking bool) int {
 	return p.SingleShift
 }
 
-func insertPart(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, now time.Time, assembledID string) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, assembled_id, alphabet, payload, lang_lock, lang_shift) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		p.SIM, p.Sender, k.senderKey, p.RefBits, p.Ref, p.Total, p.Seq, p.MessageID, p.Content, p.At, now.UnixMilli(), assembledID, p.Alphabet, p.Payload, langOrNone(p, true), langOrNone(p, false))
+func insertPart(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, now time.Time, groupID, assembledID string, standalone bool) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, assembled_id, alphabet, payload, lang_lock, lang_shift, group_id, standalone) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		p.SIM, p.Sender, k.senderKey, p.RefBits, p.Ref, p.Total, p.Seq, p.MessageID, p.Content, p.At, now.UnixMilli(), assembledID, p.Alphabet, p.Payload, langOrNone(p, true), langOrNone(p, false), groupID, standalone)
 	return err
 }
 
-// attachLate adds p to the newest message of the same key that was stored
-// incomplete, when p fills one of its gaps and was submitted together with
-// its other parts (SCTS within maxPartSpread). The SMS row is rewritten.
-func (s *Store) attachLate(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, now time.Time) (*SMS, bool, error) {
-	var assembledID string
-	err := tx.QueryRowContext(ctx, `SELECT assembled_id FROM sms_parts WHERE sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=? AND assembled_id<>'' GROUP BY assembled_id HAVING COUNT(*) < ? ORDER BY MAX(received_at) DESC LIMIT 1`,
-		k.sim, k.senderKey, k.refBits, k.ref, k.n, k.n).Scan(&assembledID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	parts, err := loadParts(ctx, tx, `sim=? AND assembled_id=?`, k.sim, assembledID)
-	if err != nil {
-		return nil, false, err
-	}
-	for _, o := range parts {
-		if o.seq == p.Seq {
-			return nil, false, nil
-		}
-	}
-	if !withinSpread(parts, p.At) {
-		return nil, false, nil
-	}
-	if err := insertPart(ctx, tx, k, p, now, assembledID); err != nil {
-		return nil, false, err
-	}
-	parts = append(parts, storedPart{seq: p.Seq, messageID: p.MessageID, sender: p.Sender, content: p.Content, at: p.At, alphabet: p.Alphabet, payload: p.Payload, lock: langOrNone(p, true), shift: langOrNone(p, false)})
-	sort.Slice(parts, func(i, j int) bool { return parts[i].seq < parts[j].seq })
-	m, err := s.assemble(ctx, tx, k, parts, assembledID)
-	if err != nil {
-		return nil, false, err
-	}
-	m.Revision = len(parts)
-	return m, true, nil
-}
-
 type storedPart struct {
+	rowID                 int64
 	seq                   int
 	messageID, sender     string
 	content, at, alphabet string
 	payload               []byte
 	lock, shift           int
 	receivedAt            int64
+	groupID, assembledID  string
+	standalone            bool
 }
 
 func loadParts(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]storedPart, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT seq, message_id, sender, content, at, alphabet, payload, lang_lock, lang_shift, received_at FROM sms_parts WHERE `+where+` ORDER BY seq`, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT id, seq, message_id, sender, content, at, alphabet, payload, lang_lock, lang_shift, received_at, group_id, assembled_id, standalone FROM sms_parts WHERE `+where+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +598,7 @@ func loadParts(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]st
 	var parts []storedPart
 	for rows.Next() {
 		var p storedPart
-		if err := rows.Scan(&p.seq, &p.messageID, &p.sender, &p.content, &p.at, &p.alphabet, &p.payload, &p.lock, &p.shift, &p.receivedAt); err != nil {
+		if err := rows.Scan(&p.rowID, &p.seq, &p.messageID, &p.sender, &p.content, &p.at, &p.alphabet, &p.payload, &p.lock, &p.shift, &p.receivedAt, &p.groupID, &p.assembledID, &p.standalone); err != nil {
 			return nil, err
 		}
 		parts = append(parts, p)
@@ -427,26 +606,15 @@ func loadParts(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]st
 	return parts, rows.Err()
 }
 
-func parseAt(at string) (time.Time, bool) {
+// sctsOf parses a service-centre timestamp. The zero time and anything
+// before the SCTS range (1990) are "unknown", like an empty or unparseable
+// value.
+func sctsOf(at string) (time.Time, bool) {
 	t, err := time.Parse(time.RFC3339Nano, at)
-	return t, err == nil
-}
-
-// withinSpread reports whether at lies within maxPartSpread of every part.
-// Unparseable timestamps never split a group.
-func withinSpread(parts []storedPart, at string) bool {
-	t, ok := parseAt(at)
-	if !ok {
-		return true
+	if err != nil || t.Year() < 1990 {
+		return time.Time{}, false
 	}
-	for _, o := range parts {
-		if ot, ok := parseAt(o.at); ok {
-			if d := t.Sub(ot); d > maxPartSpread || d < -maxPartSpread {
-				return false
-			}
-		}
-	}
-	return true
+	return t, true
 }
 
 // joinText decodes consecutive parts: from their joined raw payloads when
@@ -475,10 +643,10 @@ func joinText(run []storedPart) string {
 	return b.String()
 }
 
-// assemble joins parts (sorted by seq) into one SMS row and closes the group.
-// Missing sequence numbers make it incomplete. With id set it rewrites that
-// existing message instead of creating one.
-func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart, id string) (*SMS, error) {
+// assemble joins parts (sorted by seq) of group groupID into one SMS row
+// and closes the group. Missing sequence numbers make it incomplete. With
+// assembledID set it rewrites that existing message instead of creating one.
+func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart, groupID, assembledID string) (*SMS, error) {
 	incomplete := len(parts) < k.n
 	var body strings.Builder
 	if incomplete {
@@ -500,31 +668,39 @@ func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []sto
 	for ; incomplete && next <= k.n; next++ {
 		body.WriteString(MissingPartMarker)
 	}
-	at, earliest := parts[0].at, time.Time{}
+	at, earliest := "", time.Time{}
+	firstReceived := parts[0].receivedAt
 	for _, part := range parts {
-		if t, ok := parseAt(part.at); ok && (earliest.IsZero() || t.Before(earliest)) {
+		if t, ok := sctsOf(part.at); ok && (earliest.IsZero() || t.Before(earliest)) {
 			earliest, at = t, part.at
 		}
+		if part.receivedAt < firstReceived {
+			firstReceived = part.receivedAt
+		}
 	}
-	if id == "" {
+	if at == "" {
+		// No usable service-centre timestamp: show when it was received.
+		at = time.UnixMilli(firstReceived).UTC().Format(time.RFC3339)
+	}
+	if assembledID == "" {
 		ids := make([]string, 0, len(parts))
 		for _, part := range parts {
 			ids = append(ids, part.messageID)
 		}
 		sort.Strings(ids)
 		digest := sha256.Sum256([]byte(strings.Join(ids, ",")))
-		id = "concat-" + hex.EncodeToString(digest[:16])
+		id := "concat-" + hex.EncodeToString(digest[:16])
 		m := &SMS{SIM: k.sim, MessageID: id, Direction: "in", Peer: parts[0].sender, Content: body.String(), At: at}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO sms (sim, message_id, direction, peer, content, at, state) VALUES (?,?,?,?,?,?,?) ON CONFLICT (sim, direction, message_id) DO NOTHING`,
 			m.SIM, m.MessageID, m.Direction, m.Peer, m.Content, m.At, ""); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET assembled_id=? WHERE sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=? AND assembled_id=''`, m.MessageID, k.sim, k.senderKey, k.refBits, k.ref, k.n); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET assembled_id=? WHERE sim=? AND group_id=? AND assembled_id=''`, m.MessageID, k.sim, groupID); err != nil {
 			return nil, err
 		}
 		return m, nil
 	}
-	m := &SMS{SIM: k.sim, MessageID: id, Direction: "in", Peer: parts[0].sender, Content: body.String(), At: at}
+	m := &SMS{SIM: k.sim, MessageID: assembledID, Direction: "in", Peer: parts[0].sender, Content: body.String(), At: at}
 	if _, err := tx.ExecContext(ctx, `UPDATE sms SET content=?, at=?, peer=? WHERE sim=? AND direction='in' AND message_id=?`, m.Content, m.At, m.Peer, m.SIM, m.MessageID); err != nil {
 		return nil, err
 	}
@@ -546,33 +722,38 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 	}
 	defer func() { _ = tx.Rollback() }()
 	cutoff := now.Add(-timeout).UnixMilli()
-	rows, err := tx.QueryContext(ctx, `SELECT sender_key, ref_bits, ref, total FROM sms_parts WHERE sim=? AND assembled_id='' GROUP BY sender_key, ref_bits, ref, total HAVING MIN(received_at) <= ?`, sim, cutoff)
+	rows, err := tx.QueryContext(ctx, `SELECT group_id, sender_key, ref_bits, ref, total FROM sms_parts WHERE sim=? AND assembled_id='' GROUP BY group_id HAVING MIN(received_at) <= ? ORDER BY MIN(id)`, sim, cutoff)
 	if err != nil {
 		return nil, err
 	}
-	var keys []partKey
+	type expiring struct {
+		group string
+		k     partKey
+	}
+	var groups []expiring
 	for rows.Next() {
-		k := partKey{sim: sim}
-		if err := rows.Scan(&k.senderKey, &k.refBits, &k.ref, &k.n); err != nil {
+		e := expiring{k: partKey{sim: sim}}
+		if err := rows.Scan(&e.group, &e.k.senderKey, &e.k.refBits, &e.k.ref, &e.k.n); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		keys = append(keys, k)
+		groups = append(groups, e)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	var out []SMS
-	for _, k := range keys {
-		parts, err := loadParts(ctx, tx, `sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=? AND assembled_id=''`, k.sim, k.senderKey, k.refBits, k.ref, k.n)
+	for _, e := range groups {
+		parts, err := loadParts(ctx, tx, `sim=? AND group_id=? AND assembled_id=''`, sim, e.group)
 		if err != nil {
 			return nil, err
 		}
 		if len(parts) == 0 {
 			continue
 		}
-		m, err := s.assemble(ctx, tx, k, parts, "")
+		sort.Slice(parts, func(i, j int) bool { return parts[i].seq < parts[j].seq })
+		m, err := s.assemble(ctx, tx, e.k, parts, e.group, "")
 		if err != nil {
 			return nil, fmt.Errorf("store: expire SMS parts: %w", err)
 		}

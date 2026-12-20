@@ -69,13 +69,22 @@ func TestConcatOutOfOrderAndDuplicates(t *testing.T) {
 	p1, p2 := part(8, 42, 2, 1, "again "), part(8, 42, 2, 2, "later")
 	p1.MessageID, p2.MessageID = "new-1", "new-2"
 	save(t, s, p1, now)
-	// The same part resubmitted under a new id (new SCTS, same text) is a
+	// The same part under a new id with the same text and SCTS is a
 	// duplicate of the open sequence number.
+	same := p1
+	same.MessageID = "new-1-same"
+	if _, inserted := save(t, s, same, now); inserted {
+		t.Fatal("copy with identical text and timestamp accepted")
+	}
+	// Same text but another SCTS may be a second message built from the
+	// same template: it is kept (its own group), never dropped.
 	dup := p1
 	dup.MessageID, dup.At = "new-1-copy", "2026-01-02T03:05:00Z"
-	if _, inserted := save(t, s, dup, now); inserted {
-		t.Fatal("resubmitted copy of an open sequence accepted")
+	if _, inserted := save(t, s, dup, now); !inserted {
+		t.Fatal("same-text part with another timestamp dropped")
 	}
+	// Both groups hold the same text, so filling either gives the same
+	// message: the oldest is completed.
 	if c, _ := save(t, s, p2, now); c == nil || c.Content != "again later" {
 		t.Fatalf("reused reference: %+v", c)
 	}
@@ -93,11 +102,18 @@ func TestConcatReferenceReuseWhileOpenDoesNotMerge(t *testing.T) {
 	b1.MessageID, b2.MessageID = "b1", "b2"
 	b1.At, b2.At = "2026-01-02T03:10:00Z", "2026-01-02T03:10:00Z"
 	res, err := s.SaveSMSPart(context.Background(), b1, now, nil)
-	if err != nil || !res.Inserted || len(res.Messages) != 1 || res.Messages[0].Content != IncompleteMarker+"A-one "+MissingPartMarker {
-		t.Fatalf("old message not closed: %+v %v", res, err)
+	if err != nil || !res.Inserted || len(res.Messages) != 0 {
+		t.Fatalf("B1: %+v %v", res, err)
 	}
-	if c, _ := save(t, s, b2, now); c == nil || c.Content != "B-one B-two" {
-		t.Fatalf("B = %+v", c)
+	// B2 could complete A (SCTS 6 minutes apart) as well as B: it is
+	// ambiguous and stored on its own instead of being guessed.
+	res, err = s.SaveSMSPart(context.Background(), b2, now, nil)
+	if err != nil || !res.Inserted || len(res.Messages) != 1 || res.Messages[0].Content != IncompleteMarker+MissingPartMarker+"B-two" {
+		t.Fatalf("B2: %+v %v", res, err)
+	}
+	out, err := s.ExpireSMSParts(context.Background(), "sim1", now.Add(48*time.Hour), time.Hour, nil)
+	if err != nil || len(out) != 2 || out[0].Content != IncompleteMarker+"A-one "+MissingPartMarker || out[1].Content != IncompleteMarker+"B-one "+MissingPartMarker {
+		t.Fatalf("expired %+v %v", out, err)
 	}
 
 	// Message C part 2 arrives; message D part 1 reuses the reference two
@@ -107,22 +123,30 @@ func TestConcatReferenceReuseWhileOpenDoesNotMerge(t *testing.T) {
 	d1 := part(8, 6, 2, 1, "D-one ")
 	d1.MessageID, d1.At = "d1", "2026-01-02T05:30:00Z"
 	res, err = s.SaveSMSPart(context.Background(), d1, now, nil)
-	if err != nil || len(res.Messages) != 1 || !strings.Contains(res.Messages[0].Content, "C-two") || strings.Contains(res.Messages[0].Content, "D-one") {
+	if err != nil || len(res.Messages) != 0 {
 		t.Fatalf("spread check: %+v %v", res, err)
 	}
-	if n, _ := s.OpenSMSParts(context.Background(), "sim1"); n != 1 {
-		t.Fatalf("open parts %d, want D's part 1", n)
+	if n, _ := s.OpenSMSParts(context.Background(), "sim1"); n != 2 {
+		t.Fatalf("open parts %d, want C2 and D1 in separate groups", n)
+	}
+	out, _ = s.ExpireSMSParts(context.Background(), "sim1", now.Add(96*time.Hour), time.Hour, nil)
+	if len(out) != 2 || strings.Contains(out[0].Content+out[1].Content, "D-one C-two") {
+		t.Fatalf("expired %+v", out)
 	}
 }
 
 func TestConcatSenderNormalization(t *testing.T) {
 	for _, tc := range [][2]string{
-		{"+1 555-010-0001", "15550100001"},
-		{"tel:+15550100001", "15550100001"},
-		{"<sip:+15550100001@ims.example.invalid;user=phone>", "15550100001"},
+		{"+1 555-010-0001", "+15550100001"},
+		{"tel:+15550100001", "+15550100001"},
+		{"<sip:+15550100001@ims.example.invalid;user=phone>", "+15550100001"},
+		// Without "+" the TON is unknown or national: another key.
 		{"15550100001", "15550100001"},
-		{"Example Bank", "examplebank"},
-		{"EXAMPLEBANK", "examplebank"},
+		{"(555) 010-0001", "5550100001"},
+		// Alphanumeric sender IDs are compared exactly.
+		{"Example Bank", "a:Example Bank"},
+		{"EXAMPLEBANK", "a:EXAMPLEBANK"},
+		{" Shop-24 ", "a:Shop-24"},
 	} {
 		if got := NormalizeSender(tc[0]); got != tc[1] {
 			t.Errorf("NormalizeSender(%q) = %q, want %q", tc[0], got, tc[1])
@@ -159,13 +183,20 @@ func TestConcatJoinsRawPayloadBeforeDecoding(t *testing.T) {
 	if c, _ := save(t, s, p2, now); c == nil || c.Content != "ucs2:Hi€!" {
 		t.Fatalf("joined %+v", c)
 	}
-	// Mixed alphabets (or a part without payload) fall back to the texts.
+	// A part without payload (alphabet unknown) falls back to the texts.
+	u1, u2 := part(8, 5, 2, 1, "ab"), part(8, 5, 2, 2, "cd")
+	u1.Alphabet, u1.Payload = "gsm7", []byte("ab")
+	save(t, s, u1, now)
+	if c, _ := save(t, s, u2, now); c == nil || c.Content != "abcd" {
+		t.Fatalf("unknown alphabet %+v", c)
+	}
+	// Different alphabets are different messages: not joined.
 	m1, m2 := part(8, 4, 2, 1, "ab"), part(8, 4, 2, 2, "cd")
 	m1.Alphabet, m1.Payload = "gsm7", []byte("ab")
 	m2.Alphabet, m2.Payload = "ucs2", []byte{0, 'c', 0, 'd'}
 	save(t, s, m1, now)
-	if c, _ := save(t, s, m2, now); c == nil || c.Content != "abcd" {
-		t.Fatalf("mixed %+v", c)
+	if c, _ := save(t, s, m2, now); c != nil {
+		t.Fatalf("mixed alphabets joined: %+v", c)
 	}
 }
 
@@ -290,7 +321,7 @@ INSERT INTO sms_parts (sim, sender, ref_bits, ref, total, seq, message_id, conte
 	}
 	defer s.Close()
 	p2 := part(8, 1, 2, 2, "part")
-	p2.Sender = "15550100001"
+	p2.Sender = "tel:+1-555-010-0001"
 	if c, _ := save(t, s, p2, time.Unix(0, 0)); c == nil || c.Content != "old part" {
 		t.Fatalf("migrated part not joined: %+v", c)
 	}
@@ -347,5 +378,41 @@ func TestOutboxHookIsPartOfTheTransaction(t *testing.T) {
 	}
 	if out, err := s.ExpireSMSParts(ctx, "sim1", now.Add(48*time.Hour), time.Hour, ok); err != nil || len(out) != 1 {
 		t.Fatalf("sweep retry: %+v %v", out, err)
+	}
+}
+
+// A database from the release before explicit groups: open parts are
+// regrouped and re-keyed with the stricter sender key, and a late part of
+// a message still joins it.
+func TestConcatMigratesToGroups(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prev.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE sms_parts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, sim TEXT NOT NULL, sender TEXT NOT NULL, ref_bits INTEGER NOT NULL, ref INTEGER NOT NULL,
+  total INTEGER NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, content TEXT NOT NULL, at TEXT NOT NULL,
+  received_at INTEGER NOT NULL, assembled_id TEXT NOT NULL DEFAULT '', sender_key TEXT NOT NULL DEFAULT '',
+  alphabet TEXT NOT NULL DEFAULT '', payload BLOB, lang_lock INTEGER NOT NULL DEFAULT -1, lang_shift INTEGER NOT NULL DEFAULT -1,
+  UNIQUE (sim, message_id));
+CREATE UNIQUE INDEX sms_parts_open_key ON sms_parts(sim, sender_key, ref_bits, ref, total, seq) WHERE assembled_id='';
+INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at) VALUES
+ ('sim1','+15550100001','15550100001',8,1,2,1,'prev-1','prev ','2026-01-02T03:04:01Z',0),
+ ('sim1','15550100001','15550100001#9',8,1,2,1,'prev-x','other ','2026-01-02T03:04:01Z',0);`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p2 := part(8, 1, 2, 2, "part")
+	if c, _ := save(t, s, p2, time.Unix(0, 0)); c == nil || c.Content != "prev part" {
+		t.Fatalf("migrated part not joined: %+v", c)
+	}
+	if n, _ := s.OpenSMSParts(context.Background(), "sim1"); n != 1 {
+		t.Fatalf("open parts %d, want the other sender's part", n)
 	}
 }
