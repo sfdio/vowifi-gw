@@ -4,6 +4,7 @@ package web
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -422,7 +423,8 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 
 // ListenAndServe runs the server until ctx ends.
 func ListenAndServe(ctx context.Context, cfg config.Web, handler http.Handler, log *slog.Logger) error {
-	srv := &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
@@ -433,7 +435,11 @@ func ListenAndServe(ctx context.Context, cfg config.Web, handler http.Handler, l
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
-	log.Info("web panel listening", "addr", listener.Addr().String(), "tls", cfg.TLSCert != "")
+	scheme := "http"
+	if cfg.TLSCert != "" {
+		scheme = "https"
+	}
+	log.Info("web panel listening", "url", scheme+"://"+listener.Addr().String()+"/", "tls", cfg.TLSCert != "")
 	if cfg.TLSCert != "" {
 		err = srv.ServeTLS(listener, cfg.TLSCert, cfg.TLSKey)
 	} else {

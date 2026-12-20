@@ -60,7 +60,7 @@ sudo $EDITOR /etc/vowifid/config.yaml
 ./vowifid -config /etc/vowifid/config.yaml
 ```
 
-浏览器打开 `http://127.0.0.1:7575/`（默认监听 `127.0.0.1:7575`，可用 `web.listen` 修改），在右上角填入 `token`（或使用 Basic 认证）。
+浏览器打开 `https://127.0.0.1:7575/`（默认 HTTPS，首次会提示自签名证书不受信任，核对启动日志里的 SHA-256 指纹后继续即可；默认监听 `127.0.0.1:7575`，可用 `web.listen` 修改），在右上角填入 `token`（或使用 Basic 认证）。
 
 ### 传输方式 A：Quectel EC20/EC25（AT+CSIM）
 
@@ -209,8 +209,13 @@ vowifid 只生成 JSON 配置文件，并把它们作为独立的外部程序启
 | WS | `/api/audio?sim=ID&token=…` | 二进制帧，双向 8 kHz 单声道 s16le，每帧 320 字节（20 ms） |
 
 认证：`Authorization: Bearer <token>`（WebSocket 用 `?token=`），或 HTTP Basic。
-监听非回环地址时必须配置认证；配置 `tls_cert`/`tls_key` 可直接启用 HTTPS。
-**浏览器只有在 HTTPS 或 localhost 下才允许使用麦克风**，远程使用请配 TLS 或用 `ssh -L 7575:127.0.0.1:7575`。
+监听非回环地址时必须配置认证。面板**默认走 HTTPS**（`web.tls: auto`）：
+- 配了 `tls_cert`/`tls_key` 就用你的证书（推荐，例如 Let's Encrypt 或内网 CA）；
+- 没配时 vowifid 自动生成自签名证书，存在 `data_dir/tls/`（私钥权限 600），覆盖 localhost、127.0.0.1、::1、本机主机名和监听地址（`0.0.0.0` 时覆盖本机各网卡地址），
+  有效期 825 天，到期前 30 天或监听地址变了会在启动时自动重签；启动日志打印证书 SHA-256 指纹，浏览器警告时核对一致再继续；
+- 确实要明文 HTTP（例如前面已有 Nginx/Caddy 反代终结 TLS）设 `web.tls: off`。
+
+**浏览器只有在 HTTPS 或 localhost 下才允许使用麦克风**，默认 HTTPS 后远程也能用麦克风（需先信任证书）。
 同一时间只允许一个音频客户端。
 
 ## 无人值守恢复
@@ -321,8 +326,10 @@ HTTP 4xx（408/425/429 除外，如 chat_id 错误、token 无效）视为永久
 
 隐私：每个渠道可设 `include_body` 和 `mask_codes`（默认 `false`）。
 
+- Webhook 默认走 HTTPS：`url` 不写协议时自动补 `https://`；明文 `http://` 只允许发往本机（localhost / 127.0.0.1 / ::1），
+  发往其他地址会在启动时报错，除非显式设置 `allow_insecure_http: true`（此时请求头里的 token 也是明文传输）。
 - `include_body` 未设置时：Telegram 和 HTTPS / 本机 Webhook 默认 `true`（转发短信、包括验证码本来就是网关的主要用途，
-  默认关掉会让升级后的用户悄悄收不到内容）；**Webhook 用明文 `http://` 发往非本机地址时默认 `false`**，
+  默认关掉会让升级后的用户悄悄收不到内容）；**开启 `allow_insecure_http` 后用明文 `http://` 发往非本机地址时默认 `false`**，
   正文不会以明文穿过网络。**这是相对上一版的不兼容变化**：这种 Webhook 若仍要正文，需显式写 `include_body: true`（更好的做法是改用 HTTPS）。
   启动日志会说明每个渠道是否发送正文。正文发给 Telegram 意味着保存在 Telegram 服务器上；不想这样就设 `include_body: false` 或 `mask_codes: true`。
 - 隐藏 / 打码在入队前完成，数据库里的待发负载不含被隐藏的正文。打码规则偏保守：4–8 位的日期、金额也会被打码，更长的号码不会。

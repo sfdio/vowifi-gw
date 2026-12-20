@@ -131,6 +131,14 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 		log.Warn("sd_notify READY failed", "error", err)
 	}
 	defer func() { _, _ = sdnotify.Notify("STOPPING=1") }()
+	if cfg.Web.TLSCert == "" && cfg.Web.TLSEnabled() {
+		certPath, keyPath, fp, err := web.EnsureSelfSigned(filepath.Join(cfg.DataDir, "tls"), cfg.Web.Listen)
+		if err != nil {
+			return fmt.Errorf("web: self-signed certificate: %w", err)
+		}
+		cfg.Web.TLSCert, cfg.Web.TLSKey = certPath, keyPath
+		log.Info("web panel uses a self-signed certificate; check this fingerprint when the browser warns", "sha256", fp)
+	}
 	handler := web.New(cfg.Web, sims, order, st, log).WithNotifications(notifier)
 	err = web.ListenAndServe(ctx, cfg.Web, handler, log)
 	if err != nil && !errors.Is(err, context.Canceled) {

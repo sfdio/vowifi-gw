@@ -6,8 +6,11 @@ web:
   token: change-me-long-random-token
   # username: admin
   # password: change-me
-  # tls_cert: /etc/vowifid/tls.crt   # HTTPS is needed for the browser microphone
+  # HTTPS is the default: without tls_cert/tls_key a self-signed certificate
+  # is created in data_dir/tls (fingerprint in the start-up log).
+  # tls_cert: /etc/vowifid/tls.crt
   # tls_key: /etc/vowifid/tls.key
+  # tls: off                         # plain HTTP, e.g. behind a TLS-terminating proxy
 
 notify:
   # telegram:
