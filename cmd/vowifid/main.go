@@ -1,0 +1,100 @@
+// Command vowifid is a personal Linux VoWiFi gateway: it drives the
+// NekokoLPA2-derived core with a SIM in a PC/SC reader or a Quectel modem and
+// serves a small web panel / JSON API for SMS, calls and call audio.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"github.com/sfdio/vowifi-gw/internal/apdu"
+	"github.com/sfdio/vowifi-gw/internal/config"
+	"github.com/sfdio/vowifi-gw/internal/gateway"
+	"github.com/sfdio/vowifi-gw/internal/notify"
+	"github.com/sfdio/vowifi-gw/internal/store"
+	"github.com/sfdio/vowifi-gw/internal/web"
+)
+
+var version = "dev"
+
+func main() {
+	configPath := flag.String("config", "/etc/vowifid/config.yaml", "path to the YAML configuration")
+	showVersion := flag.Bool("version", false, "print version and exit")
+	check := flag.Bool("check", false, "validate the configuration and exit")
+	flag.Parse()
+	if *showVersion {
+		fmt.Printf("vowifid %s (pcsc=%v)\n", version, apdu.PCSCAvailable)
+		return
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(*configPath, *check, log); err != nil {
+		log.Error("vowifid stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(configPath string, checkOnly bool, log *slog.Logger) error {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	for _, sim := range cfg.SIMs {
+		if sim.Transport.Type == "pcsc" && !apdu.PCSCAvailable {
+			return fmt.Errorf("sim %s uses pcsc but this binary was built without -tags pcsc", sim.ID)
+		}
+	}
+	if checkOnly {
+		fmt.Println("configuration OK")
+		return nil
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return err
+	}
+	st, err := store.Open(filepath.Join(cfg.DataDir, "vowifid.db"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	notifier := notify.New(cfg.Notify, log)
+	defer notifier.Close()
+
+	sims := map[string]web.SIM{}
+	order := make([]string, 0, len(cfg.SIMs))
+	sessions := make([]*gateway.Session, 0, len(cfg.SIMs))
+	for _, simCfg := range cfg.SIMs {
+		session := gateway.NewSession(simCfg, gateway.Deps{Store: st, Notify: notifier, Log: log})
+		sessions = append(sessions, session)
+		sims[simCfg.ID] = session
+		order = append(order, simCfg.ID)
+	}
+	defer func() {
+		for _, session := range sessions {
+			if err := session.Close(); err != nil {
+				log.Warn("session stop", "sim", session.ID, "error", err)
+			}
+		}
+	}()
+	for _, session := range sessions {
+		if session.AutoStart() {
+			if err := session.Start(); err != nil {
+				log.Warn("session start failed", "sim", session.ID, "error", err)
+			}
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	handler := web.New(cfg.Web, sims, order, st, log)
+	err = web.ListenAndServe(ctx, cfg.Web, handler, log)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}

@@ -1,0 +1,41 @@
+# vowifid example configuration. All values below are placeholders.
+data_dir: /var/lib/vowifid
+
+web:
+  listen: 127.0.0.1:8080        # non-loopback requires token or username/password
+  token: change-me-long-random-token
+  # username: admin
+  # password: change-me
+  # tls_cert: /etc/vowifid/tls.crt   # HTTPS is needed for the browser microphone
+  # tls_key: /etc/vowifid/tls.key
+
+notify:
+  # telegram:
+  #   bot_token: "123456:ABC-placeholder"
+  #   chat_id: "123456789"
+  # webhook:
+  #   url: https://hooks.example.test/vowifi
+  #   headers: {Authorization: "Bearer placeholder"}
+
+sims:
+  - id: modem1
+    transport:
+      type: at                   # Quectel EC20/EC25 AT port via AT+CSIM
+      device: /dev/ttyUSB2
+      baud: 115200
+      logical_channel: false     # true: MANAGE CHANNEL + CLA rewrite
+      strip_le: false            # true if the modem rejects case-4 APDUs with Le
+      timeout: 10s
+    proxy: ""                    # SOCKS5 host:port for ePDG egress, e.g. 198.51.100.7:1080
+    epdg: ""                     # override ePDG host (empty = carrier profile)
+    epdg_port: 0
+    imei: ""                     # 14-16 digits; empty = generated per run
+    auto_start: true
+    # carrier_overrides_file: carrier-overrides.yaml
+    # card:                      # override probed card fields if needed
+    #   smsc: "+15550100999"
+
+  # - id: reader1
+  #   transport:
+  #     type: pcsc               # requires a build with -tags pcsc
+  #     reader: "Identiv"        # substring of the PC/SC reader name
