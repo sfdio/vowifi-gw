@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/sfdio/vowifi-gw/internal/config"
 	"github.com/sfdio/vowifi-gw/internal/notify"
+	"github.com/sfdio/vowifi-gw/internal/store"
 )
 
 // Health states reported in status.health.state.
@@ -23,10 +25,19 @@ type healthMonitor struct {
 	mu  sync.Mutex
 	cfg config.Health
 
-	state          string
-	reason         string
-	since          time.Time // start of the current healthy / unhealthy spell
-	alerted        bool      // a "down" alert went out for this unhealthy spell
+	state  string
+	reason string
+	since  time.Time // start of the current healthy / unhealthy spell (view)
+
+	// The alert episode, persisted in the store (health_episodes) so a
+	// restart neither restarts the alert_after timer, nor forgets that an
+	// alert went out (its recovery notice is still owed), nor alerts twice.
+	episodeSince   time.Time     // start of the open unhealthy spell; zero: none
+	alerted        bool          // its "down" alert is in the outbox
+	pendingUp      *notify.Event // recovery notice not yet in the outbox
+	everWanted     bool          // the SIM was wanted running in this process
+	lastSaved      store.HealthEpisode
+	saveFailed     bool
 	lastSMSIn      time.Time
 	lastSMSOut     time.Time
 	lastCall       time.Time
@@ -78,6 +89,55 @@ func (s *Session) seedActivity() {
 	s.health.mu.Lock()
 	defer s.health.mu.Unlock()
 	s.health.lastSMSIn, s.health.lastSMSOut, s.health.lastCall = in, out, call
+}
+
+// restoreHealthEpisode loads the alert episode saved before a restart.
+func (s *Session) restoreHealthEpisode() {
+	if s.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	e, ok, err := s.store.LoadHealthEpisode(ctx, s.ID)
+	if err != nil {
+		s.log.Warn("health alert state not restored", "error", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	h := s.health
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lastSaved = e
+	if e.SinceMs != 0 {
+		h.episodeSince, h.alerted = time.UnixMilli(e.SinceMs), e.Alerted
+	}
+	if e.UpSinceMs != 0 {
+		h.pendingUp = s.upEvent(time.UnixMilli(e.UpSinceMs), time.UnixMilli(e.UpAtMs), e.UpDetail)
+	}
+}
+
+func (s *Session) downEvent(since time.Time, detail string) *notify.Event {
+	return &notify.Event{Key: fmt.Sprintf("health:%s:down:%d", s.ID, since.UnixMilli()), Type: "health", SIM: s.ID, State: "down", Detail: detail}
+}
+
+func (s *Session) upEvent(since, at time.Time, detail string) *notify.Event {
+	return &notify.Event{Key: fmt.Sprintf("health:%s:up:%d", s.ID, since.UnixMilli()), Type: "health", SIM: s.ID, State: "up", Detail: detail, At: at.UTC().Format(time.RFC3339)}
+}
+
+// episodeLocked is what to persist. h.mu held.
+func (h *healthMonitor) episodeLocked() store.HealthEpisode {
+	var e store.HealthEpisode
+	if !h.episodeSince.IsZero() {
+		e.SinceMs, e.Alerted = h.episodeSince.UnixMilli(), h.alerted
+	}
+	if h.pendingUp != nil {
+		since := strconvSince(h.pendingUp.Key)
+		at, _ := time.Parse(time.RFC3339, h.pendingUp.At)
+		e.UpSinceMs, e.UpAtMs, e.UpDetail = since, at.UnixMilli(), h.pendingUp.Detail
+	}
+	return e
 }
 
 // healthLoop evaluates the SIM's health every supervise interval.
@@ -147,32 +207,45 @@ func (s *Session) evaluateHealth(now time.Time) {
 	h := s.health
 	h.mu.Lock()
 	h.core, h.failures = c, failures
-	var alert *notify.Event
+	var down *notify.Event
 	switch {
 	case !want:
-		h.state, h.reason, h.since, h.alerted = healthStopped, "", now, false
+		if h.everWanted && !h.episodeSince.IsZero() {
+			// Stopped by the user: the spell ends without a notice (an
+			// open alert is answered by the user's own action). A spell
+			// restored from before a restart is kept until the SIM is
+			// started again or stopped by the user.
+			h.episodeSince, h.alerted = time.Time{}, false
+		}
+		if h.state != healthStopped {
+			h.state, h.reason, h.since = healthStopped, "", now
+		}
 	default:
+		h.everWanted = true
 		ok, reason := classifyHealth(c, running, blocked, recState, recError)
 		if ok {
-			if h.state != healthHealthy {
-				if h.state == healthUnhealthy && h.alerted {
-					alert = &notify.Event{Key: fmt.Sprintf("health:%s:up:%d", s.ID, h.since.UnixMilli()), Type: "health", SIM: s.ID, State: "up",
-						Detail: fmt.Sprintf("Unhealthy for %s.", now.Sub(h.since).Round(time.Second))}
+			if !h.episodeSince.IsZero() {
+				if h.alerted {
+					// Owed until it is in the outbox, across restarts.
+					h.pendingUp = s.upEvent(h.episodeSince, now, fmt.Sprintf("Unhealthy for %s.", now.Sub(h.episodeSince).Round(time.Second)))
 				}
-				h.state, h.reason, h.since, h.alerted = healthHealthy, "", now, false
+				h.episodeSince, h.alerted = time.Time{}, false
+			}
+			if h.state != healthHealthy {
+				h.state, h.reason, h.since = healthHealthy, "", now
 			}
 		} else {
-			if h.state != healthUnhealthy {
-				h.state, h.since, h.alerted = healthUnhealthy, now, false
+			if h.episodeSince.IsZero() {
+				h.episodeSince = now
 			}
-			h.reason = reason
-			if !h.alerted && now.Sub(h.since) >= h.cfg.AlertAfter {
-				h.alerted = true
-				alert = &notify.Event{Key: fmt.Sprintf("health:%s:down:%d", s.ID, h.since.UnixMilli()), Type: "health", SIM: s.ID, State: "down",
-					Detail: fmt.Sprintf("Unhealthy for %s: %s", now.Sub(h.since).Round(time.Second), reason)}
+			h.state, h.since, h.reason = healthUnhealthy, h.episodeSince, reason
+			if !h.alerted && now.Sub(h.episodeSince) >= h.cfg.AlertAfter {
+				down = s.downEvent(h.episodeSince, fmt.Sprintf("Unhealthy for %s: %s", now.Sub(h.episodeSince).Round(time.Second), reason))
+				down.At = now.UTC().Format(time.RFC3339)
 			}
 		}
 	}
+	up := h.pendingUp
 	selfCheck := h.state == healthHealthy && h.cfg.SelfCheckInterval > 0 && !h.selfChecking && now.Sub(h.lastSelfCheck) >= h.cfg.SelfCheckInterval
 	if selfCheck {
 		h.selfChecking, h.lastSelfCheck = true, now
@@ -180,24 +253,76 @@ func (s *Session) evaluateHealth(now time.Time) {
 	disabled := h.cfg.DisableAlerts
 	h.mu.Unlock()
 
-	if alert != nil {
-		alert.At = now.UTC().Format(time.RFC3339)
-		if alert.State == "down" {
-			s.log.Warn("SIM unhealthy past alert threshold", "reason", alert.Detail)
+	if disabled {
+		up, down = nil, nil
+	}
+	// The outbox is durable: once an alert is in it, it is delivered (with
+	// retries) even through an egress outage. Getting it in can fail
+	// (database busy / locked): then the episode is not marked alerted and
+	// the same event (same key: one per spell) is queued again on the next
+	// evaluation. A recovery notice is only owed for an alert that was
+	// queued.
+	if up != nil {
+		if err := s.notify.Send(*up); err != nil {
+			s.log.Warn("health recovery notice not queued; retrying", "error", err)
 		} else {
-			s.log.Info("SIM healthy again", "detail", alert.Detail)
-		}
-		if !disabled {
-			// The key is per unhealthy spell: one alert and one recovery
-			// notice each, however often this runs.
-			if err := s.notify.Send(*alert); err != nil {
-				s.log.Error("health notification not queued", "error", err)
+			s.log.Info("SIM healthy again", "detail", up.Detail)
+			h.mu.Lock()
+			if h.pendingUp == up {
+				h.pendingUp = nil
 			}
+			h.mu.Unlock()
 		}
 	}
+	if down != nil {
+		s.log.Warn("SIM unhealthy past alert threshold", "reason", down.Detail)
+		if err := s.notify.Send(*down); err != nil {
+			s.log.Error("health alert not queued; retrying on the next check", "error", err)
+		} else {
+			h.mu.Lock()
+			if h.episodeSince.UnixMilli() == strconvSince(down.Key) {
+				h.alerted = true
+			}
+			h.mu.Unlock()
+		}
+	}
+	s.saveHealthEpisode()
 	if selfCheck {
 		go s.runSelfCheck()
 	}
+}
+
+func strconvSince(key string) int64 {
+	var v int64
+	_, _ = fmt.Sscanf(key[strings.LastIndex(key, ":")+1:], "%d", &v)
+	return v
+}
+
+// saveHealthEpisode persists the episode when it changed (or the last save
+// failed).
+func (s *Session) saveHealthEpisode() {
+	if s.store == nil {
+		return
+	}
+	h := s.health
+	h.mu.Lock()
+	e := h.episodeLocked()
+	if e == h.lastSaved && !h.saveFailed {
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := s.store.SaveHealthEpisode(ctx, s.ID, e)
+	cancel()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err != nil {
+		h.saveFailed = true
+		s.log.Warn("health alert state not saved; retrying", "error", err)
+		return
+	}
+	h.saveFailed, h.lastSaved = false, e
 }
 
 // runSelfCheck asks the core to verify the IMS path now. The outcome shows

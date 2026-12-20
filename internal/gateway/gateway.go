@@ -159,6 +159,7 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 	}
 	s.health = newHealthMonitor(deps.Health)
 	s.seedActivity()
+	s.restoreHealthEpisode()
 	go s.callWorker()
 	go s.healthLoop()
 	if !s.recovery.Disabled {

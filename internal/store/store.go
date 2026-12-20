@@ -83,7 +83,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // serialize writers; SQLite is single-writer anyway.
-	if _, err := db.Exec(schema + concatSchema); err != nil {
+	if _, err := db.Exec(schema + concatSchema + healthSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
