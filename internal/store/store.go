@@ -1,0 +1,177 @@
+// Package store persists SMS and the call log in SQLite (modernc.org/sqlite,
+// pure Go, no cgo).
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Store wraps the SQLite database.
+type Store struct{ db *sql.DB }
+
+// SMS is one stored message.
+type SMS struct {
+	ID        int64  `json:"id"`
+	SIM       string `json:"sim"`
+	MessageID string `json:"message_id"`
+	Direction string `json:"direction"` // "in" or "out"
+	Peer      string `json:"peer"`
+	Content   string `json:"content"`
+	At        string `json:"at"`
+	State     string `json:"state,omitempty"`
+}
+
+// Call is one call-log row.
+type Call struct {
+	ID         int64  `json:"id"`
+	SIM        string `json:"sim"`
+	CallID     string `json:"call_id"`
+	Direction  string `json:"direction"`
+	Peer       string `json:"peer"`
+	State      string `json:"state"`
+	StartedAt  string `json:"started_at"`
+	AnsweredAt string `json:"answered_at,omitempty"`
+	EndedAt    string `json:"ended_at,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+const schema = `
+PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS sms (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sim TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  direction TEXT NOT NULL CHECK (direction IN ('in','out')),
+  peer TEXT NOT NULL,
+  content TEXT NOT NULL,
+  at TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT '',
+  UNIQUE (sim, direction, message_id)
+);
+CREATE TABLE IF NOT EXISTS calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sim TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  peer TEXT NOT NULL,
+  state TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  answered_at TEXT NOT NULL DEFAULT '',
+  ended_at TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  UNIQUE (sim, call_id)
+);
+CREATE INDEX IF NOT EXISTS sms_at ON sms(at);
+CREATE INDEX IF NOT EXISTS calls_started ON calls(started_at);
+`
+
+// Open opens (and migrates) the database at path.
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // serialize writers; SQLite is single-writer anyway.
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: migrate: %w", err)
+	}
+	// Messages are private: keep the database owner-only.
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(path+suffix, 0o600)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// ErrEmptyMessageID guards the uniqueness contract of the core ABI.
+var ErrEmptyMessageID = errors.New("store: message_id is required")
+
+// SaveSMS stores a message idempotently: a duplicate message_id is not an
+// error and reports inserted=false. It returns only after the commit.
+func (s *Store) SaveSMS(ctx context.Context, m SMS) (inserted bool, err error) {
+	if m.MessageID == "" {
+		return false, ErrEmptyMessageID
+	}
+	if m.At == "" {
+		m.At = time.Now().UTC().Format(time.RFC3339)
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO sms (sim, message_id, direction, peer, content, at, state) VALUES (?,?,?,?,?,?,?) ON CONFLICT (sim, direction, message_id) DO NOTHING`,
+		m.SIM, m.MessageID, m.Direction, m.Peer, m.Content, m.At, m.State)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// ListSMS returns newest first.
+func (s *Store) ListSMS(ctx context.Context, sim string, limit int) ([]SMS, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, sim, message_id, direction, peer, content, at, state FROM sms WHERE (?='' OR sim=?) ORDER BY at DESC, id DESC LIMIT ?`, sim, sim, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []SMS{}
+	for rows.Next() {
+		var m SMS
+		if err := rows.Scan(&m.ID, &m.SIM, &m.MessageID, &m.Direction, &m.Peer, &m.Content, &m.At, &m.State); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// UpsertCall records a call-state observation. The first observation creates
+// the row; later ones update state, answer and end times.
+func (s *Store) UpsertCall(ctx context.Context, c Call) error {
+	if c.CallID == "" {
+		return errors.New("store: call_id is required")
+	}
+	if c.StartedAt == "" {
+		c.StartedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO calls (sim, call_id, direction, peer, state, started_at, answered_at, ended_at, error) VALUES (?,?,?,?,?,?,?,?,?)
+ON CONFLICT (sim, call_id) DO UPDATE SET
+  state=excluded.state,
+  peer=CASE WHEN excluded.peer<>'' THEN excluded.peer ELSE calls.peer END,
+  answered_at=CASE WHEN calls.answered_at='' THEN excluded.answered_at ELSE calls.answered_at END,
+  ended_at=CASE WHEN calls.ended_at='' THEN excluded.ended_at ELSE calls.ended_at END,
+  error=CASE WHEN excluded.error<>'' THEN excluded.error ELSE calls.error END`,
+		c.SIM, c.CallID, c.Direction, c.Peer, c.State, c.StartedAt, c.AnsweredAt, c.EndedAt, c.Error)
+	return err
+}
+
+// ListCalls returns newest first.
+func (s *Store) ListCalls(ctx context.Context, sim string, limit int) ([]Call, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, sim, call_id, direction, peer, state, started_at, answered_at, ended_at, error FROM calls WHERE (?='' OR sim=?) ORDER BY started_at DESC, id DESC LIMIT ?`, sim, sim, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Call{}
+	for rows.Next() {
+		var c Call
+		if err := rows.Scan(&c.ID, &c.SIM, &c.CallID, &c.Direction, &c.Peer, &c.State, &c.StartedAt, &c.AnsweredAt, &c.EndedAt, &c.Error); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
