@@ -1,0 +1,121 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: gofmt / go vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure a C/C++ toolchain (AMR-NB is cgo C/C++)
+        run: command -v g++ >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++)
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            core/third_party/swu-go/go.sum
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet (CGO_ENABLED=0)
+        run: CGO_ENABLED=0 go vet ./...
+      - name: go vet (CGO_ENABLED=1)
+        run: CGO_ENABLED=1 go vet ./...
+      - name: go vet (vendored swu-go module)
+        working-directory: core/third_party/swu-go
+        run: CGO_ENABLED=0 go vet ./...
+
+  test:
+    name: test (${{ matrix.runner }}, CGO_ENABLED=${{ matrix.cgo }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        cgo: ["0", "1"]
+    runs-on: ${{ matrix.runner }}
+    env:
+      CGO_ENABLED: ${{ matrix.cgo }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure a C/C++ toolchain (AMR-NB is cgo C/C++)
+        if: env.CGO_ENABLED == '1'
+        run: command -v g++ >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++)
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            core/third_party/swu-go/go.sum
+      - name: go build
+        run: go build ./...
+      - name: go test
+        run: go test -count=1 ./...
+      - name: go test (vendored swu-go module)
+        working-directory: core/third_party/swu-go
+        run: go test -count=1 ./...
+
+  pcsc:
+    name: PC/SC build (-tags pcsc, ${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure a C/C++ toolchain (AMR-NB is cgo C/C++)
+        if: env.CGO_ENABLED == '1'
+        run: command -v g++ >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++)
+      - name: Install libpcsclite-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcsclite-dev pkg-config
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            core/third_party/swu-go/go.sum
+      - name: go vet -tags pcsc
+        run: go vet -tags pcsc ./...
+      - name: go build -tags pcsc
+        run: go build -tags pcsc -o /tmp/vowifid ./cmd/vowifid
+      - name: go test -tags pcsc
+        run: go test -count=1 -tags pcsc ./internal/...
+
+  race:
+    name: race detector (internal/...)
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure a C/C++ toolchain (AMR-NB is cgo C/C++)
+        if: env.CGO_ENABLED == '1'
+        run: command -v g++ >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++)
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            core/third_party/swu-go/go.sum
+      - name: go test -race
+        run: go test -count=1 -race ./internal/... ./core/internal/vowifi/imscore/

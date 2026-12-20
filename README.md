@@ -16,12 +16,13 @@ core/                     NekokoLPA2 mobilecore（引擎、IKE/ESP、IMS、SIP�
   internal/vowifi/imscore/call_dialog.go   新增：re-INVITE / UPDATE / PRACK / 会话定时器
 cmd/vowifid/              守护进程入口
 internal/apdu/            APDU 桥：GET RESPONSE/6Cxx 处理、AT+CSIM、PC/SC、逻辑通道
-internal/gateway/         实现核心 Host ABI（ExchangeAPDUs / StoreSMS / OnEvent）
+internal/gateway/         实现核心 Host ABI（ExchangeAPDUs / StoreSMS / OnEvent）、自动恢复、健康监控
 internal/store/           SQLite（modernc.org/sqlite，纯 Go）短信与通话记录
 internal/web/             内嵌网页面板 + JSON API + WebSocket 音频
 internal/notify/          Telegram / Webhook 通知
 internal/config/          YAML 配置
 internal/egress/          每卡出口：分享链接解析、sing-box/Xray 配置生成、子进程管理、UDP 健康检查
+.github/workflows/ci.yml  CI：gofmt、vet、amd64/arm64 × CGO 0/1 测试、-tags pcsc、-race
 deploy/                   示例配置、systemd 单元
 ```
 
@@ -386,12 +387,21 @@ backup: {interval: 24h, keep: 7}   # disabled: true 关闭
 CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...
 CGO_ENABLED=1 go vet ./... && CGO_ENABLED=1 go test ./...   # 含 AMR-NB 编解码往返测试
 CGO_ENABLED=1 go test -race ./core/internal/vowifi/imscore/ ./internal/...
-CGO_ENABLED=1 go vet -tags pcsc ./... && CGO_ENABLED=1 go test -tags pcsc ./internal/...
+CGO_ENABLED=1 go vet -tags pcsc ./... && CGO_ENABLED=1 go test -tags pcsc ./internal/...   # 需 libpcsclite-dev
+(cd core/third_party/swu-go && go vet ./... && go test ./...)   # 内置的 swu-go 是独立模块
 # 出口的真实二进制集成测试（PATH 里没有 sing-box / xray 时自动跳过）
 VOWIFID_SINGBOX=/usr/local/bin/sing-box VOWIFID_XRAY=/usr/local/bin/xray go test -run Real -v ./internal/egress/
 # 修改配置生成逻辑后重新生成 golden 文件
 go test ./internal/egress/ -run Golden -update
 ```
+
+CGO_ENABLED=1 需要 gcc 和 g++（AMR-NB 是 C/C++ 源码）。
+
+GitHub Actions（`.github/workflows/ci.yml`）在每次推送到 main 和每个 PR 上运行：gofmt 检查；`go vet`（CGO_ENABLED=0 / 1）；
+`go build` + `go test` 在 ubuntu-latest（amd64）和 ubuntu-24.04-arm（arm64）上各跑 CGO_ENABLED=0 和 1；
+安装 libpcsclite-dev 后 `-tags pcsc` 的 vet / build / test（两种架构）；`-race` 跑 `internal/...` 和 imscore；
+内置 swu-go 模块单独 vet / test。Go 版本取自 go.mod，模块与构建缓存由 setup-go 按 go.sum 缓存。不需要任何密钥。
+真机（读卡器 / 模组 + 真实 ePDG）测试不在 CI 里。
 
 ## 致谢与借鉴
 
