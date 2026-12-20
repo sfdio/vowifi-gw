@@ -1,0 +1,45 @@
+{
+  "dns": {
+    "servers": [
+      {
+        "tag": "local",
+        "type": "local"
+      }
+    ]
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "listen_port": 20000,
+      "tag": "socks-in",
+      "type": "socks"
+    }
+  ],
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "packet_encoding": "xudp",
+      "security": "auto",
+      "server": "vmess.example.com",
+      "server_port": 443,
+      "tag": "proxy",
+      "tls": {
+        "enabled": true,
+        "server_name": "vmess.example.com"
+      },
+      "transport": {
+        "service_name": "svc",
+        "type": "grpc"
+      },
+      "type": "vmess",
+      "uuid": "00000000-0000-4000-8000-000000000001"
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "local",
+    "final": "proxy"
+  }
+}

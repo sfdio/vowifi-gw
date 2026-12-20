@@ -21,6 +21,7 @@ internal/store/           SQLite（modernc.org/sqlite，纯 Go）短信与通话
 internal/web/             内嵌网页面板 + JSON API + WebSocket 音频
 internal/notify/          Telegram / Webhook 通知
 internal/config/          YAML 配置
+internal/egress/          每卡出口：分享链接解析、sing-box/Xray 配置生成、子进程管理、UDP 健康检查
 deploy/                   示例配置、systemd 单元
 ```
 
@@ -67,7 +68,7 @@ sims:
 - 每条 APDU 以 `AT+CSIM=<len>,"<hex>"` 发送；`61xx` 自动发 GET RESPONSE，`6Cxx` 以修正后的 Le 重发。
 - `logical_channel: true`：先用 MANAGE CHANNEL 打开逻辑通道，再把 CLA 改写到该通道，避免选择 USIM/ISIM ADF 干扰模块自身对基本通道的使用。
 - `strip_le: true`：部分固件拒绝带 Le 的 case-4 APDU 时打开。
-- 模块的数据连接（LTE/WWAN）与本程序无关；ePDG 流量走主机的正常网络或 `proxy`。
+- 模块的数据连接（LTE/WWAN）与本程序无关；ePDG 流量走主机的正常网络，或该 SIM 配置的出口代理（见「出口代理」）。
 
 ### 传输方式 B：PC/SC 读卡器
 
@@ -79,21 +80,121 @@ sims:
 
 需要 `-tags pcsc` 编译并运行 `pcscd`。每个 APDU 批次在 PC/SC 事务内执行；T=0 卡自动去掉 case-4 的 Le。
 
-### 每张卡的出口代理
+### 每张卡的其它字段
 
-`proxy: 198.51.100.7:1080`（SOCKS5）让该 SIM 的 IKE/ESP 流量从指定出口（例如 SIM 所属国家的 VPS）发出。
-其它字段：`epdg` / `epdg_port` 覆盖 ePDG，`imei` 指定 IMEI（不填则每次运行生成），
+`epdg` / `epdg_port` 覆盖 ePDG，`imei` 指定 IMEI（不填则每次运行生成），
 `carrier_overrides`（内联 YAML）或 `carrier_overrides_file` 覆盖运营商配置，`card:` 覆盖探测到的卡字段（如 `smsc`）。
+出口代理见下一节。
+
+## 出口代理（egress）
+
+VoWiFi 的 IKE/ESP 是 UDP（500/4500），很多运营商的 ePDG 只接受本国 IP。每张 SIM 可以选一个出口，让它的 ePDG 流量从指定节点发出。
+
+两种写法：
+
+1. **旧写法** `proxy: 198.51.100.7:1080`：直接把一个无认证 SOCKS5 交给核心，不做健康检查。仍然支持。
+2. **托管出口** `egress:`（推荐）：从代理库 `proxies:` 里选一项，vowifid 负责启动代理核心、检查 UDP 是否可用，**不可用时不启动 / 停止该 SIM（fail closed），绝不回退直连**。
+
+### 配置示例
+
+```yaml
+egress:                              # 全部可省略，下面是默认值
+  sing_box: sing-box                 # 可执行文件名或路径
+  # xray: /usr/local/bin/xray        # 可选，仅 VLESS REALITY / XHTTP 节点使用
+  log_level: warn
+  check_interval: 60s                # 周期健康检查
+  check_timeout: 8s
+  fail_threshold: 2                  # 连续失败几次后停止 SIM（核心进程崩溃时立即停止）
+  dns_targets: ["1.1.1.1:53"]        # UDP DNS 探测（经代理发送）
+  dns_query: example.com
+  stun_targets: ["stun.cloudflare.com:3478"]   # STUN Binding 探测（域名由代理端解析）
+
+proxies:                             # 代理库：每项一个名字 + 一个 url
+  - name: us-vps                     # 无认证 SOCKS5：直接交给核心，不经 sing-box
+    url: socks5://198.51.100.7:1080
+  - name: us-vps-auth                # 带认证的 SOCKS5：经 sing-box（核心的 SOCKS5 客户端不支持认证）
+    url: socks5://user:password@198.51.100.8:1080
+  - name: jp-reality                 # 单条分享链接
+    url: vless://00000000-0000-4000-8000-000000000000@vless.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=chrome&pbk=PUBLIC_KEY_PLACEHOLDER&sid=0123abcd&type=tcp#JP
+  - name: sg-hy2
+    url: hysteria2://PASSWORD@hy.example.com:443?sni=hy.example.com&obfs=salamander&obfs-password=OBFS_PLACEHOLDER#SG
+  - name: hk-sub                     # 订阅：返回 base64 编码的分享链接列表
+    url: https://sub.example.com/link/PLACEHOLDER_TOKEN
+    refresh: 6h                      # 刷新间隔（≥5m）
+
+sims:
+  - id: hk1
+    transport: {type: at, device: /dev/ttyUSB2}
+    egress: {proxy: hk-sub, node: auto, country: HK}   # auto = 按订阅顺序第一个健康的节点
+  - id: jp1
+    transport: {type: pcsc}
+    egress: {proxy: jp-reality, country: JP}           # 单链接只有一个节点，node 省略即可
+  - id: uk1
+    transport: {type: pcsc}
+    egress: {proxy: hk-sub, node: "HK 02"}             # 固定节点：它不健康时不会换别的节点
+```
+
+支持的链接：`socks5://`、`vless://`（tcp/ws/grpc/http/httpupgrade/xhttp，tls/reality，`flow=xtls-rprx-vision`）、
+`vmess://`（v2rayN base64 JSON）、`trojan://`、`ss://`（SIP002 与旧 base64 格式，AEAD/2022 加密，不支持插件）、
+`hysteria2://` / `hy2://`（salamander 混淆，不支持端口跳跃与 pinSHA256）、`tuic://`（v5，uuid:password）。
+**未知参数或不支持的取值会直接报错**，而不是被悄悄忽略。`vowifid -check` 会解析全部单链接。
+
+### 工作方式
+
+- 每张 SIM 在 `data_dir/egress/<sim>/` 下生成私有（目录 0700，文件 0600）的 `sing-box.json`：
+  一个监听 `127.0.0.1:<随机空闲端口>` 的 SOCKS 入站（TCP+UDP），唯一的出站就是选中的节点——**配置里没有 direct 出站**。
+  vowifid 以子进程方式运行 `sing-box run -c …`，等端口打开后把 `127.0.0.1:端口` 作为该 SIM 的 SOCKS5 代理交给核心；
+  ePDG 域名放在 SOCKS5 请求里由远端解析。
+- 配置了 `egress.xray` 时，REALITY 与 XHTTP 节点由 Xray-core 承载：先起 `xray run -config xray.json`（本地 SOCKS 入站），
+  sing-box 的出站改成指向这个本地端口的 socks（sing-box → Xray → 节点）。未配置 xray 时 REALITY 用 sing-box 自带实现，XHTTP 报错。
+- 健康检查：通过 SOCKS5 UDP ASSOCIATE 同时发一个 DNS A 查询和一个 STUN Binding 请求，任一收到匹配的应答即为健康
+  （有的出口屏蔽 53 端口或 STUN，但 IKE 照常可用）。启动前检查一次，之后每 `check_interval` 检查一次。
+- `node: auto`（默认）按顺序逐个尝试，用第一个健康的节点；全部不健康则 SIM 不启动，状态里给出原因。
+  运行中连续 `fail_threshold` 次失败会停止 SIM，并在之后的检查中重新选节点，恢复后自动重新启动该 SIM。
+- sing-box / xray 崩溃会按指数退避（1s 起，最长 1 分钟）重启；崩溃时 SIM 立即停止，代理恢复并通过检查后再启动。
+  vowifid 退出时结束所有子进程（Linux 上还设置了 `PR_SET_PDEATHSIG`，vowifid 异常退出时内核也会杀掉它们）。
+- 订阅在 vowifid 所在主机上**直连**下载（不经代理），成功后缓存到 `data_dir/egress/subscriptions/<name>.txt`（0600），
+  下载失败时使用上次的列表。订阅地址只允许 https（http 仅限 127.0.0.1 / localhost）。
+- 状态 API（`/api/status` 的 `egress` 字段）与面板显示：代理名、节点、协议、国家、方式（direct / sing-box / sing-box+xray）、
+  本地端口、状态、上次检查时间与结果、延迟、重启次数、订阅信息；`POST /api/egress/test?sim=ID` 立即检测一次（面板上的「测试出口」按钮）。
+  API 与日志不会输出密码、UUID 等凭据。
+
+### 安装 sing-box / Xray-core
+
+需要 sing-box ≥ 1.12（使用新版 DNS 配置格式；已用 1.14.10 验证生成的配置）。从官方 Release 下载对应架构的二进制：
+
+```sh
+# sing-box（https://github.com/SagerNet/sing-box/releases）
+VER=1.14.10; ARCH=arm64   # 或 amd64
+curl -LO https://github.com/SagerNet/sing-box/releases/download/v$VER/sing-box-$VER-linux-$ARCH.tar.gz
+tar xzf sing-box-$VER-linux-$ARCH.tar.gz && sudo install -m 0755 sing-box-$VER-linux-$ARCH/sing-box /usr/local/bin/
+
+# Xray-core（可选，https://github.com/XTLS/Xray-core/releases）
+curl -LO https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm64-v8a.zip   # amd64: Xray-linux-64.zip
+unzip Xray-linux-arm64-v8a.zip xray && sudo install -m 0755 xray /usr/local/bin/
+```
+
+请自行核对 Release 页面给出的校验和。Docker 镜像不内置它们，可把宿主的二进制只读挂载进容器
+（`-v /usr/local/bin/sing-box:/usr/local/bin/sing-box:ro`）并设置 `egress.sing_box`。
+
+### 许可说明
+
+sing-box（GPL-3.0-or-later）与 Xray-core（MPL-2.0）**没有被链接、vendoring 或复制进本仓库**：
+vowifid 只生成 JSON 配置文件，并把它们作为独立的外部程序启动、通过本地 SOCKS5 端口通信。
+因此本仓库仍以 MIT 发布；这两个程序由用户自行安装，并各自遵循其许可证。
+出口设计参考了 MddIdd/mdd-sim-gateway（GPL）的公开设计思路（每卡独立代理、UDP 探测、REALITY/XHTTP 经 Xray 串联、失败即阻断），
+没有复制其代码或文字。
 
 ## Web 面板与 API
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/sims` | 所有 SIM 状态 |
-| GET | `/api/status?sim=ID` | phase、registered、call_ready、carrier、epdg、call… |
+| GET | `/api/status?sim=ID` | phase、registered、call_ready、carrier、epdg、call、egress、egress_blocked… |
 | POST | `/api/start` `/api/stop` | 启动 / 停止会话 |
 | GET/POST | `/api/sms` | 列表；发送 `{"to":"+1555…","text":"…"}` |
 | GET | `/api/calls` | 通话记录 |
+| POST | `/api/egress/test?sim=ID` | 立即通过该 SIM 的出口做 UDP 健康检查（必要时先启动出口），返回出口状态 |
 | POST | `/api/call` | `{"action":"dial","peer":"…"}`，`answer` / `reject` / `hangup` / `dtmf`（`digit`） |
 | WS | `/api/audio?sim=ID&token=…` | 二进制帧，双向 8 kHz 单声道 s16le，每帧 320 字节（20 ms） |
 
@@ -145,6 +246,10 @@ docker run -d --device /dev/ttyUSB2 --group-add dialout \
 go vet ./... && go test ./...
 CGO_ENABLED=1 go test -race ./core/internal/vowifi/imscore/ ./internal/...
 CGO_ENABLED=1 go vet -tags pcsc ./... && CGO_ENABLED=1 go test -tags pcsc ./internal/...
+# 出口的真实二进制集成测试（PATH 里没有 sing-box / xray 时自动跳过）
+VOWIFID_SINGBOX=/usr/local/bin/sing-box VOWIFID_XRAY=/usr/local/bin/xray go test -run Real -v ./internal/egress/
+# 修改配置生成逻辑后重新生成 golden 文件
+go test ./internal/egress/ -run Golden -update
 ```
 
 ## 致谢与借鉴
@@ -162,7 +267,7 @@ CGO_ENABLED=1 go vet -tags pcsc ./... && CGO_ENABLED=1 go test -tags pcsc ./inte
 | 项目 | 许可证 | 借鉴的地方 |
 | --- | --- | --- |
 | [selvakn/gsm-sip-bridge](https://github.com/selvakn/gsm-sip-bridge) | GPL | 通话中 re-INVITE/UPDATE、会话定时器的处理思路 |
-| [MddIdd/mdd-sim-gateway](https://github.com/MddIdd/mdd-sim-gateway) | GPL | 每张卡独立出口代理，出口不通不漏流量 |
+| [MddIdd/mdd-sim-gateway](https://github.com/MddIdd/mdd-sim-gateway) | GPL | 每张卡独立出口代理、外部 sing-box 子进程、DNS+STUN 的 UDP 探测、REALITY/XHTTP 经 Xray 串联、出口不通不漏流量 |
 | [MengMengCode/VoCat](https://github.com/MengMengCode/VoCat) | Vocat Research & Evaluation | 单二进制 + SQLite + 内嵌前端的部署形态、测试与 CI 组织方式 |
 | [yibaiba/hideck](https://github.com/yibaiba/hideck) | PolyForm Noncommercial | 多渠道通知、通话录音的功能设计 |
 | [chenpinetree/SimCallHub](https://github.com/chenpinetree/SimCallHub) | MIT | 轻量 Go SIP 网关的整体设计（未使用代码） |
@@ -173,4 +278,4 @@ CGO_ENABLED=1 go vet -tags pcsc ./... && CGO_ENABLED=1 go test -tags pcsc ./inte
 
 MIT（见 `LICENSE`）。第三方组件见 `NOTICE`：NekokoLPA2 mobilecore（MIT）、swu-go（MIT）、
 opencore-amr（Apache-2.0）、运营商配置数据（MIT）及各 Go 依赖的原许可。
-未复制任何 GPL 或受限许可项目的代码。
+未复制任何 GPL 或受限许可项目的代码。sing-box（GPL）/ Xray-core（MPL）只作为用户自行安装的外部程序运行，未链接进本程序。

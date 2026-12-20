@@ -16,6 +16,7 @@ import (
 
 	"github.com/sfdio/vowifi-gw/internal/apdu"
 	"github.com/sfdio/vowifi-gw/internal/config"
+	"github.com/sfdio/vowifi-gw/internal/egress"
 	"github.com/sfdio/vowifi-gw/internal/gateway"
 	"github.com/sfdio/vowifi-gw/internal/notify"
 	"github.com/sfdio/vowifi-gw/internal/store"
@@ -50,6 +51,9 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 			return fmt.Errorf("sim %s uses pcsc but this binary was built without -tags pcsc", sim.ID)
 		}
 	}
+	if err := egress.Validate(cfg); err != nil {
+		return err
+	}
 	if checkOnly {
 		fmt.Println("configuration OK")
 		return nil
@@ -65,11 +69,27 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 	notifier := notify.New(cfg.Notify, log)
 	defer notifier.Close()
 
+	lib, err := egress.NewLibrary(cfg.Proxies, cfg.DataDir, log)
+	if err != nil {
+		return err
+	}
+	egressFor := func(sim config.SIM) gateway.Egress {
+		if sim.Egress == nil {
+			return nil
+		}
+		e, err := egress.New(sim, cfg, lib, log)
+		if err != nil {
+			// Validated above; unreachable short of a bug. Fail closed.
+			panic(err)
+		}
+		return e
+	}
+
 	sims := map[string]web.SIM{}
 	order := make([]string, 0, len(cfg.SIMs))
 	sessions := make([]*gateway.Session, 0, len(cfg.SIMs))
 	for _, simCfg := range cfg.SIMs {
-		session := gateway.NewSession(simCfg, gateway.Deps{Store: st, Notify: notifier, Log: log})
+		session := gateway.NewSession(simCfg, gateway.Deps{Store: st, Notify: notifier, Log: log, Egress: egressFor})
 		sessions = append(sessions, session)
 		sims[simCfg.ID] = session
 		order = append(order, simCfg.ID)
@@ -81,11 +101,15 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 			}
 		}
 	}()
+	// Start in the background: bringing up an egress (sing-box, node
+	// selection, health check) can take a while and must not delay the panel.
 	for _, session := range sessions {
 		if session.AutoStart() {
-			if err := session.Start(); err != nil {
-				log.Warn("session start failed", "sim", session.ID, "error", err)
-			}
+			go func() {
+				if err := session.Start(); err != nil {
+					log.Warn("session start failed", "sim", session.ID, "error", err)
+				}
+			}()
 		}
 	}
 

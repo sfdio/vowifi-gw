@@ -1,0 +1,44 @@
+{
+  "dns": {
+    "servers": [
+      {
+        "tag": "local",
+        "type": "local"
+      }
+    ]
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "listen_port": 20000,
+      "tag": "socks-in",
+      "type": "socks"
+    }
+  ],
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "password": "trojan-pass",
+      "server": "trojan.example.com",
+      "server_port": 443,
+      "tag": "proxy",
+      "tls": {
+        "enabled": true,
+        "server_name": "trojan.example.com"
+      },
+      "transport": {
+        "host": "trojan.example.com",
+        "path": "/up",
+        "type": "httpupgrade"
+      },
+      "type": "trojan"
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "local",
+    "final": "proxy"
+  }
+}

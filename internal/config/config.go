@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,7 +23,54 @@ type Config struct {
 	DataDir string `yaml:"data_dir"`
 	Web     Web    `yaml:"web"`
 	Notify  Notify `yaml:"notify"`
-	SIMs    []SIM  `yaml:"sims"`
+	// Egress holds proxy-core settings shared by all SIMs.
+	Egress Egress `yaml:"egress"`
+	// Proxies is the proxy library SIMs pick their egress from.
+	Proxies []Proxy `yaml:"proxies"`
+	SIMs    []SIM   `yaml:"sims"`
+}
+
+// Egress configures the external proxy core (sing-box, optionally chained to
+// Xray-core) and the UDP health check. vowifid only runs these as separate
+// executables; it never links them.
+type Egress struct {
+	SingBox       string        `yaml:"sing_box"`  // executable; default "sing-box" in PATH
+	Xray          string        `yaml:"xray"`      // optional executable for REALITY / XHTTP
+	LogLevel      string        `yaml:"log_level"` // sing-box log level; default warn
+	CheckInterval time.Duration `yaml:"check_interval"`
+	CheckTimeout  time.Duration `yaml:"check_timeout"`
+	FailThreshold int           `yaml:"fail_threshold"` // consecutive failed checks before the SIM is stopped
+	DNSTargets    []string      `yaml:"dns_targets"`
+	DNSQuery      string        `yaml:"dns_query"`
+	STUNTargets   []string      `yaml:"stun_targets"`
+}
+
+// Proxy is one named entry of the proxy library. URL is a socks5:// URL, a
+// share link (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://)
+// or an http(s) subscription URL returning a base64 list of share links.
+type Proxy struct {
+	Name    string        `yaml:"name"`
+	URL     string        `yaml:"url"`
+	Refresh time.Duration `yaml:"refresh"` // subscriptions only; default 6h
+}
+
+// Kind classifies the entry: "socks5", "link" or "subscription".
+func (p Proxy) Kind() string {
+	scheme, _, _ := strings.Cut(strings.TrimSpace(p.URL), "://")
+	switch strings.ToLower(scheme) {
+	case "socks5", "socks":
+		return "socks5"
+	case "http", "https":
+		return "subscription"
+	}
+	return "link"
+}
+
+// SIMEgress selects a SIM's egress from the proxy library.
+type SIMEgress struct {
+	Proxy   string `yaml:"proxy"`   // name of a proxies entry
+	Node    string `yaml:"node"`    // node name inside a subscription, or "auto" (default)
+	Country string `yaml:"country"` // ISO 3166 alpha-2, display only
 }
 
 // Web configures the HTTP panel and JSON API.
@@ -58,13 +106,17 @@ type SIM struct {
 	Transport Transport `yaml:"transport"`
 	// Proxy is a SOCKS5 host:port; ePDG traffic egresses there, e.g. a VPS
 	// in the SIM's home country.
-	Proxy            string `yaml:"proxy"`
-	EPDG             string `yaml:"epdg"`
-	EPDGPort         int    `yaml:"epdg_port"`
-	IMEI             string `yaml:"imei"`
-	CarrierOverrides string `yaml:"carrier_overrides"`      // inline YAML
-	CarrierFile      string `yaml:"carrier_overrides_file"` // path to YAML
-	AutoStart        *bool  `yaml:"auto_start"`
+	Proxy string `yaml:"proxy"`
+	// Egress is the managed alternative to Proxy: a proxies entry run
+	// through sing-box (or used directly for plain SOCKS5), health-checked,
+	// failing closed.
+	Egress           *SIMEgress `yaml:"egress"`
+	EPDG             string     `yaml:"epdg"`
+	EPDGPort         int        `yaml:"epdg_port"`
+	IMEI             string     `yaml:"imei"`
+	CarrierOverrides string     `yaml:"carrier_overrides"`      // inline YAML
+	CarrierFile      string     `yaml:"carrier_overrides_file"` // path to YAML
+	AutoStart        *bool      `yaml:"auto_start"`
 	// Card fields that override (or replace) what is probed from the SIM.
 	Card map[string]string `yaml:"card"`
 }
@@ -81,9 +133,12 @@ type Transport struct {
 }
 
 var (
-	simIDPattern  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,32}$`)
-	imeiPattern   = regexp.MustCompile(`^[0-9]{14,16}$`)
-	allowedFields = map[string]bool{"imsi": true, "mcc": true, "mnc": true, "iccid": true, "usim_aid": true, "isim_aid": true, "msisdn": true, "private_identity": true, "public_identity": true, "home_domain": true, "smsc": true, "smsc_target": true, "gid1": true, "gid2": true, "spn": true}
+	proxyNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	countryPattern   = regexp.MustCompile(`^[A-Z]{2}$`)
+	linkSchemes      = map[string]bool{"vless": true, "vmess": true, "trojan": true, "ss": true, "hysteria2": true, "hy2": true, "tuic": true, "socks5": true, "socks": true}
+	simIDPattern     = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,32}$`)
+	imeiPattern      = regexp.MustCompile(`^[0-9]{14,16}$`)
+	allowedFields    = map[string]bool{"imsi": true, "mcc": true, "mnc": true, "iccid": true, "usim_aid": true, "isim_aid": true, "msisdn": true, "private_identity": true, "public_identity": true, "home_domain": true, "smsc": true, "smsc_target": true, "gid1": true, "gid2": true, "spn": true}
 )
 
 // Load reads and validates path.
@@ -126,6 +181,7 @@ func Parse(raw []byte) (*Config, error) {
 	if cfg.Web.Listen == "" {
 		cfg.Web.Listen = DefaultListen
 	}
+
 	return &cfg, cfg.Validate()
 }
 
@@ -134,6 +190,16 @@ func Parse(raw []byte) (*Config, error) {
 func (c *Config) Validate() error {
 	if len(c.SIMs) == 0 {
 		return errors.New("at least one entry under sims is required")
+	}
+	c.Egress.applyDefaults()
+	for i := range c.Proxies {
+		if c.Proxies[i].Refresh == 0 {
+			c.Proxies[i].Refresh = 6 * time.Hour
+		}
+	}
+	proxies, err := c.validateProxies()
+	if err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for i := range c.SIMs {
@@ -164,6 +230,22 @@ func (c *Config) Validate() error {
 			}
 			s.Proxy = proxy
 		}
+		if e := s.Egress; e != nil {
+			if s.Proxy != "" {
+				return fmt.Errorf("sim %s: set either proxy or egress, not both", s.ID)
+			}
+			if !proxies[e.Proxy] {
+				return fmt.Errorf("sim %s: egress.proxy %q is not in proxies", s.ID, e.Proxy)
+			}
+			e.Country = strings.ToUpper(strings.TrimSpace(e.Country))
+			if e.Country != "" && !countryPattern.MatchString(e.Country) {
+				return fmt.Errorf("sim %s: egress.country must be a two-letter ISO code", s.ID)
+			}
+			e.Node = strings.TrimSpace(e.Node)
+			if e.Node == "" {
+				e.Node = "auto"
+			}
+		}
 		if s.EPDGPort < 0 || s.EPDGPort > 65535 {
 			return fmt.Errorf("sim %s: epdg_port out of range", s.ID)
 		}
@@ -193,6 +275,88 @@ func (c *Config) Validate() error {
 		return errors.New("notify.webhook: url must be http(s)")
 	}
 	return nil
+}
+
+func (e *Egress) applyDefaults() {
+	if e.SingBox == "" {
+		e.SingBox = "sing-box"
+	}
+	if e.LogLevel == "" {
+		e.LogLevel = "warn"
+	}
+	if e.CheckInterval == 0 {
+		e.CheckInterval = time.Minute
+	}
+	if e.CheckTimeout == 0 {
+		e.CheckTimeout = 8 * time.Second
+	}
+	if e.FailThreshold == 0 {
+		e.FailThreshold = 2
+	}
+	if e.DNSTargets == nil {
+		e.DNSTargets = []string{"1.1.1.1:53"}
+	}
+	if e.STUNTargets == nil {
+		e.STUNTargets = []string{"stun.cloudflare.com:3478"}
+	}
+	if e.DNSQuery == "" {
+		e.DNSQuery = "example.com"
+	}
+}
+
+func (c *Config) validateProxies() (map[string]bool, error) {
+	e := c.Egress
+	if e.CheckInterval < 5*time.Second || e.CheckTimeout < time.Second || e.CheckTimeout > time.Minute {
+		return nil, errors.New("egress: check_interval must be >= 5s and check_timeout 1s..1m")
+	}
+	if e.FailThreshold < 1 {
+		return nil, errors.New("egress: fail_threshold must be >= 1")
+	}
+	switch e.LogLevel {
+	case "trace", "debug", "info", "warn", "error", "fatal", "panic":
+	default:
+		return nil, errors.New("egress: log_level must be a sing-box log level")
+	}
+	if len(e.DNSTargets)+len(e.STUNTargets) == 0 {
+		return nil, errors.New("egress: at least one dns_targets or stun_targets entry is required")
+	}
+	for _, target := range append(append([]string{}, e.DNSTargets...), e.STUNTargets...) {
+		if _, port, err := net.SplitHostPort(target); err != nil || port == "" {
+			return nil, fmt.Errorf("egress: probe target %q must be host:port", target)
+		}
+	}
+	names := map[string]bool{}
+	for i := range c.Proxies {
+		p := &c.Proxies[i]
+		p.URL = strings.TrimSpace(p.URL)
+		if !proxyNamePattern.MatchString(p.Name) {
+			return nil, fmt.Errorf("proxies[%d]: name must match %s", i, proxyNamePattern)
+		}
+		if names[p.Name] {
+			return nil, fmt.Errorf("proxies: duplicate name %q", p.Name)
+		}
+		names[p.Name] = true
+		scheme, _, ok := strings.Cut(p.URL, "://")
+		scheme = strings.ToLower(scheme)
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("proxy %s: url must be socks5://, a share link or an http(s) subscription URL", p.Name)
+		case scheme == "https":
+		case scheme == "http":
+			// Subscriptions carry credentials: plain HTTP only to this host.
+			u, err := url.Parse(p.URL)
+			if err != nil || !loopback(net.JoinHostPort(u.Hostname(), "0")) && u.Hostname() != "localhost" {
+				return nil, fmt.Errorf("proxy %s: subscription must use https (http only for localhost)", p.Name)
+			}
+		case linkSchemes[scheme]:
+		default:
+			return nil, fmt.Errorf("proxy %s: unsupported scheme %q", p.Name, scheme)
+		}
+		if p.Kind() == "subscription" && p.Refresh < 5*time.Minute {
+			return nil, fmt.Errorf("proxy %s: refresh must be at least 5m", p.Name)
+		}
+	}
+	return names, nil
 }
 
 func loopback(listen string) bool {

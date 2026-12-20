@@ -15,6 +15,7 @@ import (
 	mobilecore "github.com/sfdio/vowifi-gw/core"
 	"github.com/sfdio/vowifi-gw/internal/apdu"
 	"github.com/sfdio/vowifi-gw/internal/config"
+	"github.com/sfdio/vowifi-gw/internal/egress"
 	"github.com/sfdio/vowifi-gw/internal/notify"
 	"github.com/sfdio/vowifi-gw/internal/store"
 )
@@ -35,12 +36,28 @@ type EngineFactory func(host mobilecore.Host) Engine
 // DefaultEngineFactory uses the in-process core.
 func DefaultEngineFactory(host mobilecore.Host) Engine { return mobilecore.NewEngine(host) }
 
+// Egress is the subset of *egress.Egress a session uses (faked in tests).
+type Egress interface {
+	Ensure(ctx context.Context) (string, error)
+	Check(ctx context.Context) egress.CheckResult
+	Status() egress.Status
+	Changed() <-chan struct{}
+	Interval() time.Duration
+	FailThreshold() int
+	Release()
+	Close()
+}
+
+// ensureTimeout bounds node selection (auto may try several nodes).
+const ensureTimeout = 3 * time.Minute
+
 // Session is one SIM: its APDU bridge, engine and host callbacks.
 type Session struct {
 	ID     string
 	cfg    config.SIM
 	bridge *apdu.Bridge
 	engine Engine
+	egress Egress // nil: legacy cfg.Proxy or direct
 	store  *store.Store
 	notify *notify.Notifier
 	log    *slog.Logger
@@ -48,11 +65,18 @@ type Session struct {
 	generation atomic.Int64
 	audioBusy  atomic.Bool
 
-	mu       sync.Mutex
-	running  bool
-	lastCall string // call_id|state last written to the call log
-	calls    chan store.Call
-	done     chan struct{}
+	// op serializes Start/Stop and egress reconciliation; mu guards the
+	// fields below and is never held across slow egress work.
+	op        sync.Mutex
+	mu        sync.Mutex
+	running   bool
+	want      bool   // the user wants the SIM running
+	blocked   bool   // engine held stopped because the egress is unhealthy
+	fails     int    // consecutive failed periodic egress checks
+	lastCall  string // call_id|state last written to the call log
+	calls     chan store.Call
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // Deps are shared by all sessions.
@@ -63,6 +87,8 @@ type Deps struct {
 	Factory EngineFactory
 	// OpenTransport overrides transport creation (tests).
 	OpenTransport func(config.Transport) (apdu.Transport, error)
+	// Egress returns the managed egress for a SIM, or nil.
+	Egress func(config.SIM) Egress
 }
 
 // NewSession wires a SIM. The engine is created but not started.
@@ -81,7 +107,13 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 	open := deps.OpenTransport
 	s.bridge = apdu.NewBridge(func() (apdu.Transport, error) { return open(cfg.Transport) }, 1)
 	s.engine = deps.Factory(s)
+	if deps.Egress != nil {
+		s.egress = deps.Egress(cfg)
+	}
 	go s.callWorker()
+	if s.egress != nil {
+		go s.egressMonitor()
+	}
 	return s
 }
 
@@ -240,14 +272,17 @@ func (s *Session) callWorker() {
 
 // ---- control ----
 
-// StartConfig renders the core Start JSON for this SIM.
-func (s *Session) StartConfig() (string, error) {
+// StartConfig renders the core Start JSON for this SIM with its static
+// proxy setting (managed egress addresses are filled in by Start).
+func (s *Session) StartConfig() (string, error) { return s.startConfig(s.cfg.Proxy) }
+
+func (s *Session) startConfig(proxy string) (string, error) {
 	cfg := map[string]any{"generation": s.generation.Load()}
 	for key, value := range s.cfg.Card {
 		cfg[key] = value
 	}
-	if s.cfg.Proxy != "" {
-		cfg["proxy"] = s.cfg.Proxy
+	if proxy != "" {
+		cfg["proxy"] = proxy
 	}
 	if s.cfg.EPDG != "" {
 		cfg["epdg"] = s.cfg.EPDG
@@ -266,11 +301,27 @@ func (s *Session) StartConfig() (string, error) {
 }
 
 // Start begins (or restarts) the VoWiFi session with a new reader generation.
+// With a managed egress the egress is made healthy first; if it cannot be,
+// the engine is not started (fail closed) and the error says why.
 func (s *Session) Start() error {
+	s.op.Lock()
+	defer s.op.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.running && s.engineActiveLocked() {
+		s.mu.Unlock()
+		return errors.New("session already running")
+	}
+	s.want = true
+	s.mu.Unlock()
+	return s.startOp()
+}
+
+// startOp starts the engine. Caller holds op.
+func (s *Session) startOp() error {
+	s.mu.Lock()
 	if s.running {
 		if s.engineActiveLocked() {
+			s.mu.Unlock()
 			return errors.New("session already running")
 		}
 		// The previous run ended on its own (terminal failure); release it.
@@ -278,17 +329,141 @@ func (s *Session) Start() error {
 		_ = s.bridge.Close()
 		s.running = false
 	}
+	s.mu.Unlock()
+	proxy := s.cfg.Proxy
+	if s.egress != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ensureTimeout)
+		addr, err := s.egress.Ensure(ctx)
+		cancel()
+		if err != nil {
+			s.mu.Lock()
+			s.blocked = true
+			s.mu.Unlock()
+			s.log.Warn("egress unavailable; SIM held stopped (fail closed)", "error", err)
+			return fmt.Errorf("egress unavailable, not starting (fail closed): %w", err)
+		}
+		proxy = addr
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	gen := s.generation.Add(1)
 	s.bridge.SetGeneration(gen)
-	cfg, err := s.StartConfig()
+	cfg, err := s.startConfig(proxy)
 	if err != nil {
 		return err
 	}
 	if err := s.engine.Start(cfg); err != nil {
 		return err
 	}
-	s.running = true
+	s.running, s.blocked, s.fails = true, false, 0
 	return nil
+}
+
+// stopEngineLocked stops the engine and releases the reader. Caller holds mu.
+func (s *Session) stopEngineLocked() error {
+	err := s.engine.Stop()
+	s.running = false
+	_ = s.bridge.Close()
+	return err
+}
+
+// egressMonitor re-checks the egress periodically and whenever a proxy core
+// exits or comes back.
+func (s *Session) egressMonitor() {
+	ticker := time.NewTicker(s.egress.Interval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-ticker.C:
+			s.reconcileEgress(false)
+		case <-s.egress.Changed():
+			s.reconcileEgress(true)
+		}
+	}
+}
+
+// reconcileEgress enforces fail-closed: an unhealthy egress stops the engine
+// (after FailThreshold consecutive periodic failures, or at once when the
+// proxy core died), and a recovered egress restarts a SIM that was stopped
+// for that reason.
+func (s *Session) reconcileEgress(immediate bool) {
+	s.op.Lock()
+	defer s.op.Unlock()
+	s.mu.Lock()
+	want, running, blocked := s.want, s.running && s.engineActiveLocked(), s.blocked
+	s.mu.Unlock()
+	if !want {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	res := s.egress.Check(ctx)
+	cancel()
+	if res.OK {
+		s.mu.Lock()
+		s.fails = 0
+		s.mu.Unlock()
+		if blocked && !running {
+			s.log.Info("egress healthy again; restarting SIM")
+			if err := s.startOp(); err != nil {
+				s.log.Warn("restart after egress recovery failed", "error", err)
+			}
+		}
+		return
+	}
+	s.mu.Lock()
+	s.fails++
+	tolerate := !immediate && s.fails < s.egress.FailThreshold() && running
+	s.mu.Unlock()
+	if tolerate {
+		s.log.Warn("egress check failed", "error", res.Error)
+		return
+	}
+	if running {
+		s.log.Warn("egress unhealthy; stopping SIM (fail closed)", "error", res.Error)
+		s.mu.Lock()
+		_ = s.stopEngineLocked()
+		s.blocked = true
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	blocked = s.blocked
+	s.mu.Unlock()
+	if !blocked {
+		return // engine stopped for its own reasons; leave it to the user
+	}
+	// Try to get a healthy node again (auto re-selects); startOp keeps the
+	// engine stopped when that fails.
+	if err := s.startOp(); err != nil {
+		s.log.Warn("SIM still held stopped", "error", err)
+	}
+}
+
+// TestEgress runs an egress health check now: it brings the egress up when
+// needed and reports its state. For a legacy plain proxy it probes that.
+func (s *Session) TestEgress(ctx context.Context) (json.RawMessage, error) {
+	if s.egress == nil {
+		if s.cfg.Proxy == "" {
+			return nil, errors.New("this SIM has no proxy or egress configured")
+		}
+		res := egress.CheckUDP(ctx, s.cfg.Proxy, egress.CheckOptions{DNSTargets: egress.DefaultDNSTargets, STUNTargets: egress.DefaultSTUNTargets})
+		raw, _ := json.Marshal(map[string]any{"proxy": s.cfg.Proxy, "state": map[bool]string{true: egress.StateUp, false: egress.StateDown}[res.OK], "last_check": res})
+		return raw, nil
+	}
+	ensureCtx, cancel := context.WithTimeout(ctx, ensureTimeout)
+	_, err := s.egress.Ensure(ensureCtx)
+	cancel()
+	if err == nil {
+		// A healthy egress may unblock a SIM held stopped.
+		select {
+		case <-s.done:
+		default:
+			go s.reconcileEgress(true)
+		}
+	}
+	raw, _ := json.Marshal(s.egress.Status())
+	return raw, nil
 }
 
 // engineActiveLocked reports whether the engine still owns a run.
@@ -309,20 +484,27 @@ func (s *Session) engineActiveLocked() bool {
 	return true
 }
 
-// Stop ends the session and releases the reader.
+// Stop ends the session and releases the reader (and the egress cores).
 func (s *Session) Stop() error {
+	s.op.Lock()
+	defer s.op.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	err := s.engine.Stop()
-	s.running = false
-	_ = s.bridge.Close()
+	s.want, s.blocked, s.fails = false, false, 0
+	err := s.stopEngineLocked()
+	s.mu.Unlock()
+	if s.egress != nil {
+		s.egress.Release()
+	}
 	return err
 }
 
 // Close stops everything permanently.
 func (s *Session) Close() error {
+	s.closeOnce.Do(func() { close(s.done) })
 	err := s.Stop()
-	close(s.done)
+	if s.egress != nil {
+		s.egress.Close()
+	}
 	return err
 }
 
@@ -335,7 +517,14 @@ func (s *Session) Status() json.RawMessage {
 	status["sim"] = s.ID
 	s.mu.Lock()
 	status["running"] = s.running && s.engineActiveLocked()
+	blocked := s.blocked
 	s.mu.Unlock()
+	if s.egress != nil {
+		status["egress"] = s.egress.Status()
+		status["egress_blocked"] = blocked
+	} else if s.cfg.Proxy != "" {
+		status["egress"] = map[string]any{"proxy": "legacy", "kind": "socks5", "mode": "direct", "socks_addr": s.cfg.Proxy, "state": "unchecked"}
+	}
 	raw, _ := json.Marshal(status)
 	return raw
 }

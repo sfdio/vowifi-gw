@@ -1,0 +1,47 @@
+{
+  "dns": {
+    "servers": [
+      {
+        "tag": "local",
+        "type": "local"
+      }
+    ]
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "listen_port": 20000,
+      "tag": "socks-in",
+      "type": "socks"
+    }
+  ],
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "obfs": {
+        "password": "obfs-pass",
+        "type": "salamander"
+      },
+      "password": "hy-pass",
+      "server": "hy.example.com",
+      "server_port": 8443,
+      "tag": "proxy",
+      "tls": {
+        "alpn": [
+          "h3"
+        ],
+        "enabled": true,
+        "server_name": "hy.example.com"
+      },
+      "type": "hysteria2",
+      "up_mbps": 50
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "local",
+    "final": "proxy"
+  }
+}

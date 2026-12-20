@@ -83,3 +83,79 @@ func TestLoadCarrierFile(t *testing.T) {
 		t.Fatal("carrier overrides file not loaded")
 	}
 }
+
+const egressExample = `
+egress:
+  sing_box: /usr/local/bin/sing-box
+  check_interval: 30s
+proxies:
+  - name: us-vps
+    url: socks5://user:pass@198.51.100.7:1080
+  - name: hk-sub
+    url: https://sub.example.com/api/v1/client/subscribe?token=PLACEHOLDER
+    refresh: 12h
+  - name: jp-reality
+    url: vless://00000000-0000-4000-8000-000000000001@vless.example.com:443?security=reality&pbk=AAAA&sni=www.example.com#JP
+sims:
+  - id: a
+    transport: {type: pcsc}
+    egress: {proxy: hk-sub, node: auto, country: hk}
+  - id: b
+    transport: {type: pcsc}
+    egress: {proxy: us-vps}
+`
+
+func TestParseEgress(t *testing.T) {
+	cfg, err := Parse([]byte(egressExample))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := cfg.Egress
+	if e.SingBox != "/usr/local/bin/sing-box" || e.CheckInterval.Seconds() != 30 || e.CheckTimeout.Seconds() != 8 || e.FailThreshold != 2 || e.LogLevel != "warn" {
+		t.Fatalf("egress=%+v", e)
+	}
+	if len(e.DNSTargets) != 1 || e.DNSTargets[0] != "1.1.1.1:53" || e.STUNTargets[0] != "stun.cloudflare.com:3478" || e.DNSQuery != "example.com" {
+		t.Fatalf("probe defaults=%+v", e)
+	}
+	if k := cfg.Proxies[0].Kind(); k != "socks5" {
+		t.Fatalf("kind=%s", k)
+	}
+	if cfg.Proxies[1].Kind() != "subscription" || cfg.Proxies[1].Refresh.Hours() != 12 || cfg.Proxies[2].Kind() != "link" || cfg.Proxies[0].Refresh.Hours() != 6 {
+		t.Fatalf("proxies=%+v", cfg.Proxies)
+	}
+	if s := cfg.SIMs[0].Egress; s.Country != "HK" || s.Node != "auto" {
+		t.Fatalf("sim egress=%+v", s)
+	}
+	if cfg.SIMs[1].Egress.Node != "auto" {
+		t.Fatal("node default not auto")
+	}
+}
+
+func TestParseEgressRejects(t *testing.T) {
+	sim := "\nsims: [{transport: {type: pcsc}, egress: {proxy: p}}]\n"
+	cases := map[string]string{
+		"unknown proxy":      "proxies: [{name: q, url: 'socks5://198.51.100.7:1080'}]" + sim,
+		"dup proxy":          "proxies: [{name: p, url: 'socks5://198.51.100.7:1080'}, {name: p, url: 'socks5://198.51.100.8:1080'}]" + sim,
+		"bad name":           "proxies: [{name: 'a b', url: 'socks5://198.51.100.7:1080'}]" + sim,
+		"bad scheme":         "proxies: [{name: p, url: 'wireguard://x@192.0.2.1:1'}]" + sim,
+		"no scheme":          "proxies: [{name: p, url: '198.51.100.7:1080'}]" + sim,
+		"http subscription":  "proxies: [{name: p, url: 'http://sub.example.com/s'}]" + sim,
+		"short refresh":      "proxies: [{name: p, url: 'https://sub.example.com/s', refresh: 1m}]" + sim,
+		"proxy and egress":   "proxies: [{name: p, url: 'socks5://198.51.100.7:1080'}]\nsims: [{transport: {type: pcsc}, proxy: '198.51.100.7:1080', egress: {proxy: p}}]\n",
+		"bad country":        "proxies: [{name: p, url: 'socks5://198.51.100.7:1080'}]\nsims: [{transport: {type: pcsc}, egress: {proxy: p, country: HKG}}]\n",
+		"no probe targets":   "egress: {dns_targets: [], stun_targets: []}\nproxies: [{name: p, url: 'socks5://198.51.100.7:1080'}]" + sim,
+		"bad probe target":   "egress: {dns_targets: ['1.1.1.1']}\nproxies: [{name: p, url: 'socks5://198.51.100.7:1080'}]" + sim,
+		"tiny interval":      "egress: {check_interval: 1s}\nproxies: [{name: p, url: 'socks5://198.51.100.7:1080'}]" + sim,
+		"bad log level":      "egress: {log_level: loud}\nproxies: [{name: p, url: 'socks5://198.51.100.7:1080'}]" + sim,
+		"unknown egress key": "proxies: [{name: p, url: 'socks5://198.51.100.7:1080'}]\nsims: [{transport: {type: pcsc}, egress: {proxy: p, fallback: direct}}]\n",
+	}
+	for name, raw := range cases {
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	ok := "proxies: [{name: p, url: 'http://127.0.0.1:8000/sub'}]" + sim
+	if _, err := Parse([]byte(ok)); err != nil {
+		t.Errorf("loopback http subscription rejected: %v", err)
+	}
+}

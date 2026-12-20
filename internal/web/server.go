@@ -37,6 +37,7 @@ type SIM interface {
 	Stop() error
 	CallAction(action, peer, digit string) (json.RawMessage, error)
 	SendSMS(ctx context.Context, to, text string) (json.RawMessage, error)
+	TestEgress(ctx context.Context) (json.RawMessage, error)
 	AcquireAudio() (func(), bool)
 	ReadPCM() []byte
 	WritePCM([]byte) error
@@ -66,6 +67,7 @@ func New(cfg config.Web, sims map[string]SIM, order []string, st *store.Store, l
 	s.mux.HandleFunc("GET /api/calls", s.auth(s.handleListCalls))
 	s.mux.HandleFunc("POST /api/call", s.auth(s.handleCall))
 	s.mux.HandleFunc("GET /api/audio", s.auth(s.handleAudio))
+	s.mux.HandleFunc("POST /api/egress/test", s.auth(s.handleTestEgress))
 	return s
 }
 
@@ -174,6 +176,22 @@ func (s *Server) handleStartStop(start bool) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, json.RawMessage(sim.Status()))
 	}
+}
+
+// handleTestEgress runs a UDP health check through the SIM's egress now
+// (bringing it up if needed) and returns the egress state.
+func (s *Server) handleTestEgress(w http.ResponseWriter, r *http.Request) {
+	_, sim, err := s.sim(r)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	out, err := sim.TestEgress(r.Context())
+	if err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func limit(r *http.Request) int {

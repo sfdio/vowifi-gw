@@ -1,0 +1,36 @@
+{
+  "dns": {
+    "servers": [
+      {
+        "tag": "local",
+        "type": "local"
+      }
+    ]
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "listen_port": 20000,
+      "tag": "socks-in",
+      "type": "socks"
+    }
+  ],
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "method": "aes-256-gcm",
+      "password": "ss-pass",
+      "server": "198.51.100.20",
+      "server_port": 8388,
+      "tag": "proxy",
+      "type": "shadowsocks"
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "local",
+    "final": "proxy"
+  }
+}

@@ -51,6 +51,14 @@
     </div>
   </section>
   <section>
+    <h2>出口（Egress）</h2>
+    <div class="kv" id="egress"></div>
+    <div class="row">
+      <button class="secondary" id="egressTest">测试出口</button>
+      <span class="meta" id="egressMsg"></span>
+    </div>
+  </section>
+  <section>
     <h2>通话</h2>
     <div class="kv" id="callinfo"></div>
     <div class="row">
@@ -137,6 +145,7 @@ async function refreshStatus() {
     ["可通话", !!s.call_ready], ["运营商", s.carrier], ["ePDG", s.epdg], ["本机号码", s.msisdn],
     ["IKE 阶段", s.ike_stage], ["错误", s.error],
   ]);
+  renderEgress(s);
   const c = s.call || {};
   kv($("callinfo"), [
     ["状态", c.state || "idle"], ["方向", c.direction], ["对方", c.peer], ["编码", c.codec],
@@ -151,6 +160,35 @@ async function refreshStatus() {
   $("hangup").disabled = !live;
   if (state !== lastCallState) { lastCallState = state; refreshCalls().catch(() => {}); }
 }
+
+const egressStates = { idle: "未启动", starting: "启动中", up: "正常", down: "异常", error: "不可用（已阻断）", unchecked: "未检测" };
+function renderEgress(s) {
+  const e = s.egress;
+  if (!e) { kv($("egress"), [["出口", "直连（未配置代理）"]]); $("egressTest").disabled = true; return; }
+  $("egressTest").disabled = false;
+  const last = e.last_check || null;
+  let check = "";
+  if (last) check = fmtTime(last.at) + " · " + (last.ok ? "通过" : "失败");
+  kv($("egress"), [
+    ["代理", e.proxy + (e.kind ? "（" + e.kind + "）" : "")], ["节点", e.node || (e.node_select && e.node_select !== "auto" ? e.node_select : "")],
+    ["选择", e.node_select], ["协议", e.protocol], ["国家/地区", e.country], ["方式", e.mode],
+    ["本地端口", e.local_port || ""], ["SOCKS 地址", e.socks_addr], ["状态", egressStates[e.state] || e.state],
+    ["已阻断启动", s.egress_blocked === undefined ? "" : !!s.egress_blocked],
+    ["上次检测", check], ["延迟", last && last.ok ? last.latency_ms + " ms" : ""], ["重启次数", e.restarts],
+    ["订阅", e.subscription ? (e.subscription.nodes + " 个节点" + (e.subscription.fetched_at ? " · " + fmtTime(e.subscription.fetched_at) : "") + (e.subscription.error ? " · " + e.subscription.error : "")) : ""],
+    ["错误", e.error || (last && !last.ok ? last.error : "")],
+  ]);
+}
+$("egressTest").onclick = async () => {
+  $("egressTest").disabled = true; $("egressMsg").textContent = "检测中…";
+  try {
+    const e = await api(q("/api/egress/test"), { method: "POST" });
+    const last = e.last_check || {};
+    $("egressMsg").textContent = last.ok ? "UDP 正常，" + last.latency_ms + " ms" : "失败：" + (e.error || last.error || "未知");
+    showError("");
+  } catch (err) { $("egressMsg").textContent = "失败：" + err.message; }
+  $("egressTest").disabled = false; refreshStatus().catch(() => {});
+};
 
 function fmtTime(iso) { if (!iso) return ""; const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(); }
 

@@ -17,6 +17,29 @@ notify:
   #   url: https://hooks.example.test/vowifi
   #   headers: {Authorization: "Bearer placeholder"}
 
+# ---- Managed egress (optional) ----
+# vowifid runs sing-box (and optionally Xray-core) as separate child
+# processes; see README "出口代理". Everything below is a placeholder.
+# egress:
+#   sing_box: sing-box             # executable name or path (default: sing-box in PATH)
+#   # xray: /usr/local/bin/xray    # only for VLESS REALITY / XHTTP nodes
+#   check_interval: 60s            # periodic UDP health check
+#   check_timeout: 8s
+#   fail_threshold: 2              # consecutive failed checks before the SIM is stopped
+#   dns_targets: ["1.1.1.1:53"]
+#   stun_targets: ["stun.cloudflare.com:3478"]
+#
+# proxies:                         # the proxy library; SIMs pick one by name
+#   - name: us-vps                 # plain SOCKS5 without auth is used directly
+#     url: socks5://198.51.100.7:1080
+#   - name: us-vps-auth            # SOCKS5 with auth goes through sing-box
+#     url: socks5://user:password@198.51.100.8:1080
+#   - name: jp-reality             # single share link
+#     url: vless://00000000-0000-4000-8000-000000000000@vless.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=chrome&pbk=PUBLIC_KEY_PLACEHOLDER&sid=0123abcd&type=tcp#JP
+#   - name: hk-sub                 # subscription: base64 list of share links
+#     url: https://sub.example.com/link/PLACEHOLDER_TOKEN
+#     refresh: 6h
+
 sims:
   - id: modem1
     transport:
@@ -26,7 +49,11 @@ sims:
       logical_channel: false     # true: MANAGE CHANNEL + CLA rewrite
       strip_le: false            # true if the modem rejects case-4 APDUs with Le
       timeout: 10s
-    proxy: ""                    # SOCKS5 host:port for ePDG egress, e.g. 198.51.100.7:1080
+    proxy: ""                    # legacy: SOCKS5 host:port, no health check (use egress instead)
+    # egress:                    # managed, health-checked, fails closed (never direct)
+    #   proxy: hk-sub            # a name from proxies
+    #   node: auto               # subscription node name, or auto = first healthy
+    #   country: HK              # display only
     epdg: ""                     # override ePDG host (empty = carrier profile)
     epdg_port: 0
     imei: ""                     # 14-16 digits; empty = generated per run

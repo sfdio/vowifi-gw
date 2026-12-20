@@ -35,6 +35,14 @@ depends on the following third-party work, each under its own license:
 
 6. chenpinetree/SimCallHub (MIT) was reviewed; no code from it is included.
 
+7. sing-box (GPL-3.0-or-later, https://github.com/SagerNet/sing-box) and
+   Xray-core (MPL-2.0, https://github.com/XTLS/Xray-core) are NOT included,
+   linked, vendored or copied. internal/egress only writes JSON configuration
+   files and starts these programs as separate, user-installed executables
+   that it talks to over a local SOCKS5 port (an "aggregate", not a derived
+   work). Each keeps its own license. The share-link parsers and the
+   configuration generator in internal/egress are original MIT code.
+
 No code from GPL-licensed projects (e.g. gsm-sip-bridge, mdd-sim-gateway) or
 from projects with restrictive/proprietary licenses was copied into this tree.
 Some ideas (e.g. per-SIM SOCKS5 egress) were inspired by reading their public
@@ -43,7 +51,11 @@ documentation/design only.
 
 Projects consulted for design ideas only (no code copied):
 - selvakn/gsm-sip-bridge (GPL) - in-dialog re-INVITE/UPDATE and session timer handling
-- MddIdd/mdd-sim-gateway (GPL) - per-SIM egress proxy that fails closed
+- MddIdd/mdd-sim-gateway (GPL) - per-SIM egress proxy that fails closed;
+  external sing-box child process per line, DNS+STUN UDP probes through
+  SOCKS5, REALITY/XHTTP chained through Xray-core (design only, from reading
+  control/app/egress.py, egress_contract.py and install.sh; no code or text
+  copied)
 - MengMengCode/VoCat (Vocat Research & Evaluation License) - single binary + SQLite + embedded UI layout, test/CI practice
 - yibaiba/hideck (PolyForm Noncommercial) - notification channels and call recording feature design
 - chenpinetree/SimCallHub (MIT) - lightweight Go SIP gateway design

@@ -43,6 +43,12 @@ func (f *fakeSIM) CallAction(action, peer, digit string) (json.RawMessage, error
 func (f *fakeSIM) SendSMS(_ context.Context, to, text string) (json.RawMessage, error) {
 	return json.RawMessage(`{"message_id":"out-1","parts":1,"state":"accepted"}`), nil
 }
+func (f *fakeSIM) TestEgress(context.Context) (json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actions = append(f.actions, "egress-test")
+	return json.RawMessage(`{"proxy":"hk","state":"up","node":"hk-1","local_port":40001,"last_check":{"ok":true,"latency_ms":42}}`), nil
+}
 func (f *fakeSIM) AcquireAudio() (func(), bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -160,6 +166,22 @@ func TestAPI(t *testing.T) {
 	}
 	if resp, body = request(t, "GET", srv.URL+"/api/calls", "", nil); resp.StatusCode != 200 || strings.TrimSpace(body) != "[]" {
 		t.Fatalf("calls=%s", body)
+	}
+	if resp, _ = request(t, "GET", srv.URL+"/api/egress/test", "", nil); resp.StatusCode == 200 {
+		t.Fatalf("egress test must be POST: %d", resp.StatusCode)
+	}
+	if resp, body = request(t, "POST", srv.URL+"/api/egress/test?sim=sim1", "", nil); resp.StatusCode != 200 || !strings.Contains(body, `"local_port":40001`) {
+		t.Fatalf("egress test: %d %s", resp.StatusCode, body)
+	}
+	if sim.actions[len(sim.actions)-1] != "egress-test" {
+		t.Fatalf("egress test not dispatched: %v", sim.actions)
+	}
+}
+
+func TestEgressTestNeedsAuth(t *testing.T) {
+	srv, _, _ := newServer(t, config.Web{Token: "tok-fake"})
+	if resp, _ := request(t, "POST", srv.URL+"/api/egress/test", "", nil); resp.StatusCode != 401 {
+		t.Fatalf("unauthenticated egress test: %d", resp.StatusCode)
 	}
 }
 
