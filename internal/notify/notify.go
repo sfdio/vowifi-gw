@@ -188,6 +188,9 @@ func New(cfg config.Notify, db *sql.DB, log *slog.Logger, opts ...Options) (*Not
 		return nil, fmt.Errorf("notify: migrate outbox: %w", err)
 	}
 	n.logPrivacy()
+	if err := n.reconcile(); err != nil {
+		n.log.Warn("notify: applying the current privacy settings to queued notifications failed; they are applied again before each attempt", "error", err)
+	}
 	go n.run()
 	return n, nil
 }
@@ -489,9 +492,7 @@ func (n *Notifier) attempt(r dueRow) {
 	var e Event
 	err := json.Unmarshal([]byte(r.payload), &e)
 	if err == nil {
-		if r.purged {
-			e = n.refillBody(e, r.channel)
-		}
+		e = n.render(e, r.channel, r.purged)
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		err = n.deliverChannel(ctx, r.channel, e)
 		cancel()
@@ -586,23 +587,96 @@ func stripBody(payload string) (string, bool) {
 	return string(raw), true
 }
 
-// refillBody restores the text of a re-queued SMS notification whose stored
-// body was purged, from the body source, with the channel's privacy applied.
-func (n *Notifier) refillBody(e Event, channel string) Event {
-	if e.Type != "sms" || e.BodyHidden {
+// render is what channel receives for a queued event under the CURRENT
+// privacy settings, whatever they were when the row was queued: an SMS
+// whose stored body was purged, or hidden by an older include_body: false,
+// gets its text again from the body source when the channel may now see
+// it; then include_body / mask_codes apply (masking is idempotent).
+func (n *Notifier) render(e Event, channel string, purged bool) Event {
+	if e.Type != "sms" {
 		return e
 	}
+	p := n.privacy(channel)
+	if p.BodyIncluded() && (purged || e.BodyHidden) {
+		e = n.refillBody(e)
+	}
+	return ApplyPrivacy(e, p)
+}
+
+// refillBody restores the text of an SMS notification from the body
+// source; without one (or when the message is gone) the body stays hidden.
+func (n *Notifier) refillBody(e Event) Event {
 	if src := n.bodySource.Load(); src != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		content, ok := (*src)(ctx, e)
 		cancel()
 		if ok {
-			e.Content = content
-			return ApplyPrivacy(e, n.privacy(channel))
+			e.Content, e.BodyHidden = content, false
+			return e
 		}
 	}
 	e.Content, e.BodyHidden = "", true
 	return e
+}
+
+// reconcile brings queued rows in line with the current configuration at
+// start-up: a pending row for a channel no longer configured is failed and
+// its body dropped; a pending row's stored payload is reduced to what its
+// channel may see now (a body include_body: false no longer allows is
+// removed from the database, codes are masked). Bodies are never added
+// here; render adds them back at delivery time when allowed.
+func (n *Notifier) reconcile() error {
+	rows, err := n.db.Query(`SELECT id, channel, payload FROM notify_outbox WHERE status='pending'`)
+	if err != nil {
+		return err
+	}
+	type row struct {
+		id               int64
+		channel, payload string
+	}
+	var todo []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.channel, &r.payload); err != nil {
+			rows.Close()
+			return err
+		}
+		todo = append(todo, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	configured := map[string]bool{}
+	for _, c := range n.channels() {
+		configured[c] = true
+	}
+	now := n.now().UnixMilli()
+	var firstErr error
+	keep := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, r := range todo {
+		if !configured[r.channel] {
+			payload, _ := stripBody(r.payload)
+			_, err := n.db.Exec(`UPDATE notify_outbox SET status='failed', last_error=?, payload=?, body_purged=1, updated_at=? WHERE id=?`, "channel no longer configured", payload, now, r.id)
+			keep(err)
+			continue
+		}
+		var e Event
+		if json.Unmarshal([]byte(r.payload), &e) != nil {
+			continue
+		}
+		raw, err := json.Marshal(ApplyPrivacy(e, n.privacy(r.channel)))
+		if err != nil || string(raw) == r.payload {
+			continue
+		}
+		_, err = n.db.Exec(`UPDATE notify_outbox SET payload=? WHERE id=? AND status='pending'`, string(raw), r.id)
+		keep(err)
+	}
+	return firstErr
 }
 
 // backoff is initial*2^(attempts-1) capped at max_backoff, plus up to 10%
