@@ -14,6 +14,9 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// DefaultListen is the web panel address used when web.listen is empty.
+const DefaultListen = "127.0.0.1:7575"
+
 // Config is the top-level vowifid configuration.
 type Config struct {
 	DataDir string `yaml:"data_dir"`
@@ -121,7 +124,7 @@ func Parse(raw []byte) (*Config, error) {
 		cfg.DataDir = "/var/lib/vowifid"
 	}
 	if cfg.Web.Listen == "" {
-		cfg.Web.Listen = "127.0.0.1:8080"
+		cfg.Web.Listen = DefaultListen
 	}
 	return &cfg, cfg.Validate()
 }

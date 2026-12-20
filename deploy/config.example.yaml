@@ -2,7 +2,7 @@
 data_dir: /var/lib/vowifid
 
 web:
-  listen: 127.0.0.1:8080        # non-loopback requires token or username/password
+  listen: 127.0.0.1:7575        # non-loopback requires token or username/password
   token: change-me-long-random-token
   # username: admin
   # password: change-me

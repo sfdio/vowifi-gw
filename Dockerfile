@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build: docker build -t vowifid .
 # Run (AT modem):  docker run -d --name vowifid --device /dev/ttyUSB2 \
-#   -v /etc/vowifid:/etc/vowifid:ro -v vowifid-data:/var/lib/vowifid -p 127.0.0.1:8080:8080 vowifid
+#   -v /etc/vowifid:/etc/vowifid:ro -v vowifid-data:/var/lib/vowifid -p 127.0.0.1:7575:7575 vowifid
 # Run (PC/SC): add -v /run/pcscd:/run/pcscd (host pcscd) .
 FROM golang:1.26-bookworm AS build
 RUN apt-get update && apt-get install -y --no-install-recommends libpcsclite-dev pkg-config && rm -rf /var/lib/apt/lists/*
@@ -21,6 +21,6 @@ COPY deploy/config.example.yaml /etc/vowifid/config.example.yaml
 # The serial device must be readable by this user (e.g. --group-add dialout's GID).
 USER vowifid
 VOLUME ["/var/lib/vowifid"]
-EXPOSE 8080
+EXPOSE 7575
 ENTRYPOINT ["/usr/local/bin/vowifid"]
 CMD ["-config", "/etc/vowifid/config.yaml"]

@@ -10,7 +10,7 @@ import (
 const example = `
 data_dir: /tmp/vowifid-test
 web:
-  listen: 0.0.0.0:8080
+  listen: 0.0.0.0:7575
   token: test-token-not-secret
 notify:
   webhook:
@@ -46,7 +46,7 @@ func TestParseRejects(t *testing.T) {
 		"bad proxy":          "sims: [{transport: {type: pcsc}, proxy: nohost}]\n",
 		"bad imei":           "sims: [{transport: {type: pcsc}, imei: 12ab}]\n",
 		"unknown card field": "sims: [{transport: {type: pcsc}, card: {ki: x}}]\n",
-		"open without auth":  "web: {listen: 0.0.0.0:8080}\nsims: [{transport: {type: pcsc}}]\n",
+		"open without auth":  "web: {listen: 0.0.0.0:7575}\nsims: [{transport: {type: pcsc}}]\n",
 		"unknown key":        "sims: [{transport: {type: pcsc}}]\nbogus: 1\n",
 		"dup id":             "sims: [{id: a, transport: {type: pcsc}}, {id: a, transport: {type: pcsc}}]\n",
 		"half basic auth":    "web: {username: u}\nsims: [{transport: {type: pcsc}}]\n",
@@ -57,8 +57,12 @@ func TestParseRejects(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if _, err := Parse([]byte("sims: [{transport: {type: pcsc}}]\n")); err != nil {
-		t.Errorf("loopback without auth should be allowed: %v", err)
+	cfg, err := Parse([]byte("sims: [{transport: {type: pcsc}}]\n"))
+	if err != nil {
+		t.Fatalf("loopback without auth should be allowed: %v", err)
+	}
+	if cfg.Web.Listen != "127.0.0.1:7575" {
+		t.Errorf("default listen = %q, want 127.0.0.1:7575", cfg.Web.Listen)
 	}
 }
 

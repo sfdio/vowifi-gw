@@ -9,6 +9,7 @@ User=vowifid
 Group=vowifid
 # dialout: access to /dev/ttyUSB* (Quectel AT port)
 SupplementaryGroups=dialout
+# The web panel listens on web.listen (default 127.0.0.1:7575); see the config.
 ExecStart=/usr/local/bin/vowifid -config /etc/vowifid/config.yaml
 Restart=on-failure
 RestartSec=5

@@ -52,7 +52,7 @@ sudo $EDITOR /etc/vowifid/config.yaml
 ./vowifid -config /etc/vowifid/config.yaml
 ```
 
-浏览器打开 `http://127.0.0.1:8080/`，在右上角填入 `token`（或使用 Basic 认证）。
+浏览器打开 `http://127.0.0.1:7575/`（默认监听 `127.0.0.1:7575`，可用 `web.listen` 修改），在右上角填入 `token`（或使用 Basic 认证）。
 
 ### 传输方式 A：Quectel EC20/EC25（AT+CSIM）
 
@@ -99,7 +99,7 @@ sims:
 
 认证：`Authorization: Bearer <token>`（WebSocket 用 `?token=`），或 HTTP Basic。
 监听非回环地址时必须配置认证；配置 `tls_cert`/`tls_key` 可直接启用 HTTPS。
-**浏览器只有在 HTTPS 或 localhost 下才允许使用麦克风**，远程使用请配 TLS 或用 `ssh -L 8080:127.0.0.1:8080`。
+**浏览器只有在 HTTPS 或 localhost 下才允许使用麦克风**，远程使用请配 TLS 或用 `ssh -L 7575:127.0.0.1:7575`。
 同一时间只允许一个音频客户端。
 
 ## 通知
@@ -125,9 +125,9 @@ sudo systemctl enable --now vowifid
 docker build -t vowifid .
 docker run -d --device /dev/ttyUSB2 --group-add dialout \
   -v /etc/vowifid:/etc/vowifid:ro -v vowifid-data:/var/lib/vowifid \
-  -p 127.0.0.1:8080:8080 vowifid
+  -p 127.0.0.1:7575:7575 vowifid
 ```
-容器内 `web.listen` 需设为 `0.0.0.0:8080` 并配置 token。PC/SC 方式可挂载宿主的 `/run/pcscd`。
+容器内 `web.listen` 需设为 `0.0.0.0:7575` 并配置 token。PC/SC 方式可挂载宿主的 `/run/pcscd`。
 
 ## 相对上游的修改（通话）
 
