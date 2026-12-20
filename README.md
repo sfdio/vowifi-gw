@@ -89,7 +89,10 @@ sims:
 ### 每张卡的其它字段
 
 `epdg` / `epdg_port` 覆盖 ePDG，`imei` 指定 IMEI（不填则每次运行生成），
-`carrier_overrides`（内联 YAML）或 `carrier_overrides_file` 覆盖运营商配置，`card:` 覆盖探测到的卡字段（如 `smsc`）。
+`carrier_overrides`（内联 YAML）或 `carrier_overrides_file` 覆盖运营商配置。
+`card:` 按字段覆盖探测结果：没写全 `imsi`/`usim_aid`/`mcc`/`mnc` 时仍会自动读卡，然后把 `card:` 里写了的字段
+（如 `smsc`、`msisdn`、`spn`）叠加在读卡结果之上，没写的字段沿用卡上的值。只写 `smsc` 时 `smsc_target`
+自动取 `tel:<smsc>`；需要 SIP PSI 时另写 `smsc_target`。
 出口代理见下一节。
 
 ## 出口代理（egress）

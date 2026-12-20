@@ -272,16 +272,8 @@ func (e *Engine) serve(run *runningSession) {
 		e.host.OnEvent(e.Status())
 	}()
 	e.phaseChanged(run, "sim", nil)
-	config := run.config
-	if config.IMSI == "" || config.USIMAID == "" || config.MCC == "" || config.MNC == "" {
-		card, err := e.readCard(run.ctx, config.Generation)
-		if err != nil {
-			e.phaseChanged(run, "failed", err)
-			return
-		}
-		config.cardConfig = card
-	}
-	if err := validateCard(config.cardConfig); err != nil {
+	config, err := e.resolveCard(run.ctx, run.config)
+	if err != nil {
 		e.phaseChanged(run, "failed", err)
 		return
 	}
@@ -362,6 +354,68 @@ func (e *Engine) serve(run *runningSession) {
 		case <-time.After(delay):
 		}
 	}
+}
+
+// resolveCard completes the card identity. When the configuration lacks the
+// minimum identity the card is probed, and every field the host configured
+// explicitly (smsc, msisdn, identities, ...) is laid over the probed values:
+// configured fields win, absent ones fall back to the card.
+func (e *Engine) resolveCard(ctx context.Context, config engineConfig) (engineConfig, error) {
+	if config.IMSI == "" || config.USIMAID == "" || config.MCC == "" || config.MNC == "" {
+		probed, err := e.readCard(ctx, config.Generation)
+		if err != nil {
+			return config, err
+		}
+		config.cardConfig = mergeCardOverrides(probed, config.cardConfig)
+	}
+	config.cardConfig = normalizeCard(config.cardConfig)
+	if err := validateCard(config.cardConfig); err != nil {
+		return config, err
+	}
+	return config, nil
+}
+
+// mergeCardOverrides returns probed with every non-empty field of overrides
+// applied on top. A configured SMSC without its own smsc_target replaces the
+// probed target too, since that one addresses the probed SMSC.
+func mergeCardOverrides(probed, overrides cardConfig) cardConfig {
+	merged := probed
+	pick := func(dst *string, value string) {
+		if strings.TrimSpace(value) != "" {
+			*dst = value
+		}
+	}
+	pick(&merged.IMSI, overrides.IMSI)
+	pick(&merged.MCC, overrides.MCC)
+	pick(&merged.MNC, overrides.MNC)
+	pick(&merged.ICCID, overrides.ICCID)
+	pick(&merged.USIMAID, overrides.USIMAID)
+	pick(&merged.ISIMAID, overrides.ISIMAID)
+	pick(&merged.MSISDN, overrides.MSISDN)
+	pick(&merged.PrivateIdentity, overrides.PrivateIdentity)
+	pick(&merged.PublicIdentity, overrides.PublicIdentity)
+	pick(&merged.HomeDomain, overrides.HomeDomain)
+	pick(&merged.GID1, overrides.GID1)
+	pick(&merged.GID2, overrides.GID2)
+	pick(&merged.SPN, overrides.SPN)
+	if strings.TrimSpace(overrides.SMSC) != "" {
+		merged.SMSC = overrides.SMSC
+		merged.SMSCTarget = ""
+	}
+	pick(&merged.SMSCTarget, overrides.SMSCTarget)
+	if overrides.Generation != 0 {
+		merged.Generation = overrides.Generation
+	}
+	return merged
+}
+
+// normalizeCard derives the SMSC target (tel:<smsc>) when only the SMSC
+// address is known.
+func normalizeCard(card cardConfig) cardConfig {
+	if card.SMSC != "" && card.SMSCTarget == "" {
+		card.SMSCTarget = "tel:" + card.SMSC
+	}
+	return card
 }
 
 func (e *Engine) beginConnectionAttempt(run *runningSession, config engineConfig, effective *readerVoWiFiEffectiveConfig) bool {
