@@ -1,0 +1,6 @@
+/bin/
+/data/
+*.db
+*.db-journal
+/vowifid
+/core/third_party/opencore-amr/prebuilt/
