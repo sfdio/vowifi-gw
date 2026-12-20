@@ -93,6 +93,10 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// DB exposes the database to packages that keep their own tables in it
+// (the notification outbox).
+func (s *Store) DB() *sql.DB { return s.db }
+
 // ErrEmptyMessageID guards the uniqueness contract of the core ABI.
 var ErrEmptyMessageID = errors.New("store: message_id is required")
 

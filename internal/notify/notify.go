@@ -1,35 +1,68 @@
 // Package notify sends incoming SMS / call notifications to Telegram and a
-// generic webhook. Sends are asynchronous and never block the core callback.
+// generic webhook through a persistent SQLite outbox.
+//
+// Send writes one outbox row per configured channel and returns; a worker
+// delivers due rows with exponential backoff until they succeed, hit a
+// permanent error, or pass their deadline (retry.max_age). Rows survive
+// restarts and are never dropped for lack of queue space: the outbox is
+// bounded only by retention. Rows are unique per (channel, event key), so
+// sending the same SMS or call twice notifies once.
 package notify
 
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/sfdio/vowifi-gw/internal/config"
 )
 
+// Channels.
+const (
+	ChannelTelegram = "telegram"
+	ChannelWebhook  = "webhook"
+)
+
+// Outbox row states.
+const (
+	StatusPending = "pending"
+	StatusSent    = "sent"
+	StatusFailed  = "failed"
+)
+
 // Event is what gets delivered.
 type Event struct {
-	Type    string `json:"type"` // "sms" or "call"
-	SIM     string `json:"sim"`
-	Peer    string `json:"peer"`
-	Content string `json:"content,omitempty"`
-	State   string `json:"state,omitempty"`
-	At      string `json:"at"`
+	// Key identifies the event for deduplication ("sms:<sim>:<message_id>",
+	// "call:<sim>:<call_id>"); empty means a random key (no dedupe).
+	Key        string `json:"id,omitempty"`
+	Type       string `json:"type"` // "sms" or "call"
+	SIM        string `json:"sim"`
+	Peer       string `json:"peer"`
+	Content    string `json:"content,omitempty"`
+	BodyHidden bool   `json:"body_hidden,omitempty"` // include_body: false
+	State      string `json:"state,omitempty"`
+	At         string `json:"at"`
 }
 
 // Text renders a human-readable message.
 func (e Event) Text() string {
 	switch e.Type {
 	case "sms":
+		if e.BodyHidden {
+			return fmt.Sprintf("📩 [%s] SMS from %s (content hidden)", e.SIM, e.Peer)
+		}
 		return fmt.Sprintf("📩 [%s] SMS from %s\n%s", e.SIM, e.Peer, e.Content)
 	case "call":
 		return fmt.Sprintf("📞 [%s] incoming call from %s", e.SIM, e.Peer)
@@ -37,75 +70,347 @@ func (e Event) Text() string {
 	return fmt.Sprintf("[%s] %s %s", e.SIM, e.Type, e.Peer)
 }
 
-// Notifier fans out events.
+// Item is one outbox row as shown by the API (no message body).
+type Item struct {
+	ID            int64  `json:"id"`
+	Channel       string `json:"channel"`
+	Key           string `json:"key"`
+	Type          string `json:"type"`
+	SIM           string `json:"sim"`
+	Status        string `json:"status"`
+	Attempts      int    `json:"attempts"`
+	NextAttemptAt string `json:"next_attempt_at,omitempty"`
+	Deadline      string `json:"deadline"`
+	LastError     string `json:"last_error,omitempty"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS notify_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel TEXT NOT NULL,
+  event_key TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  sim TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  deadline_at INTEGER NOT NULL,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (channel, event_key)
+);
+CREATE INDEX IF NOT EXISTS notify_outbox_due ON notify_outbox(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS notify_outbox_updated ON notify_outbox(updated_at);
+`
+
+// Options tune the worker (tests shorten them).
+type Options struct {
+	Now  func() time.Time
+	Poll time.Duration // longest idle wait between outbox scans (default 30s)
+}
+
+// Notifier owns the outbox and its delivery worker.
 type Notifier struct {
 	cfg    config.Notify
+	db     *sql.DB
 	client *http.Client
-	queue  chan Event
 	log    *slog.Logger
+	now    func() time.Time
+	poll   time.Duration
+
+	wake      chan struct{}
+	stop      chan struct{}
+	stopped   chan struct{}
+	closeOnce sync.Once
+	lastPurge time.Time
 }
 
-// New starts the delivery worker; Close stops it.
-func New(cfg config.Notify, log *slog.Logger) *Notifier {
-	n := &Notifier{cfg: cfg, client: &http.Client{Timeout: 15 * time.Second}, queue: make(chan Event, 64), log: log}
+// New creates the outbox table in db (the gateway's SQLite database) and
+// starts the delivery worker; Close stops it. cfg must have its defaults
+// applied (config.Notify.ApplyDefaults / config validation).
+func New(cfg config.Notify, db *sql.DB, log *slog.Logger, opts ...Options) (*Notifier, error) {
+	if db == nil {
+		return nil, errors.New("notify: a database is required for the outbox")
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	cfg.ApplyDefaults()
+	n := &Notifier{cfg: cfg, db: db, client: &http.Client{Timeout: 15 * time.Second}, log: log, now: time.Now, poll: 30 * time.Second,
+		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{})}
+	for _, o := range opts {
+		if o.Now != nil {
+			n.now = o.Now
+		}
+		if o.Poll > 0 {
+			n.poll = o.Poll
+		}
+	}
+	if _, err := db.Exec(schema); err != nil {
+		return nil, fmt.Errorf("notify: create outbox: %w", err)
+	}
 	go n.run()
-	return n
+	return n, nil
 }
 
+// Enabled reports whether any channel is configured.
 func (n *Notifier) Enabled() bool { return n != nil && (n.cfg.Telegram != nil || n.cfg.Webhook != nil) }
 
-// Send queues an event, dropping it if the queue is full.
-func (n *Notifier) Send(e Event) {
+func (n *Notifier) channels() []string {
+	var out []string
+	if n.cfg.Telegram != nil {
+		out = append(out, ChannelTelegram)
+	}
+	if n.cfg.Webhook != nil {
+		out = append(out, ChannelWebhook)
+	}
+	return out
+}
+
+func (n *Notifier) privacy(channel string) config.Privacy {
+	switch channel {
+	case ChannelTelegram:
+		if n.cfg.Telegram != nil {
+			return n.cfg.Telegram.Privacy
+		}
+	case ChannelWebhook:
+		if n.cfg.Webhook != nil {
+			return n.cfg.Webhook.Privacy
+		}
+	}
+	return config.Privacy{}
+}
+
+// ApplyPrivacy returns e as a channel with privacy p may see it: without the
+// body (include_body: false) or with likely one-time codes masked.
+func ApplyPrivacy(e Event, p config.Privacy) Event {
+	if e.Content == "" {
+		return e
+	}
+	if !p.BodyIncluded() {
+		e.Content, e.BodyHidden = "", true
+		return e
+	}
+	if p.MaskCodes {
+		e.Content = MaskCodes(e.Content)
+	}
+	return e
+}
+
+// MaskCodes replaces the digits of every run of 4 to 8 digits (optionally
+// grouped by single spaces or hyphens, e.g. "123 456", "12-34-56") with '*'.
+// Such runs are what OTP / verification codes look like; longer runs (phone
+// numbers, card numbers) and shorter ones are left alone. Dates or amounts
+// of that length are masked too, which errs on the private side.
+func MaskCodes(text string) string {
+	runes := []rune(text)
+	isDigit := func(r rune) bool { return r >= '0' && r <= '9' }
+	for i := 0; i < len(runes); {
+		if !isDigit(runes[i]) {
+			i++
+			continue
+		}
+		start, digits, end := i, 0, i
+		for j := i; j < len(runes); {
+			if isDigit(runes[j]) {
+				digits++
+				j++
+				end = j
+				continue
+			}
+			if (runes[j] == ' ' || runes[j] == '-') && j+1 < len(runes) && isDigit(runes[j+1]) {
+				j++
+				continue
+			}
+			break
+		}
+		if digits >= 4 && digits <= 8 {
+			for k := start; k < end; k++ {
+				if isDigit(runes[k]) {
+					runes[k] = '*'
+				}
+			}
+		}
+		i = end
+	}
+	return string(runes)
+}
+
+// Send durably queues e for every configured channel and returns once the
+// rows are committed. A key already in the outbox for a channel is not
+// queued again.
+func (n *Notifier) Send(e Event) error {
 	if !n.Enabled() {
+		return nil
+	}
+	now := n.now()
+	if e.At == "" {
+		e.At = now.UTC().Format(time.RFC3339)
+	}
+	if e.Key == "" {
+		e.Key = "rand:" + uuid.NewString()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, channel := range n.channels() {
+		payload, err := json.Marshal(ApplyPrivacy(e, n.privacy(channel)))
+		if err != nil {
+			return err
+		}
+		if _, err := n.db.ExecContext(ctx, `INSERT INTO notify_outbox (channel, event_key, event_type, sim, payload, next_attempt_at, deadline_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (channel, event_key) DO NOTHING`,
+			channel, e.Key, e.Type, e.SIM, string(payload), now.UnixMilli(), now.Add(n.cfg.Retry.MaxAge).UnixMilli(), now.UnixMilli(), now.UnixMilli()); err != nil {
+			return fmt.Errorf("notify: queue %s: %w", channel, err)
+		}
+	}
+	n.kick()
+	return nil
+}
+
+func (n *Notifier) kick() {
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Close stops the worker, waiting for an in-flight delivery. Undelivered
+// rows stay in the outbox for the next start.
+func (n *Notifier) Close() {
+	if n == nil {
 		return
 	}
-	if e.At == "" {
-		e.At = time.Now().UTC().Format(time.RFC3339)
-	}
-	select {
-	case n.queue <- e:
-	default:
-		n.log.Warn("notification queue full; dropping event", "type", e.Type)
-	}
+	n.closeOnce.Do(func() { close(n.stop) })
+	<-n.stopped
 }
-
-func (n *Notifier) Close() { close(n.queue) }
 
 func (n *Notifier) run() {
-	for e := range n.queue {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		if err := n.Deliver(ctx, e); err != nil {
-			n.log.Warn("notification failed", "type", e.Type, "error", err)
+	defer close(n.stopped)
+	for {
+		n.deliverDue()
+		n.purge()
+		wait := n.poll
+		var next sql.NullInt64
+		if err := n.db.QueryRow(`SELECT MIN(next_attempt_at) FROM notify_outbox WHERE status='pending'`).Scan(&next); err == nil && next.Valid {
+			if d := time.UnixMilli(next.Int64).Sub(n.now()); d < wait {
+				wait = d
+			}
 		}
-		cancel()
+		if wait < time.Millisecond {
+			wait = time.Millisecond
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-n.stop:
+			timer.Stop()
+			return
+		case <-n.wake:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 }
 
-// Deliver sends e synchronously to every configured sink.
-func (n *Notifier) Deliver(ctx context.Context, e Event) error {
-	var errs []string
-	if t := n.cfg.Telegram; t != nil {
-		base := strings.TrimRight(t.APIBase, "/")
-		if base == "" {
-			base = "https://api.telegram.org"
+type dueRow struct {
+	id       int64
+	channel  string
+	payload  string
+	attempts int
+	deadline int64
+}
+
+// deliverDue attempts every due row once.
+func (n *Notifier) deliverDue() {
+	for {
+		select {
+		case <-n.stop:
+			return
+		default:
 		}
-		form := url.Values{"chat_id": {t.ChatID}, "text": {e.Text()}, "disable_web_page_preview": {"true"}}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/bot"+t.BotToken+"/sendMessage", strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		if err := n.do(req); err != nil {
-			// Never include the bot token (part of the URL) in the error.
-			errs = append(errs, "telegram: "+redact(err.Error(), t.BotToken))
+		rows, err := n.db.Query(`SELECT id, channel, payload, attempts, deadline_at FROM notify_outbox WHERE status='pending' AND next_attempt_at<=? ORDER BY next_attempt_at, id LIMIT 50`, n.now().UnixMilli())
+		if err != nil {
+			n.log.Warn("notification outbox scan failed", "error", err)
+			return
+		}
+		var batch []dueRow
+		for rows.Next() {
+			var r dueRow
+			if err := rows.Scan(&r.id, &r.channel, &r.payload, &r.attempts, &r.deadline); err == nil {
+				batch = append(batch, r)
+			}
+		}
+		rows.Close()
+		if len(batch) == 0 {
+			return
+		}
+		for _, r := range batch {
+			n.attempt(r)
 		}
 	}
-	if w := n.cfg.Webhook; w != nil {
-		body, _ := json.Marshal(e)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, w.URL, bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		for k, v := range w.Headers {
-			req.Header.Set(k, v)
-		}
-		if err := n.do(req); err != nil {
-			errs = append(errs, "webhook: "+err.Error())
+}
+
+func (n *Notifier) attempt(r dueRow) {
+	var e Event
+	err := json.Unmarshal([]byte(r.payload), &e)
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err = n.deliverChannel(ctx, r.channel, e)
+		cancel()
+	}
+	now := n.now()
+	attempts := r.attempts + 1
+	if err == nil {
+		_, _ = n.db.Exec(`UPDATE notify_outbox SET status='sent', attempts=?, last_error='', updated_at=? WHERE id=?`, attempts, now.UnixMilli(), r.id)
+		return
+	}
+	next := now.Add(n.backoff(attempts))
+	status := StatusPending
+	if permanent(err) || next.UnixMilli() > r.deadline {
+		status = StatusFailed
+		n.log.Warn("notification failed permanently", "id", r.id, "channel", r.channel, "attempts", attempts, "error", err)
+	} else {
+		n.log.Warn("notification failed; will retry", "id", r.id, "channel", r.channel, "attempts", attempts, "retry_in", next.Sub(now).Round(time.Millisecond), "error", err)
+	}
+	_, _ = n.db.Exec(`UPDATE notify_outbox SET status=?, attempts=?, last_error=?, next_attempt_at=?, updated_at=? WHERE id=?`, status, attempts, truncate(err.Error(), 500), next.UnixMilli(), now.UnixMilli(), r.id)
+}
+
+// backoff is initial*2^(attempts-1) capped at max_backoff, plus up to 10%
+// jitter so many queued rows do not retry in lockstep.
+func (n *Notifier) backoff(attempts int) time.Duration {
+	d := n.cfg.Retry.Initial
+	for i := 1; i < attempts && d < n.cfg.Retry.MaxBackoff; i++ {
+		d *= 2
+	}
+	if d > n.cfg.Retry.MaxBackoff {
+		d = n.cfg.Retry.MaxBackoff
+	}
+	if jitter := int64(d / 10); jitter > 0 {
+		d += time.Duration(rand.Int64N(jitter))
+	}
+	return d
+}
+
+func (n *Notifier) purge() {
+	now := n.now()
+	if now.Sub(n.lastPurge) < time.Hour {
+		return
+	}
+	n.lastPurge = now
+	if _, err := n.db.Exec(`DELETE FROM notify_outbox WHERE status IN ('sent','failed') AND updated_at < ?`, now.Add(-n.cfg.Retention).UnixMilli()); err != nil {
+		n.log.Warn("notification outbox purge failed", "error", err)
+	}
+}
+
+// Deliver sends e synchronously to every configured channel, bypassing the
+// outbox (privacy settings still apply).
+func (n *Notifier) Deliver(ctx context.Context, e Event) error {
+	var errs []string
+	for _, channel := range n.channels() {
+		if err := n.deliverChannel(ctx, channel, ApplyPrivacy(e, n.privacy(channel))); err != nil {
+			errs = append(errs, channel+": "+err.Error())
 		}
 	}
 	if len(errs) > 0 {
@@ -114,16 +419,155 @@ func (n *Notifier) Deliver(ctx context.Context, e Event) error {
 	return nil
 }
 
+func (n *Notifier) deliverChannel(ctx context.Context, channel string, e Event) error {
+	switch channel {
+	case ChannelTelegram:
+		t := n.cfg.Telegram
+		if t == nil {
+			return permanentError{errors.New("telegram is no longer configured")}
+		}
+		base := strings.TrimRight(t.APIBase, "/")
+		if base == "" {
+			base = "https://api.telegram.org"
+		}
+		form := url.Values{"chat_id": {t.ChatID}, "text": {e.Text()}, "disable_web_page_preview": {"true"}}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/bot"+t.BotToken+"/sendMessage", strings.NewReader(form.Encode()))
+		if err != nil {
+			return permanentError{errors.New(redact(err.Error(), t.BotToken))}
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if err := n.do(req); err != nil {
+			// Never include the bot token (part of the URL) in the error.
+			return rewrap(err, redact(err.Error(), t.BotToken))
+		}
+		return nil
+	case ChannelWebhook:
+		w := n.cfg.Webhook
+		if w == nil {
+			return permanentError{errors.New("webhook is no longer configured")}
+		}
+		body, _ := json.Marshal(e)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.URL, bytes.NewReader(body))
+		if err != nil {
+			return permanentError{err}
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range w.Headers {
+			req.Header.Set(k, v)
+		}
+		return n.do(req)
+	}
+	return permanentError{fmt.Errorf("unknown channel %q", channel)}
+}
+
+type permanentError struct{ err error }
+
+func (p permanentError) Error() string { return p.err.Error() }
+
+func permanent(err error) bool { var p permanentError; return errors.As(err, &p) }
+
+func rewrap(err error, text string) error {
+	if permanent(err) {
+		return permanentError{errors.New(text)}
+	}
+	return errors.New(text)
+}
+
+// do performs req. 4xx answers other than 408/425/429 are permanent (bad
+// chat id, bad token, rejected payload): retrying cannot help.
 func (n *Notifier) do(req *http.Request) error {
 	resp, err := n.client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	if resp.StatusCode/100 == 2 {
+		return nil
 	}
-	return nil
+	err = fmt.Errorf("HTTP %d", resp.StatusCode)
+	if resp.StatusCode/100 == 4 && resp.StatusCode != 408 && resp.StatusCode != 425 && resp.StatusCode != 429 {
+		return permanentError{err}
+	}
+	return err
+}
+
+// ---- outbox administration (API / panel) ----
+
+// List returns outbox rows newest first, optionally filtered by status.
+func (n *Notifier) List(ctx context.Context, status string, limit int) ([]Item, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	rows, err := n.db.QueryContext(ctx, `SELECT id, channel, event_key, event_type, sim, status, attempts, next_attempt_at, deadline_at, last_error, created_at, updated_at FROM notify_outbox WHERE (?='' OR status=?) ORDER BY id DESC LIMIT ?`, status, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Item{}
+	for rows.Next() {
+		var it Item
+		var next, deadline, created, updated int64
+		if err := rows.Scan(&it.ID, &it.Channel, &it.Key, &it.Type, &it.SIM, &it.Status, &it.Attempts, &next, &deadline, &it.LastError, &created, &updated); err != nil {
+			return nil, err
+		}
+		if it.Status == StatusPending {
+			it.NextAttemptAt = stamp(next)
+		}
+		it.Deadline, it.CreatedAt, it.UpdatedAt = stamp(deadline), stamp(created), stamp(updated)
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// Stats counts outbox rows per status.
+func (n *Notifier) Stats(ctx context.Context) (map[string]int, error) {
+	out := map[string]int{StatusPending: 0, StatusSent: 0, StatusFailed: 0}
+	rows, err := n.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM notify_outbox GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var status string
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		out[status] = count
+	}
+	return out, rows.Err()
+}
+
+// Retry re-queues a failed (or pending) row now with a fresh deadline and
+// backoff; id 0 re-queues every failed row. It returns how many rows moved.
+func (n *Notifier) Retry(ctx context.Context, id int64) (int64, error) {
+	now := n.now()
+	query := `UPDATE notify_outbox SET status='pending', attempts=0, next_attempt_at=?, deadline_at=?, updated_at=? WHERE `
+	args := []any{now.UnixMilli(), now.Add(n.cfg.Retry.MaxAge).UnixMilli(), now.UnixMilli()}
+	if id == 0 {
+		query += `status='failed'`
+	} else {
+		query += `id=? AND status IN ('failed','pending')`
+		args = append(args, id)
+	}
+	res, err := n.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	moved, _ := res.RowsAffected()
+	if moved > 0 {
+		n.kick()
+	}
+	return moved, nil
+}
+
+func stamp(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339) }
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max]
 }
 
 func redact(s, secret string) string {

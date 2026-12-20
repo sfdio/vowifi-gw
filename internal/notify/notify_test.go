@@ -2,18 +2,70 @@ package notify
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/sfdio/vowifi-gw/internal/config"
 )
+
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+func openDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	if path == "" {
+		path = filepath.Join(t.TempDir(), "outbox.db")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA busy_timeout=5000`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func fastRetry(cfg config.Notify) config.Notify {
+	cfg.Retry = config.Retry{Initial: 10 * time.Millisecond, MaxBackoff: 40 * time.Millisecond, MaxAge: time.Hour}
+	return cfg
+}
+
+func newNotifier(t *testing.T, cfg config.Notify, db *sql.DB) *Notifier {
+	t.Helper()
+	n, err := New(cfg, db, quiet, Options{Poll: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Close)
+	return n
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
 
 func TestDeliverTelegramAndWebhook(t *testing.T) {
 	var mu sync.Mutex
@@ -26,13 +78,11 @@ func TestDeliverTelegramAndWebhook(t *testing.T) {
 		mu.Unlock()
 	}))
 	defer srv.Close()
-	n := New(config.Notify{
+	n := newNotifier(t, config.Notify{
 		Telegram: &config.Telegram{BotToken: "123:fake", ChatID: "42", APIBase: srv.URL},
 		Webhook:  &config.Webhook{URL: srv.URL + "/hook", Headers: map[string]string{"X-Auth": "fake"}},
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	defer n.Close()
-	err := n.Deliver(context.Background(), Event{Type: "sms", SIM: "sim1", Peer: "+15550100001", Content: "hi"})
-	if err != nil {
+	}, openDB(t, ""))
+	if err := n.Deliver(context.Background(), Event{Type: "sms", SIM: "sim1", Peer: "+15550100001", Content: "hi"}); err != nil {
 		t.Fatal(err)
 	}
 	form, _ := url.ParseQuery(got["/bot123:fake/sendMessage"])
@@ -48,10 +98,209 @@ func TestDeliverTelegramAndWebhook(t *testing.T) {
 func TestDeliverErrorRedactsToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
 	defer srv.Close()
-	n := New(config.Notify{Telegram: &config.Telegram{BotToken: "999:secret-fake", ChatID: "1", APIBase: srv.URL}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	defer n.Close()
+	n := newNotifier(t, config.Notify{Telegram: &config.Telegram{BotToken: "999:secret-fake", ChatID: "1", APIBase: srv.URL}}, openDB(t, ""))
 	err := n.Deliver(context.Background(), Event{Type: "call", SIM: "s", Peer: "p"})
 	if err == nil || strings.Contains(err.Error(), "secret-fake") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+// flaky fails the first n requests with 503, then accepts.
+type flaky struct {
+	fails    int32
+	requests atomic.Int32
+	mu       sync.Mutex
+	bodies   []string
+}
+
+func (f *flaky) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if f.requests.Add(1) <= f.fails {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	f.mu.Lock()
+	f.bodies = append(f.bodies, string(body))
+	f.mu.Unlock()
+}
+
+func (f *flaky) delivered() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.bodies...)
+}
+
+func TestRetriesWithBackoffUntilDelivered(t *testing.T) {
+	sink := &flaky{fails: 3}
+	srv := httptest.NewServer(sink)
+	defer srv.Close()
+	n := newNotifier(t, fastRetry(config.Notify{Webhook: &config.Webhook{URL: srv.URL}}), openDB(t, ""))
+	if err := n.Send(Event{Key: "sms:sim1:m1", Type: "sms", SIM: "sim1", Peer: "+15550100001", Content: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "delivery after 3 failures", func() bool { return len(sink.delivered()) == 1 })
+	items, _ := n.List(context.Background(), "", 0)
+	if len(items) != 1 || items[0].Status != StatusSent || items[0].Attempts != 4 || items[0].LastError != "" {
+		t.Fatalf("outbox %+v", items)
+	}
+	if sink.requests.Load() != 4 {
+		t.Fatalf("requests=%d", sink.requests.Load())
+	}
+}
+
+func TestDedupeByChannelAndKey(t *testing.T) {
+	sink := &flaky{}
+	srv := httptest.NewServer(sink)
+	defer srv.Close()
+	n := newNotifier(t, fastRetry(config.Notify{Webhook: &config.Webhook{URL: srv.URL}}), openDB(t, ""))
+	for i := 0; i < 3; i++ {
+		if err := n.Send(Event{Key: "sms:sim1:same", Type: "sms", SIM: "sim1", Peer: "x", Content: "once"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = n.Send(Event{Key: "sms:sim1:other", Type: "sms", SIM: "sim1", Peer: "x", Content: "twice"})
+	waitFor(t, "two deliveries", func() bool { return len(sink.delivered()) == 2 })
+	time.Sleep(50 * time.Millisecond)
+	if got := len(sink.delivered()); got != 2 {
+		t.Fatalf("delivered %d, want 2", got)
+	}
+}
+
+func TestOutboxSurvivesRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outbox.db")
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(502) }))
+	defer down.Close()
+	cfg := fastRetry(config.Notify{})
+	cfg.Retry.Initial, cfg.Retry.MaxBackoff, cfg.Retry.MaxAge = time.Hour, time.Hour, 24*time.Hour // first retry far away
+	cfg.Webhook = &config.Webhook{URL: down.URL}
+	db := openDB(t, path)
+	n, err := New(cfg, db, quiet, Options{Poll: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Send(Event{Key: "call:sim1:c1", Type: "call", SIM: "sim1", Peer: "+15550100002", State: "incoming"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "first failed attempt", func() bool {
+		items, _ := n.List(context.Background(), StatusPending, 0)
+		return len(items) == 1 && items[0].Attempts == 1
+	})
+	n.Close()
+	_ = db.Close()
+
+	// Restart against a working endpoint, at a time the retry is due.
+	sink := &flaky{}
+	up := httptest.NewServer(sink)
+	defer up.Close()
+	cfg.Webhook = &config.Webhook{URL: up.URL}
+	later := func() time.Time { return time.Now().Add(2 * time.Hour) }
+	n2, err := New(cfg, openDB(t, path), quiet, Options{Poll: 20 * time.Millisecond, Now: later})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n2.Close()
+	waitFor(t, "delivery after restart", func() bool { return len(sink.delivered()) == 1 })
+	var e Event
+	_ = json.Unmarshal([]byte(sink.delivered()[0]), &e)
+	if e.Key != "call:sim1:c1" || e.Type != "call" {
+		t.Fatalf("delivered %+v", e)
+	}
+}
+
+func TestPermanentFailureAndManualRetry(t *testing.T) {
+	var status atomic.Int32
+	status.Store(400)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(int(status.Load()))
+	}))
+	defer srv.Close()
+	n := newNotifier(t, fastRetry(config.Notify{Webhook: &config.Webhook{URL: srv.URL}}), openDB(t, ""))
+	_ = n.Send(Event{Key: "sms:sim1:p", Type: "sms", SIM: "sim1", Peer: "x"})
+	waitFor(t, "permanent failure", func() bool {
+		items, _ := n.List(context.Background(), StatusFailed, 0)
+		return len(items) == 1
+	})
+	if hits.Load() != 1 {
+		t.Fatalf("a 400 was retried %d times", hits.Load())
+	}
+	stats, _ := n.Stats(context.Background())
+	if stats[StatusFailed] != 1 || stats[StatusPending] != 0 {
+		t.Fatalf("stats %v", stats)
+	}
+	status.Store(200)
+	moved, err := n.Retry(context.Background(), 0)
+	if err != nil || moved != 1 {
+		t.Fatalf("retry moved=%d err=%v", moved, err)
+	}
+	waitFor(t, "manual retry delivered", func() bool {
+		items, _ := n.List(context.Background(), StatusSent, 0)
+		return len(items) == 1
+	})
+}
+
+func TestGivesUpAfterMaxAge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer srv.Close()
+	cfg := fastRetry(config.Notify{Webhook: &config.Webhook{URL: srv.URL}})
+	cfg.Retry.MaxAge = 50 * time.Millisecond
+	n := newNotifier(t, cfg, openDB(t, ""))
+	_ = n.Send(Event{Key: "k", Type: "sms", SIM: "sim1", Peer: "x"})
+	waitFor(t, "failure after max_age", func() bool {
+		items, _ := n.List(context.Background(), StatusFailed, 0)
+		return len(items) == 1 && items[0].Attempts >= 2 && strings.Contains(items[0].LastError, "503")
+	})
+}
+
+func TestPrivacyPerChannel(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got[r.URL.Path] = string(body)
+		mu.Unlock()
+	}))
+	defer srv.Close()
+	no := false
+	n := newNotifier(t, fastRetry(config.Notify{
+		Telegram: &config.Telegram{BotToken: "1:fake", ChatID: "1", APIBase: srv.URL, Privacy: config.Privacy{MaskCodes: true}},
+		Webhook:  &config.Webhook{URL: srv.URL + "/hook", Privacy: config.Privacy{IncludeBody: &no}},
+	}), openDB(t, ""))
+	_ = n.Send(Event{Key: "sms:sim1:otp", Type: "sms", SIM: "sim1", Peer: "Bank", Content: "Your code is 482913. Call +15550100001 if not you."})
+	waitFor(t, "both channels", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 2 })
+	form, _ := url.ParseQuery(got["/bot1:fake/sendMessage"])
+	text := form.Get("text")
+	if strings.Contains(text, "482913") || !strings.Contains(text, "******") || !strings.Contains(text, "+15550100001") {
+		t.Fatalf("telegram text not masked as expected: %q", text)
+	}
+	var hook Event
+	_ = json.Unmarshal([]byte(got["/hook"]), &hook)
+	if hook.Content != "" || !hook.BodyHidden || hook.Peer != "Bank" {
+		t.Fatalf("webhook leaked body: %s", got["/hook"])
+	}
+	// The outbox itself never stores the hidden body.
+	var payload string
+	_ = n.db.QueryRow(`SELECT payload FROM notify_outbox WHERE channel='webhook'`).Scan(&payload)
+	if strings.Contains(payload, "482913") {
+		t.Fatal("hidden body persisted in the outbox")
+	}
+}
+
+func TestMaskCodes(t *testing.T) {
+	cases := map[string]string{
+		"code 1234":             "code ****",
+		"G-482913 is your code": "G-****** is your code",
+		"123 456":               "*** ***",
+		"12-34-56":              "**-**-**",
+		"call 4155550100 now":   "call 4155550100 now",
+		"pin 123":               "pin 123",
+		"验证码：87654321，5分钟内有效": "验证码：********，5分钟内有效",
+	}
+	for in, want := range cases {
+		if got := MaskCodes(in); got != want {
+			t.Errorf("MaskCodes(%q)=%q want %q", in, got, want)
+		}
 	}
 }

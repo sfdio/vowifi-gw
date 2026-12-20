@@ -229,11 +229,36 @@ sms:
 
 ```yaml
 notify:
-  telegram: {bot_token: "123456:placeholder", chat_id: "123456789"}
-  webhook: {url: https://hooks.example.test/vowifi, headers: {Authorization: "Bearer placeholder"}}
+  telegram:
+    bot_token: "123456:placeholder"
+    chat_id: "123456789"
+    mask_codes: true          # 把疑似验证码（4–8 位数字串）替换成 *
+  webhook:
+    url: https://hooks.example.test/vowifi
+    headers: {Authorization: "Bearer placeholder"}
+    include_body: false       # 只推送发送方 / SIM / 时间，不推短信正文
+  retry: {initial: 5s, max_backoff: 30m, max_age: 24h}   # 默认值
+  retention: 168h             # 已发送 / 已失败记录保留时长（默认 7 天）
 ```
 
-收到短信或来电时异步推送；Webhook 的 JSON 为 `{"type":"sms|call","sim":…,"peer":…,"content":…,"at":…}`。
+收到短信或来电时推送；Webhook 的 JSON 为 `{"id":…,"type":"sms|call","sim":…,"peer":…,"content":…,"at":…}`，
+`id` 形如 `sms:<sim>:<message_id>` / `call:<sim>:<call_id>`，接收端可用来去重；隐藏正文时带 `"body_hidden":true`。
+
+可靠投递：每条通知按渠道写入 SQLite 的 `notify_outbox`（渠道、事件、负载、尝试次数、下次尝试时间、最后错误、状态），
+后台按指数退避重试（默认 5s 起翻倍，上限 30 分钟，入队 24 小时后仍失败则标记为失败）。
+记录随数据库持久化，重启后继续投递；不再有内存队列满丢弃的情况，只受保留期限制。
+同一渠道同一事件只入队一次（短信按 message_id、来电按 call_id 去重），短信重传不会重复推送。
+HTTP 4xx（408/425/429 除外，如 chat_id 错误、token 无效）视为永久错误，不再重试。
+
+隐私：每个渠道可设 `include_body`（默认 `true`，与旧版行为一致，正文会发给第三方）和 `mask_codes`（默认 `false`）。
+隐藏 / 打码在入队前完成，数据库里的待发负载也不含被隐藏的正文。打码规则偏保守：4–8 位的日期、金额也会被打码，更长的号码不会。
+
+面板“通知”一栏列出待发送和失败的通知，可单条或全部重试。API：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/notifications?status=pending\|failed\|sent&limit=N` | `{"stats":{…},"items":[…]}`，不含正文 |
+| POST | `/api/notifications/retry` | `{"id":N}` 或 `{"all":true}`：立即重新入队（重置退避与期限） |
 
 ## systemd / Docker
 

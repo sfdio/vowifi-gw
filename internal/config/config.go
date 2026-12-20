@@ -94,21 +94,65 @@ type Web struct {
 	TLSKey   string `yaml:"tls_key"`
 }
 
-// Notify configures outbound notifications on incoming SMS / calls.
+// Notify configures outbound notifications on incoming SMS / calls. They
+// go through a persistent outbox and are retried with exponential backoff.
 type Notify struct {
 	Telegram *Telegram `yaml:"telegram"`
 	Webhook  *Webhook  `yaml:"webhook"`
+	Retry    Retry     `yaml:"retry"`
+	// Retention: delivered and failed outbox rows are deleted after this
+	// (default 7d); pending rows are kept until delivered or failed.
+	Retention time.Duration `yaml:"retention"`
 }
+
+// Retry bounds notification redelivery: initial delay, doubling up to
+// MaxBackoff, giving up MaxAge after the event was queued.
+type Retry struct {
+	Initial    time.Duration `yaml:"initial"`     // default 5s
+	MaxBackoff time.Duration `yaml:"max_backoff"` // default 30m
+	MaxAge     time.Duration `yaml:"max_age"`     // default 24h
+}
+
+// Privacy controls what a channel receives.
+type Privacy struct {
+	// IncludeBody sends the SMS text (default true, for backward
+	// compatibility). false sends only sender, SIM and time.
+	IncludeBody *bool `yaml:"include_body"`
+	// MaskCodes replaces the digits of likely one-time codes (runs of 4-8
+	// digits) with '*'.
+	MaskCodes bool `yaml:"mask_codes"`
+}
+
+// BodyIncluded applies the default (true).
+func (p Privacy) BodyIncluded() bool { return p.IncludeBody == nil || *p.IncludeBody }
 
 type Telegram struct {
 	BotToken string `yaml:"bot_token"`
 	ChatID   string `yaml:"chat_id"`
 	APIBase  string `yaml:"api_base"` // default https://api.telegram.org
+	Privacy  `yaml:",inline"`
 }
 
 type Webhook struct {
 	URL     string            `yaml:"url"`
 	Headers map[string]string `yaml:"headers"`
+	Privacy `yaml:",inline"`
+}
+
+// ApplyDefaults fills unset retry and retention values.
+func (n *Notify) ApplyDefaults() {
+	if n.Retry.Initial == 0 {
+		n.Retry.Initial = 5 * time.Second
+	}
+	if n.Retry.MaxBackoff == 0 {
+		n.Retry.MaxBackoff = 30 * time.Minute
+	}
+	if n.Retry.MaxAge == 0 {
+		n.Retry.MaxAge = 24 * time.Hour
+	}
+	if n.Retention == 0 {
+		n.Retention = 7 * 24 * time.Hour
+	}
 }
 
 // SIM is one card and the VoWiFi session that uses it.
@@ -284,6 +328,13 @@ func (c *Config) Validate() error {
 	}
 	if (c.Web.TLSCert == "") != (c.Web.TLSKey == "") {
 		return errors.New("web: tls_cert and tls_key must be set together")
+	}
+	c.Notify.ApplyDefaults()
+	if r := c.Notify.Retry; r.Initial < 0 || r.MaxBackoff < r.Initial || r.MaxAge < r.Initial {
+		return errors.New("notify.retry: need 0 < initial <= max_backoff and initial <= max_age")
+	}
+	if c.Notify.Retention < time.Hour {
+		return errors.New("notify.retention must be at least 1h")
 	}
 	if t := c.Notify.Telegram; t != nil && (t.BotToken == "" || t.ChatID == "") {
 		return errors.New("notify.telegram: bot_token and chat_id are required")

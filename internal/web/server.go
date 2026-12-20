@@ -21,6 +21,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 
 	"github.com/sfdio/vowifi-gw/internal/config"
+	"github.com/sfdio/vowifi-gw/internal/notify"
 	"github.com/sfdio/vowifi-gw/internal/store"
 )
 
@@ -43,14 +44,28 @@ type SIM interface {
 	WritePCM([]byte) error
 }
 
+// Notifications is the notification outbox as the API sees it.
+type Notifications interface {
+	List(ctx context.Context, status string, limit int) ([]notify.Item, error)
+	Stats(ctx context.Context) (map[string]int, error)
+	Retry(ctx context.Context, id int64) (int64, error)
+}
+
 // Server is the HTTP handler.
 type Server struct {
-	cfg   config.Web
-	sims  map[string]SIM
-	order []string
-	store *store.Store
-	log   *slog.Logger
-	mux   *http.ServeMux
+	cfg    config.Web
+	sims   map[string]SIM
+	order  []string
+	store  *store.Store
+	notify Notifications
+	log    *slog.Logger
+	mux    *http.ServeMux
+}
+
+// WithNotifications enables the /api/notifications endpoints.
+func (s *Server) WithNotifications(n Notifications) *Server {
+	s.notify = n
+	return s
 }
 
 // New builds the handler. order lists SIM ids in configuration order.
@@ -68,6 +83,8 @@ func New(cfg config.Web, sims map[string]SIM, order []string, st *store.Store, l
 	s.mux.HandleFunc("POST /api/call", s.auth(s.handleCall))
 	s.mux.HandleFunc("GET /api/audio", s.auth(s.handleAudio))
 	s.mux.HandleFunc("POST /api/egress/test", s.auth(s.handleTestEgress))
+	s.mux.HandleFunc("GET /api/notifications", s.auth(s.handleNotifications))
+	s.mux.HandleFunc("POST /api/notifications/retry", s.auth(s.handleNotificationRetry))
 	return s
 }
 
@@ -215,6 +232,56 @@ func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+// handleNotifications lists the outbox (?status=pending|failed|sent) with
+// per-status counts.
+func (s *Server) handleNotifications(w http.ResponseWriter, r *http.Request) {
+	if s.notify == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"stats": map[string]int{}, "items": []notify.Item{}})
+		return
+	}
+	status := r.URL.Query().Get("status")
+	switch status {
+	case "", notify.StatusPending, notify.StatusFailed, notify.StatusSent:
+	default:
+		writeError(w, http.StatusBadRequest, errors.New("status must be pending, failed or sent"))
+		return
+	}
+	items, err := s.notify.List(r.Context(), status, limit(r))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	stats, err := s.notify.Stats(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "items": items})
+}
+
+// handleNotificationRetry re-queues one row ({"id":N}) or every failed row
+// ({"all":true}) now.
+func (s *Server) handleNotificationRetry(w http.ResponseWriter, r *http.Request) {
+	if s.notify == nil {
+		writeError(w, http.StatusNotFound, errors.New("notifications are not configured"))
+		return
+	}
+	var body struct {
+		ID  int64 `json:"id"`
+		All bool  `json:"all"`
+	}
+	if err := decodeBody(r, &body); err != nil || (body.ID <= 0) == !body.All {
+		writeError(w, http.StatusBadRequest, errors.New(`send {"id":N} or {"all":true}`))
+		return
+	}
+	moved, err := s.notify.Retry(r.Context(), body.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"requeued": moved})
 }
 
 func decodeBody(r *http.Request, into any) error {

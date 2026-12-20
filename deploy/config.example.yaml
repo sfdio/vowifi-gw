@@ -13,9 +13,13 @@ notify:
   # telegram:
   #   bot_token: "123456:ABC-placeholder"
   #   chat_id: "123456789"
+  #   mask_codes: true            # mask likely one-time codes (4-8 digit runs)
   # webhook:
   #   url: https://hooks.example.test/vowifi
   #   headers: {Authorization: "Bearer placeholder"}
+  #   include_body: false         # default true: the SMS text goes to the third party
+  # retry: {initial: 5s, max_backoff: 30m, max_age: 24h}   # persistent outbox, exponential backoff
+  # retention: 168h               # how long sent/failed outbox rows are kept
 
 # sms:
 #   concat_timeout: 24h   # multipart SMS missing parts after this are stored with "[incomplete]"

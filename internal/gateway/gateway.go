@@ -74,7 +74,7 @@ type Session struct {
 	blocked  bool   // engine held stopped because the egress is unhealthy
 	fails    int    // consecutive failed periodic egress checks
 	lastCall string // call_id|state last written to the call log
-	calls    chan store.Call
+	calls    chan callJob
 	done     chan struct{}
 
 	concatTimeout time.Duration
@@ -110,7 +110,7 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 	if deps.Log == nil {
 		deps.Log = slog.Default()
 	}
-	s := &Session{ID: cfg.ID, cfg: cfg, store: deps.Store, notify: deps.Notify, log: deps.Log.With("sim", cfg.ID), calls: make(chan store.Call, 64), done: make(chan struct{})}
+	s := &Session{ID: cfg.ID, cfg: cfg, store: deps.Store, notify: deps.Notify, log: deps.Log.With("sim", cfg.ID), calls: make(chan callJob, 64), done: make(chan struct{})}
 	s.generation.Store(1)
 	s.concatTimeout, s.clock = deps.ConcatTimeout, deps.Clock
 	if s.concatTimeout <= 0 {
@@ -223,16 +223,30 @@ func (s *Session) StoreSMS(eventJSON string) error {
 	if err != nil {
 		return err
 	}
+	m := store.SMS{SIM: s.ID, MessageID: event.MessageID, Peer: event.Sender, Content: event.Content, At: event.At}
 	if inserted {
-		s.smsStored(store.SMS{SIM: s.ID, MessageID: event.MessageID, Peer: event.Sender, Content: event.Content, At: event.At})
+		s.log.Info("SMS stored", "message_id", m.MessageID)
+	}
+	// Queue the notification on retransmissions too: the outbox dedupes by
+	// message id, and a failed enqueue withholds the RP-ACK so the network's
+	// retransmission tries again.
+	if err := s.notifySMS(m); err != nil {
+		return fmt.Errorf("SMS stored but notification not queued: %w", err)
 	}
 	return nil
 }
 
-// smsStored logs and notifies one newly stored (or reassembled) message.
+// smsStored logs and notifies one newly reassembled or expired multipart
+// message.
 func (s *Session) smsStored(m store.SMS) {
 	s.log.Info("SMS stored", "message_id", m.MessageID)
-	s.notify.Send(notify.Event{Type: "sms", SIM: s.ID, Peer: m.Peer, Content: m.Content, At: m.At})
+	if err := s.notifySMS(m); err != nil {
+		s.log.Error("SMS notification not queued", "message_id", m.MessageID, "error", err)
+	}
+}
+
+func (s *Session) notifySMS(m store.SMS) error {
+	return s.notify.Send(notify.Event{Key: "sms:" + s.ID + ":" + m.MessageID, Type: "sms", SIM: s.ID, Peer: m.Peer, Content: m.Content, At: m.At})
 }
 
 func (s *Session) now() time.Time {
@@ -322,13 +336,34 @@ func (s *Session) observeCall(call *callStatusView) {
 	case "ended", "failed":
 		row.EndedAt = now
 	}
+	job := callJob{row: row, notify: newIncoming}
 	select {
-	case s.calls <- row:
+	case s.calls <- job:
 	default:
-		s.log.Warn("call log queue full")
+		// Never block the core callback, never lose the row.
+		s.log.Warn("call log queue full; writing asynchronously")
+		go s.handleCall(job)
 	}
-	if newIncoming {
-		s.notify.Send(notify.Event{Type: "call", SIM: s.ID, Peer: call.Peer, State: call.State})
+}
+
+// callJob is one call-log write, plus the incoming-call notification.
+type callJob struct {
+	row    store.Call
+	notify bool
+}
+
+func (s *Session) handleCall(job callJob) {
+	if s.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := s.store.UpsertCall(ctx, job.row); err != nil {
+			s.log.Warn("call log write failed", "error", err)
+		}
+		cancel()
+	}
+	if job.notify {
+		if err := s.notify.Send(notify.Event{Key: "call:" + s.ID + ":" + job.row.CallID, Type: "call", SIM: s.ID, Peer: job.row.Peer, State: job.row.State}); err != nil {
+			s.log.Error("call notification not queued", "error", err)
+		}
 	}
 }
 
@@ -337,15 +372,8 @@ func (s *Session) callWorker() {
 		select {
 		case <-s.done:
 			return
-		case row := <-s.calls:
-			if s.store == nil {
-				continue
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			if err := s.store.UpsertCall(ctx, row); err != nil {
-				s.log.Warn("call log write failed", "error", err)
-			}
-			cancel()
+		case job := <-s.calls:
+			s.handleCall(job)
 		}
 	}
 }

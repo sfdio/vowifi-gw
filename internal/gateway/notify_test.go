@@ -1,0 +1,85 @@
+package gateway
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	mobilecore "github.com/sfdio/vowifi-gw/core"
+	"github.com/sfdio/vowifi-gw/internal/config"
+	"github.com/sfdio/vowifi-gw/internal/notify"
+	"github.com/sfdio/vowifi-gw/internal/store"
+)
+
+// TestNotificationsGoThroughOutboxOnce: a retransmitted SMS, a multipart SMS
+// and an incoming call each notify exactly once.
+func TestNotificationsGoThroughOutboxOnce(t *testing.T) {
+	var mu sync.Mutex
+	var got []notify.Event
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e notify.Event
+		_ = json.NewDecoder(r.Body).Decode(&e)
+		mu.Lock()
+		got = append(got, e)
+		mu.Unlock()
+	}))
+	defer hook.Close()
+	st, err := store.Open(filepath.Join(t.TempDir(), "gw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	n, err := notify.New(config.Notify{Webhook: &config.Webhook{URL: hook.URL}}, st.DB(), log, notify.Options{Poll: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	engine := &fakeEngine{}
+	s := NewSession(config.SIM{ID: "sim1"}, Deps{Store: st, Notify: n, Log: log, Factory: func(h mobilecore.Host) Engine { engine.host = h; return engine }})
+	defer s.Close()
+
+	single := `{"type":"sms","message_id":"m1","sender":"+15550100001","content":"hi","at":"2026-01-02T03:04:05Z"}`
+	for i := 0; i < 2; i++ {
+		if err := engine.host.StoreSMS(single); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, e := range []string{partEvent("p2", 8, 5, 2, 2, "world"), partEvent("p1", 8, 5, 2, 1, "hello "), partEvent("p2", 8, 5, 2, 2, "world")} {
+		if err := engine.host.StoreSMS(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		engine.host.OnEvent(`{"type":"status","phase":"ready","call":{"state":"incoming","direction":"incoming","peer":"+15550100002","call_id":"c1"}}`)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		count := len(got)
+		mu.Unlock()
+		if count >= 3 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("deliveries %+v, want 3", got)
+	}
+	contents := map[string]bool{}
+	for _, e := range got {
+		contents[e.Type+":"+e.Content] = true
+	}
+	if !contents["sms:hi"] || !contents["sms:hello world"] || !contents["call:"] {
+		t.Fatalf("deliveries %+v", got)
+	}
+}

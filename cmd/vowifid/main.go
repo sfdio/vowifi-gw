@@ -67,7 +67,10 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 		return err
 	}
 	defer st.Close()
-	notifier := notify.New(cfg.Notify, log)
+	notifier, err := notify.New(cfg.Notify, st.DB(), log)
+	if err != nil {
+		return err
+	}
 	defer notifier.Close()
 
 	lib, err := egress.NewLibrary(cfg.Proxies, cfg.DataDir, log)
@@ -116,7 +119,7 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	handler := web.New(cfg.Web, sims, order, st, log)
+	handler := web.New(cfg.Web, sims, order, st, log).WithNotifications(notifier)
 	err = web.ListenAndServe(ctx, cfg.Web, handler, log)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		return err

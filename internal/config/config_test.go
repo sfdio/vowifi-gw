@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const example = `
@@ -157,5 +158,34 @@ func TestParseEgressRejects(t *testing.T) {
 	ok := "proxies: [{name: p, url: 'http://127.0.0.1:8000/sub'}]" + sim
 	if _, err := Parse([]byte(ok)); err != nil {
 		t.Errorf("loopback http subscription rejected: %v", err)
+	}
+}
+
+func TestNotifyRetryAndPrivacyConfig(t *testing.T) {
+	cfg, err := Parse([]byte(`
+sims: [{id: a, transport: {type: pcsc}}]
+notify:
+  telegram: {bot_token: "1:fake", chat_id: "1", mask_codes: true}
+  webhook: {url: "https://hooks.example.test/x", include_body: false}
+  retry: {initial: 2s, max_backoff: 10m, max_age: 12h}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := cfg.Notify
+	if !n.Telegram.MaskCodes || !n.Telegram.BodyIncluded() || n.Webhook.BodyIncluded() {
+		t.Fatalf("privacy %+v %+v", n.Telegram.Privacy, n.Webhook.Privacy)
+	}
+	if n.Retry.Initial != 2*time.Second || n.Retry.MaxBackoff != 10*time.Minute || n.Retry.MaxAge != 12*time.Hour || n.Retention != 7*24*time.Hour {
+		t.Fatalf("retry %+v retention %v", n.Retry, n.Retention)
+	}
+	if cfg.SMS.ConcatTimeout != DefaultConcatTimeout {
+		t.Fatalf("concat timeout %v", cfg.SMS.ConcatTimeout)
+	}
+	if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nnotify: {retry: {initial: 1h, max_backoff: 1m}}\n")); err == nil {
+		t.Fatal("initial > max_backoff accepted")
+	}
+	if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_timeout: 1s}\n")); err == nil {
+		t.Fatal("tiny concat_timeout accepted")
 	}
 }
