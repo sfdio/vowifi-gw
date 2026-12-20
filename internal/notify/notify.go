@@ -138,7 +138,27 @@ type Notifier struct {
 	lastPurge time.Time
 
 	bodySource atomic.Pointer[func(ctx context.Context, e Event) (string, bool)]
+
+	// held are rows whose outcome is known but could not be written back
+	// (database busy / locked / failing). They are excluded from delivery
+	// until the write-back succeeds, so a notification the receiver already
+	// accepted is not sent again while the process runs. Owned by the
+	// worker goroutine.
+	held map[int64]*writeback
 }
+
+// writeback is an outbox status update to retry.
+type writeback struct {
+	query string
+	args  []any
+	tries int
+	next  time.Time // wall-clock time of the next try (monotonic)
+}
+
+const (
+	writebackFirstRetry = 100 * time.Millisecond
+	writebackMaxRetry   = 30 * time.Second
+)
 
 // New creates the outbox table in db (the gateway's SQLite database) and
 // starts the delivery worker; Close stops it. cfg must have its defaults
@@ -152,7 +172,7 @@ func New(cfg config.Notify, db *sql.DB, log *slog.Logger, opts ...Options) (*Not
 	}
 	cfg.ApplyDefaults()
 	n := &Notifier{cfg: cfg, db: db, client: &http.Client{Timeout: 15 * time.Second}, log: log, now: time.Now, poll: 30 * time.Second,
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{})}
+		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}), held: map[int64]*writeback{}}
 	for _, o := range opts {
 		if o.Now != nil {
 			n.now = o.Now
@@ -380,13 +400,21 @@ func (n *Notifier) Close() {
 
 func (n *Notifier) run() {
 	defer close(n.stopped)
+	defer n.flushWritebacks(true)
 	for {
+		n.flushWritebacks(false)
 		n.deliverDue()
 		n.purge()
 		wait := n.poll
 		var next sql.NullInt64
-		if err := n.db.QueryRow(`SELECT MIN(next_attempt_at) FROM notify_outbox WHERE status='pending'`).Scan(&next); err == nil && next.Valid {
+		notHeld, args := n.notHeld()
+		if err := n.db.QueryRow(`SELECT MIN(next_attempt_at) FROM notify_outbox WHERE status='pending'`+notHeld, args...).Scan(&next); err == nil && next.Valid {
 			if d := time.UnixMilli(next.Int64).Sub(n.now()); d < wait {
+				wait = d
+			}
+		}
+		for _, w := range n.held {
+			if d := time.Until(w.next); d < wait {
 				wait = d
 			}
 		}
@@ -426,7 +454,8 @@ func (n *Notifier) deliverDue() {
 		// A retry scheduled further ahead than the longest possible backoff
 		// was computed before the wall clock went backwards: due now.
 		horizon := now.Add(n.cfg.Retry.MaxBackoff + n.cfg.Retry.MaxBackoff/10 + time.Second)
-		rows, err := n.db.Query(`SELECT id, channel, payload, attempts, deadline_at, body_purged FROM notify_outbox WHERE status='pending' AND (next_attempt_at<=? OR next_attempt_at>?) ORDER BY next_attempt_at, id LIMIT 50`, now.UnixMilli(), horizon.UnixMilli())
+		notHeld, args := n.notHeld()
+		rows, err := n.db.Query(`SELECT id, channel, payload, attempts, deadline_at, body_purged FROM notify_outbox WHERE status='pending' AND (next_attempt_at<=? OR next_attempt_at>?)`+notHeld+` ORDER BY next_attempt_at, id LIMIT 50`, append([]any{now.UnixMilli(), horizon.UnixMilli()}, args...)...)
 		if err != nil {
 			n.log.Warn("notification outbox scan failed", "error", err)
 			return
@@ -480,14 +509,67 @@ func (n *Notifier) attempt(r dueRow) {
 		return
 	}
 	n.log.Warn("notification failed; will retry", "id", r.id, "channel", r.channel, "attempts", attempts, "retry_in", next.Sub(now).Round(time.Millisecond), "error", err)
-	_, _ = n.db.Exec(`UPDATE notify_outbox SET attempts=?, last_error=?, next_attempt_at=?, updated_at=? WHERE id=?`, attempts, truncate(err.Error(), 500), next.UnixMilli(), now.UnixMilli(), r.id)
+	n.writeBack(r.id, `UPDATE notify_outbox SET attempts=?, last_error=?, next_attempt_at=?, updated_at=? WHERE id=?`, attempts, truncate(err.Error(), 500), next.UnixMilli(), now.UnixMilli(), r.id)
 }
 
 // finish records a terminal state and drops the message text from the
 // stored payload: it is only needed while delivery is pending.
 func (n *Notifier) finish(r dueRow, status string, attempts int, lastError string, now time.Time) {
 	payload, _ := stripBody(r.payload)
-	_, _ = n.db.Exec(`UPDATE notify_outbox SET status=?, attempts=?, last_error=?, payload=?, body_purged=1, updated_at=? WHERE id=?`, status, attempts, lastError, payload, now.UnixMilli(), r.id)
+	n.writeBack(r.id, `UPDATE notify_outbox SET status=?, attempts=?, last_error=?, payload=?, body_purged=1, updated_at=? WHERE id=?`, status, attempts, lastError, payload, now.UnixMilli(), r.id)
+}
+
+// writeBack records the outcome of an attempt. When the database refuses
+// the update the row is held out of delivery and the update retried with
+// backoff (flushWritebacks) until it lands: the row stays "pending" in the
+// database meanwhile, and without the hold the worker would send it again
+// at once. Across a restart the hold is lost; receivers deduplicate by the
+// event id (Idempotency-Key header / "id" field).
+func (n *Notifier) writeBack(id int64, query string, args ...any) {
+	_, err := n.db.Exec(query, args...)
+	if err == nil {
+		delete(n.held, id)
+		return
+	}
+	n.log.Warn("notification outcome not saved; holding the row and retrying the write-back", "id", id, "error", err)
+	n.held[id] = &writeback{query: query, args: args, tries: 1, next: time.Now().Add(writebackFirstRetry)}
+}
+
+// flushWritebacks retries held write-backs that are due (all of them when
+// final, at shutdown).
+func (n *Notifier) flushWritebacks(final bool) {
+	for id, w := range n.held {
+		if !final && time.Now().Before(w.next) {
+			continue
+		}
+		if _, err := n.db.Exec(w.query, w.args...); err != nil {
+			w.tries++
+			d := writebackFirstRetry << min(w.tries, 10)
+			if d > writebackMaxRetry {
+				d = writebackMaxRetry
+			}
+			w.next = time.Now().Add(d)
+			if final {
+				n.log.Warn("notification outcome still not saved at shutdown; it may be sent again after restart (receivers can deduplicate by event id)", "id", id, "error", err)
+			} else if w.tries%10 == 0 {
+				n.log.Warn("notification outcome still not saved", "id", id, "tries", w.tries, "error", err)
+			}
+			continue
+		}
+		delete(n.held, id)
+	}
+}
+
+// notHeld is the SQL condition excluding held rows.
+func (n *Notifier) notHeld() (string, []any) {
+	if len(n.held) == 0 {
+		return "", nil
+	}
+	args := make([]any, 0, len(n.held))
+	for id := range n.held {
+		args = append(args, id)
+	}
+	return ` AND id NOT IN (?` + strings.Repeat(",?", len(args)-1) + `)`, args
 }
 
 // stripBody removes the message text from a stored payload.
@@ -620,6 +702,12 @@ func (n *Notifier) deliverChannel(ctx context.Context, channel string, e Event) 
 			return permanentError{err}
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if e.Key != "" {
+			// Stable per event across retries and restarts (also the
+			// body's "id"): a receiver can drop a repeat delivery.
+			req.Header.Set("Idempotency-Key", e.Key)
+			req.Header.Set("X-Vowifi-Event-Id", e.Key)
+		}
 		for k, v := range w.Headers {
 			req.Header.Set(k, v)
 		}
