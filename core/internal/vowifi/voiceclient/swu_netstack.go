@@ -28,7 +28,9 @@ const swuNetstackNICID = 1
 // swuNetstackMTU 是 gvisor 用户态网络栈的内层链路 MTU。
 //
 // 受保护 IMS 通道（AKA port-c / SIP）经过双层 ESP 封装：
-//   ipsec3gpp ESP (~50 B) + SWu 隧道 ESP (~50 B) + 外层 IP/UDP NAT-T (28 B v4 / 48 B v6)
+//
+//	ipsec3gpp ESP (~50 B) + SWu 隧道 ESP (~50 B) + 外层 IP/UDP NAT-T (28 B v4 / 48 B v6)
+//
 // 加上 SOCKS5 代理转发开销（~30-40 B），实际可用内层 MTU 远低于 1500。
 // 若沿用 1500，>~1.2 KB 的 SIP 消息（带 AKA 响应 + Security-Verify + 完整 Contact
 // 头的受保护 REGISTER 约 1.4 KB）封装后外层超过代理路径 MTU 被丢弃，

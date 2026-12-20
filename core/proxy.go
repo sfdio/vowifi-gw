@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"github.com/1239t/swu-go/pkg/ipsec"
 	"github.com/1239t/swu-go/pkg/swu"
-	"net"
 	"github.com/sfdio/vowifi-gw/core/internal/vowifi/socks5"
+	"net"
 	"strconv"
 	"sync"
 )
