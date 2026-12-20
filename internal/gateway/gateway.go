@@ -92,6 +92,8 @@ type Session struct {
 	startErr       error // last synchronous Engine.Start error
 	startErrKind   string
 	closeOnce      sync.Once
+
+	health *healthMonitor // health.go
 }
 
 // Deps are shared by all sessions.
@@ -115,6 +117,8 @@ type Deps struct {
 	SuperviseEvery time.Duration
 	// DeviceCheck overrides DeviceAvailable (tests).
 	DeviceCheck func(config.Transport) error
+	// Health configures monitoring and alerts (zero value: defaults).
+	Health config.Health
 }
 
 // NewSession wires a SIM. The engine is created but not started.
@@ -153,7 +157,10 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 	if deps.Egress != nil {
 		s.egress = deps.Egress(cfg)
 	}
+	s.health = newHealthMonitor(deps.Health)
+	s.seedActivity()
 	go s.callWorker()
+	go s.healthLoop()
 	if !s.recovery.Disabled {
 		go s.supervise()
 	}
@@ -272,6 +279,7 @@ func (s *Session) StoreSMS(eventJSON string) error {
 		default:
 			if res.Inserted {
 				s.log.Info("SMS part stored", "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
+				s.health.noteSMSIn(s.now())
 			}
 			for _, m := range res.Messages {
 				s.log.Info("SMS stored", "message_id", m.MessageID, "revision", m.Revision)
@@ -290,6 +298,7 @@ func (s *Session) StoreSMS(eventJSON string) error {
 	}
 	if inserted {
 		s.log.Info("SMS stored", "message_id", event.MessageID)
+		s.health.noteSMSIn(s.now())
 	}
 	s.notify.Kick()
 	return nil
@@ -403,9 +412,13 @@ func (s *Session) observeCall(call *callStatusView) {
 		s.mu.Unlock()
 		return
 	}
-	newIncoming := call.State == "incoming" && (len(s.lastCall) < len(call.CallID) || s.lastCall[:len(call.CallID)] != call.CallID)
+	newCall := len(s.lastCall) < len(call.CallID) || s.lastCall[:len(call.CallID)] != call.CallID
+	newIncoming := call.State == "incoming" && newCall
 	s.lastCall = key
 	s.mu.Unlock()
+	if newCall {
+		s.health.noteCall(s.now())
+	}
 	row := store.Call{SIM: s.ID, CallID: call.CallID, Direction: call.Direction, Peer: call.Peer, State: call.State, Error: call.LastError}
 	now := time.Now().UTC().Format(time.RFC3339)
 	switch call.State {
@@ -716,6 +729,7 @@ func (s *Session) Status() json.RawMessage {
 	status["recovery"] = s.recoveryViewLocked()
 	blocked := s.blocked
 	s.mu.Unlock()
+	status["health"] = s.healthView()
 	if s.egress != nil {
 		status["egress"] = s.egress.Status()
 		status["egress_blocked"] = blocked
@@ -757,6 +771,7 @@ func (s *Session) SendSMS(ctx context.Context, to, text string) (json.RawMessage
 	if result.MessageID == "" {
 		result.MessageID = fmt.Sprintf("out-%d", time.Now().UnixNano())
 	}
+	s.health.noteSMSOut(s.now())
 	if s.store != nil {
 		if _, err := s.store.SaveSMS(ctx, store.SMS{SIM: s.ID, MessageID: result.MessageID, Direction: "out", Peer: to, Content: text, State: result.State}); err != nil {
 			s.log.Warn("outgoing SMS not recorded", "error", err)

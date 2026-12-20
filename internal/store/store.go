@@ -162,6 +162,23 @@ func (s *Store) InboundSMSContent(ctx context.Context, sim, messageID string) (s
 	return content, err == nil
 }
 
+// LastActivity returns the newest received SMS, sent SMS and call times
+// stored for sim (zero when none or unparsable).
+func (s *Store) LastActivity(ctx context.Context, sim string) (smsIn, smsOut, call time.Time, err error) {
+	parse := func(v sql.NullString) time.Time {
+		if !v.Valid {
+			return time.Time{}
+		}
+		t, _ := time.Parse(time.RFC3339Nano, v.String)
+		return t
+	}
+	var in, out, c sql.NullString
+	if err = s.db.QueryRowContext(ctx, `SELECT (SELECT MAX(at) FROM sms WHERE sim=? AND direction='in'), (SELECT MAX(at) FROM sms WHERE sim=? AND direction='out'), (SELECT MAX(started_at) FROM calls WHERE sim=?)`, sim, sim, sim).Scan(&in, &out, &c); err != nil {
+		return
+	}
+	return parse(in), parse(out), parse(c), nil
+}
+
 // ListSMS returns newest first.
 func (s *Store) ListSMS(ctx context.Context, sim string, limit int) ([]SMS, error) {
 	if limit <= 0 || limit > 1000 {

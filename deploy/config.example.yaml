@@ -26,6 +26,11 @@ notify:
 #   give_up_after: 0     # 0 = keep retrying
 #   # disabled: true
 
+# health:              # per-SIM service monitoring (see README)
+#   alert_after: 10m     # notify once when a SIM stays unhealthy this long, again when it recovers
+#   self_check_interval: 0   # e.g. 15m: periodic IMS path check while healthy
+#   # disable_alerts: true
+
 # backup:               # VACUUM INTO data_dir/backups (owner-only)
 #   interval: 24h
 #   keep: 7

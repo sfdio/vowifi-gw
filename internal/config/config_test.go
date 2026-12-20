@@ -206,3 +206,19 @@ func TestRecoveryConfig(t *testing.T) {
 		t.Fatal("initial_backoff > max_backoff accepted")
 	}
 }
+
+func TestHealthConfig(t *testing.T) {
+	cfg, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\n"))
+	if err != nil || cfg.Health.AlertAfter != 10*time.Minute || cfg.Health.SelfCheckInterval != 0 || cfg.Health.DisableAlerts {
+		t.Fatalf("defaults %+v %v", cfg.Health, err)
+	}
+	cfg, err = Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nhealth: {alert_after: 30m, self_check_interval: 15m}\n"))
+	if err != nil || cfg.Health.AlertAfter != 30*time.Minute || cfg.Health.SelfCheckInterval != 15*time.Minute {
+		t.Fatalf("%+v %v", cfg.Health, err)
+	}
+	for _, bad := range []string{"health: {alert_after: 10s}", "health: {self_check_interval: 5s}", "health: {self_check_interval: -1m}"} {
+		if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\n" + bad + "\n")); err == nil {
+			t.Fatalf("%s accepted", bad)
+		}
+	}
+}

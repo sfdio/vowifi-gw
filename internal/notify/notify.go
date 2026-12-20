@@ -48,13 +48,15 @@ type Event struct {
 	// Key identifies the event for deduplication ("sms:<sim>:<message_id>",
 	// "call:<sim>:<call_id>"); empty means a random key (no dedupe).
 	Key        string `json:"id,omitempty"`
-	Type       string `json:"type"` // "sms" or "call"
+	Type       string `json:"type"` // "sms", "call" or "health"
 	SIM        string `json:"sim"`
 	Peer       string `json:"peer"`
 	Content    string `json:"content,omitempty"`
 	BodyHidden bool   `json:"body_hidden,omitempty"` // include_body: false
 	State      string `json:"state,omitempty"`
-	At         string `json:"at"`
+	// Detail explains a health event (never an SMS body).
+	Detail string `json:"detail,omitempty"`
+	At     string `json:"at"`
 }
 
 // Text renders a human-readable message.
@@ -67,6 +69,11 @@ func (e Event) Text() string {
 		return fmt.Sprintf("📩 [%s] SMS from %s\n%s", e.SIM, e.Peer, e.Content)
 	case "call":
 		return fmt.Sprintf("📞 [%s] incoming call from %s", e.SIM, e.Peer)
+	case "health":
+		if e.State == "up" {
+			return fmt.Sprintf("✅ [%s] service healthy again. %s", e.SIM, e.Detail)
+		}
+		return fmt.Sprintf("⚠️ [%s] service unhealthy. %s", e.SIM, e.Detail)
 	}
 	return fmt.Sprintf("[%s] %s %s", e.SIM, e.Type, e.Peer)
 }

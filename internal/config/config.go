@@ -26,6 +26,8 @@ type Config struct {
 	SMS     SMS    `yaml:"sms"`
 	// Recovery configures unattended restarts of failed SIM sessions.
 	Recovery Recovery `yaml:"recovery"`
+	// Health configures per-SIM service monitoring and alerts.
+	Health Health `yaml:"health"`
 	// Backup configures periodic SQLite backups into data_dir/backups.
 	Backup Backup `yaml:"backup"`
 	// Egress holds proxy-core settings shared by all SIMs.
@@ -114,6 +116,27 @@ func (r *Recovery) ApplyDefaults() {
 	}
 	if r.StableAfter == 0 {
 		r.StableAfter = 10 * time.Minute
+	}
+}
+
+// Health: each SIM the user wants running is watched (IMS registration,
+// tunnel, egress, recovery); one that stays unhealthy for AlertAfter is
+// reported through notify, once per episode, with a recovery notice.
+type Health struct {
+	// AlertAfter: unhealthy this long before an alert (default 10m, >= 1m).
+	AlertAfter time.Duration `yaml:"alert_after"`
+	// DisableAlerts keeps monitoring (status / panel) but sends nothing.
+	DisableAlerts bool `yaml:"disable_alerts"`
+	// SelfCheckInterval: while healthy, ask the core to verify the IMS path
+	// (OPTIONS, or a re-REGISTER when the binding is close to expiry) this
+	// often. 0 (default) disables it; minimum 1m.
+	SelfCheckInterval time.Duration `yaml:"self_check_interval"`
+}
+
+// ApplyDefaults fills unset values.
+func (h *Health) ApplyDefaults() {
+	if h.AlertAfter == 0 {
+		h.AlertAfter = 10 * time.Minute
 	}
 }
 
@@ -320,6 +343,10 @@ func (c *Config) Validate() error {
 		return errors.New("recovery: durations must be positive and initial_backoff <= max_backoff")
 	}
 	c.Recovery.ApplyDefaults()
+	c.Health.ApplyDefaults()
+	if c.Health.AlertAfter < time.Minute || c.Health.SelfCheckInterval < 0 || (c.Health.SelfCheckInterval > 0 && c.Health.SelfCheckInterval < time.Minute) {
+		return errors.New("health: alert_after must be at least 1m and self_check_interval 0 or at least 1m")
+	}
 	if c.Backup.Interval == 0 {
 		c.Backup.Interval = 24 * time.Hour
 	}

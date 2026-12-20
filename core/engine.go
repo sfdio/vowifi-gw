@@ -100,6 +100,7 @@ type Engine struct {
 	ikeAuthDiagnostic        *ikeAuthDiagnosticStatus
 	ikeAuthRequestDiagnostic *ikeAuthRequestDiagnosticStatus
 	connectionPolicy         *connectionPolicyStatus
+	health                   serviceHealth
 }
 
 func NewEngine(host Host) *Engine {
@@ -185,6 +186,7 @@ func (e *Engine) Status() string {
 	status["mcc"], status["mnc"] = "", ""
 	status["retrying"], status["terminal"] = e.retrying, e.terminal
 	status["ike_stage"], status["attempt"] = e.ikeStage, e.attempt
+	e.appendHealthStatusLocked(status)
 	if e.ikeAuthDiagnostic != nil {
 		status["ike_auth_diagnostic"] = cloneAuthDiagnosticStatus(e.ikeAuthDiagnostic)
 	}
@@ -515,6 +517,8 @@ func (e *Engine) connectCycle(run *runningSession, config engineConfig, effectiv
 		return fmt.Errorf("IKE authentication timed out (stage=%s, limit=90s)", stage)
 	case <-ready:
 	}
+	e.markTunnel(run, true)
+	defer e.markTunnel(run, false)
 	localIP, candidates, err := selectIMSPath(tunnel.Snapshot(), effective.IPStack, effective.IMSPCSCF)
 	if err != nil {
 		return err
@@ -585,6 +589,7 @@ func (e *Engine) connectCycle(run *runningSession, config engineConfig, effectiv
 	if granted, ok := service.Status()["expires_seconds"].(int); ok && granted > 0 {
 		expires = granted
 	}
+	e.markRegistered(run, expires)
 	renew := time.NewTimer(registrationRenewalDelay(expires))
 	defer renew.Stop()
 	type renewalResult struct {
@@ -662,11 +667,13 @@ func (e *Engine) connectCycle(run *runningSession, config engineConfig, effectiv
 					continue
 				}
 				if result.expires > 0 {
+					e.markRegistered(run, result.expires)
 					lastRegister = time.Now()
 					registeredUntil = registrationFreshUntil(lastRegister, result.expires)
 					renew.Reset(registrationRenewalDelay(result.expires))
 					renewPending = false
 				}
+				e.markPath(run, nil)
 				checking := e.finishConnectionCheck(run, service, result.revision)
 				if renewPending {
 					renewPending = false
@@ -681,6 +688,7 @@ func (e *Engine) connectCycle(run *runningSession, config engineConfig, effectiv
 				operation = "connection verification"
 			}
 			renewalFailure = fmt.Errorf("IMS %s failed: %w", operation, result.err)
+			e.markPath(run, renewalFailure)
 			service.WithdrawRegistration()
 			e.deferConnectionRecovery(run, service)
 			// Security reauthentication may need fresh SAs. Never silently

@@ -199,7 +199,7 @@ vowifid 只生成 JSON 配置文件，并把它们作为独立的外部程序启
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/sims` | 所有 SIM 状态 |
-| GET | `/api/status?sim=ID` | phase、registered、call_ready、carrier、epdg、call、egress、egress_blocked、recovery… |
+| GET | `/api/status?sim=ID` | phase、registered、call_ready、carrier、epdg、call、egress、egress_blocked、recovery、health… |
 | POST | `/api/start` `/api/stop` | 启动 / 停止会话 |
 | GET/POST | `/api/sms` | 列表；发送 `{"to":"+1555…","text":"…"}` |
 | GET | `/api/calls` | 通话记录 |
@@ -238,6 +238,29 @@ recovery:
 
 `/api/status` 里的 `recovery`：`{"enabled":true,"state":"|waiting|waiting_device|gave_up|config_error","restarts":N,"consecutive_failures":N,"next_retry_at":"…","last_error":"…"}`；
 核心状态另有 `error_kind`（`config` / `auth`）。面板“状态”一栏显示自动恢复情况。
+
+## 服务健康监控
+
+每张 SIM 每秒评估一次健康状态（`/api/status` 的 `health`，面板“状态”一栏显示）：
+
+- 用户要求运行时，只有 `phase=ready`、IMS 已注册、信令通道可用（检测进行中也算正常）才是 `healthy`；
+  否则为 `unhealthy`，`reason` 说明原因（出口不健康被阻断、读卡器 / 模组不在、等待重启、IKE 阶段卡住、未注册、信令通道断开等）。
+  用户点了“停止”的 SIM 为 `stopped`，不告警。
+- 记录：IMS 注册状态与上次注册（含续订）成功时间、注册到期时间；IKE/IPsec 隧道是否建立及建立时间；
+  P-CSCF 是否可达、上次续订 / OPTIONS 检测成功时间、最近一次失败原因；最近收 / 发短信、最近通话时间（启动时从数据库补齐）；
+  连续失败次数（与自动恢复一致）。
+- 可选自检：`self_check_interval` 大于 0 时，健康状态下按此间隔让核心检测 IMS 通路（OPTIONS；注册临近到期时改为重新 REGISTER）。
+  检测失败会让本次运行结束，由自动恢复重启。
+- 告警：连续 `unhealthy` 超过 `alert_after`（默认 10 分钟）时通过已配置的通知渠道推送一次（类型 `health`，`state: "down"`，
+  `detail` 为原因）；恢复正常时再推送一次 `state: "up"`。每段异常只告警一次（通知 id 为 `health:<sim>:down|up:<开始时间>`，按 id 去重）。
+  守护进程重启后重新计时。
+
+```yaml
+health:
+  alert_after: 10m          # 至少 1m
+  self_check_interval: 0    # 0 = 关闭；开启时至少 1m，例如 15m
+  # disable_alerts: true    # 只在状态 / 面板里显示，不推送
+```
 
 ## 长短信（级联短信）
 
@@ -281,7 +304,7 @@ notify:
   retention: 168h             # 已发送 / 已失败记录保留时长（默认 7 天）
 ```
 
-收到短信或来电时推送；Webhook 的 JSON 为 `{"id":…,"type":"sms|call","sim":…,"peer":…,"content":…,"at":…}`，
+收到短信或来电时推送（SIM 长时间异常时另有 `health` 告警，见“服务健康监控”）；Webhook 的 JSON 为 `{"id":…,"type":"sms|call|health","sim":…,"peer":…,"content":…,"state":…,"detail":…,"at":…}`，
 `id` 形如 `sms:<sim>:<message_id>` / `call:<sim>:<call_id>`，接收端可用来去重；隐藏正文时带 `"body_hidden":true`。
 
 可靠投递：每条通知按渠道写入 SQLite 的 `notify_outbox`（渠道、事件、负载、尝试次数、下次尝试时间、最后错误、状态），

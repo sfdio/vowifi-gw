@@ -61,7 +61,7 @@ func (e *Engine) requestConnectionCheck(generation *int64, reason string) (strin
 	if generation == nil {
 		return "", errors.New("connection check requires reader generation")
 	}
-	if reason != "" && reason != "foreground" && reason != "network_changed" {
+	if reason != "" && reason != "foreground" && reason != "network_changed" && reason != "self_check" {
 		return "", errors.New("invalid connection check reason")
 	}
 	e.mu.Lock()

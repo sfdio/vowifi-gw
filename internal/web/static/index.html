@@ -155,6 +155,30 @@ function recoveryText(r) {
   return text;
 }
 
+const healthStates = { healthy: "正常", unhealthy: "异常", stopped: "未运行" };
+function healthText(h) {
+  if (!h) return "";
+  let text = (healthStates[h.state] ?? h.state);
+  if (h.since) text += " · 自 " + fmtTime(h.since);
+  if (h.reason) text += " · " + h.reason;
+  if (h.alert && h.alert.sent) text += " · 已告警";
+  return text;
+}
+function healthRows(h) {
+  if (!h) return [];
+  const sc = h.self_check;
+  return [
+    ["服务健康", healthText(h)], ["IMS 注册", !!h.ims_registered],
+    ["上次注册成功", h.last_register_at ? fmtTime(h.last_register_at) : ""], ["注册到期", h.registration_expires_at ? fmtTime(h.registration_expires_at) : ""],
+    ["IKE/IPsec 隧道", h.ike_sa_up ? "已建立" + (h.ike_up_since ? "（" + fmtTime(h.ike_up_since) + " 起）" : "") : "未建立"],
+    ["P-CSCF 可达", !!h.pcscf_reachable], ["P-CSCF 上次正常", h.pcscf_last_ok_at ? fmtTime(h.pcscf_last_ok_at) : ""],
+    ["P-CSCF 错误", h.pcscf_error ? h.pcscf_error + (h.pcscf_error_at ? "（" + fmtTime(h.pcscf_error_at) + "）" : "") : ""],
+    ["最近收短信", h.last_sms_in_at ? fmtTime(h.last_sms_in_at) : ""], ["最近发短信", h.last_sms_out_at ? fmtTime(h.last_sms_out_at) : ""],
+    ["最近通话", h.last_call_at ? fmtTime(h.last_call_at) : ""], ["连续失败", h.consecutive_failures || 0],
+    ["自检", sc ? "每 " + sc.interval + (sc.last_at ? " · 上次 " + fmtTime(sc.last_at) : "") + (sc.last_error ? " · " + sc.last_error : "") : "未开启"],
+  ];
+}
+
 let lastCallState = "";
 async function refreshStatus() {
   const s = await api(q("/api/status"));
@@ -163,6 +187,7 @@ async function refreshStatus() {
     ["phase", s.phase], ["运行中", !!s.running], ["已注册", !!s.registered], ["可收发短信", !!s.messaging_ready],
     ["可通话", !!s.call_ready], ["运营商", s.carrier], ["ePDG", s.epdg], ["本机号码", s.msisdn],
     ["IKE 阶段", s.ike_stage], ["错误", s.error], ["自动恢复", recoveryText(s.recovery)],
+    ...healthRows(s.health),
   ]);
   renderEgress(s);
   const c = s.call || {};
