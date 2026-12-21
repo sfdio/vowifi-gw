@@ -45,8 +45,8 @@ type Call struct {
 }
 
 const schema = `
-PRAGMA journal_mode=WAL;
 PRAGMA busy_timeout=5000;
+PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS sms (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   sim TEXT NOT NULL,

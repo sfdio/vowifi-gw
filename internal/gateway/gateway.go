@@ -80,6 +80,9 @@ type Session struct {
 	calls    chan callJob
 	done     chan struct{}
 
+	// Close drains accepted writes before the owner closes the shared DB.
+	storeTasks sync.WaitGroup
+
 	concatTimeout time.Duration
 	clock         func() time.Time
 
@@ -161,12 +164,12 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 	s.seedActivity()
 	s.restoreHealthEpisode()
 	go s.callWorker()
-	go s.healthLoop()
+	s.storeTasks.Go(s.healthLoop)
 	if !s.recovery.Disabled {
 		go s.supervise()
 	}
 	if s.store != nil {
-		go s.concatSweeper()
+		s.storeTasks.Go(s.concatSweeper)
 	}
 	if s.egress != nil {
 		go s.egressMonitor()
@@ -448,6 +451,12 @@ func (s *Session) observeCall(call *callStatusView) {
 	}
 	key := call.CallID + "|" + call.State
 	s.mu.Lock()
+	select {
+	case <-s.done:
+		s.mu.Unlock()
+		return
+	default:
+	}
 	if s.lastCall == key {
 		s.mu.Unlock()
 		return
@@ -455,6 +464,9 @@ func (s *Session) observeCall(call *callStatusView) {
 	newCall := len(s.lastCall) < len(call.CallID) || s.lastCall[:len(call.CallID)] != call.CallID
 	newIncoming := call.State == "incoming" && newCall
 	s.lastCall = key
+	// Register while holding mu so shutdown cannot race a late callback.
+	// This also covers writes dispatched outside the queue when it is full.
+	s.storeTasks.Add(1)
 	s.mu.Unlock()
 	if newCall {
 		s.health.noteCall(s.now())
@@ -487,6 +499,7 @@ type callJob struct {
 }
 
 func (s *Session) handleCall(job callJob) {
+	defer s.storeTasks.Done()
 	if s.store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if err := s.store.UpsertCall(ctx, job.row); err != nil {
@@ -502,13 +515,8 @@ func (s *Session) handleCall(job callJob) {
 }
 
 func (s *Session) callWorker() {
-	for {
-		select {
-		case <-s.done:
-			return
-		case job := <-s.calls:
-			s.handleCall(job)
-		}
+	for job := range s.calls {
+		s.handleCall(job)
 	}
 }
 
@@ -793,7 +801,15 @@ func (s *Session) stop() error {
 // restart neither brings back a spell the user ended nor forgets one that
 // is still open.
 func (s *Session) Close() error {
-	s.closeOnce.Do(func() { close(s.done) })
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		close(s.done)
+		s.mu.Unlock()
+		// Wait without mu. The health loop may need it to finish a tick.
+		// Keep the call worker alive until all admitted jobs have run.
+		s.storeTasks.Wait()
+		close(s.calls)
+	})
 	err := s.stop()
 	if s.egress != nil {
 		s.egress.Close()

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -160,6 +161,95 @@ func TestCallLogFromEvents(t *testing.T) {
 			t.Fatalf("calls=%+v", calls)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestCloseWaitsForInitialSMSSweep(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gw.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	started, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	var once sync.Once
+	s := NewSession(config.SIM{ID: "sim1"}, Deps{
+		Store:          st,
+		SuperviseEvery: time.Hour,
+		Recovery:       config.Recovery{Disabled: true},
+		Factory:        func(h mobilecore.Host) Engine { return &fakeEngine{host: h} },
+		Clock: func() time.Time {
+			once.Do(func() {
+				close(started)
+				<-resume
+			})
+			return time.Now()
+		},
+	})
+	defer s.Close()
+	defer release()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial SMS sweep did not start")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	<-s.done
+	select {
+	case <-closed:
+		t.Fatal("Close returned while the startup sweep could still touch SQLite")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+}
+
+func TestCloseDrainsCallsBeforeDatabaseRestart(t *testing.T) {
+	s, _, st := newTestSession(t, config.SIM{ID: "sim1"})
+	// Hold the only connection to force both queued and overflow writes.
+	conn, err := st.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	count := cap(s.calls) + 3
+	for i := range count {
+		s.observeCall(&callStatusView{CallID: "call-" + strconv.Itoa(i), State: "ended"})
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case <-s.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown did not start")
+	}
+	s.observeCall(&callStatusView{CallID: "too-late", State: "ended"})
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("call writes did not drain")
+	}
+	rows, err := st.ListCalls(context.Background(), "sim1", 0)
+	if err != nil || len(rows) != count {
+		t.Fatalf("logged %d of %d accepted calls: %v", len(rows), count, err)
 	}
 }
 

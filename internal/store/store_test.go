@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func open(t *testing.T) *Store {
@@ -14,6 +16,36 @@ func open(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	return s
+}
+
+func TestOpenWaitsForBriefLockBeforeSettingWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "locked.db")
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	old.SetMaxOpenConns(1)
+	if _, err := old.Exec("CREATE TABLE existing (x INTEGER); BEGIN EXCLUSIVE; INSERT INTO existing VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(75*time.Millisecond, func() {
+		_, err := old.Exec("COMMIT")
+		released <- err
+	})
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	var x int
+	if err := s.DB().QueryRow("SELECT x FROM existing").Scan(&x); err != nil || x != 1 {
+		t.Fatalf("previous transaction lost: x=%d err=%v", x, err)
+	}
 }
 
 func TestSMSIdempotent(t *testing.T) {
