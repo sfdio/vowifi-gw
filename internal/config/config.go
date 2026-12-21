@@ -83,34 +83,34 @@ type SIMEgress struct {
 // DefaultConcatTimeout bounds how long parts of a multipart SMS wait.
 const DefaultConcatTimeout = 24 * time.Hour
 
-// DefaultConcatSCTSWindow bounds how far apart the service-centre
-// timestamps of two parts of one multipart SMS may be.
-const DefaultConcatSCTSWindow = 5 * time.Minute
-
 // SMS configures inbound SMS handling.
 type SMS struct {
 	// ConcatTimeout: after this, a multipart SMS with parts still missing is
 	// stored (and notified) with an "[incomplete]" marker. Default 24h.
 	ConcatTimeout time.Duration `yaml:"concat_timeout"`
-	// ConcatSCTSWindow: two parts whose service-centre timestamps differ by
-	// more than this never belong to one message (a reused reference).
-	// Default 5m, 1s to 1h.
-	ConcatSCTSWindow time.Duration `yaml:"concat_scts_window"`
-	// ConcatPartSpread: a message whose parts' service-centre timestamps
-	// are closer than this is completed as soon as its last part arrives;
-	// one whose parts are further apart (but within concat_scts_window)
-	// waits ConcatHold for competing parts. 0 holds every multipart SMS.
-	// Unset: DefaultConcatPartSpread; 0 to concat_scts_window.
-	ConcatPartSpread *time.Duration `yaml:"concat_part_spread"`
-	// ConcatHold: how long such a message waits. Default 30s, 1s to 10m.
-	ConcatHold time.Duration `yaml:"concat_hold"`
+	// Deprecated, no effect: settings of the previous reassembly model
+	// (SCTS window, part spread, hold). They are still accepted, with any
+	// value, so existing configurations load; DeprecatedKeys reports them
+	// for a startup warning.
+	ConcatSCTSWindow any `yaml:"concat_scts_window"`
+	ConcatPartSpread any `yaml:"concat_part_spread"`
+	ConcatHold       any `yaml:"concat_hold"`
 }
 
-// DefaultConcatPartSpread and DefaultConcatHold: see SMS.
-const (
-	DefaultConcatPartSpread = time.Minute
-	DefaultConcatHold       = 30 * time.Second
-)
+// DeprecatedKeys lists the deprecated keys set in this section (with their
+// "sms." prefix).
+func (s SMS) DeprecatedKeys() []string {
+	var out []string
+	for _, k := range []struct {
+		name string
+		v    any
+	}{{"concat_scts_window", s.ConcatSCTSWindow}, {"concat_part_spread", s.ConcatPartSpread}, {"concat_hold", s.ConcatHold}} {
+		if k.v != nil {
+			out = append(out, "sms."+k.name)
+		}
+	}
+	return out
+}
 
 // Recovery: a SIM whose session ends on its own (reader / serial error, card
 // removed, repeated IKE failures) is restarted with exponential backoff.
@@ -425,28 +425,6 @@ func (c *Config) Validate() error {
 	}
 	if c.SMS.ConcatTimeout < time.Minute {
 		return errors.New("sms: concat_timeout must be at least 1m")
-	}
-	if c.SMS.ConcatSCTSWindow == 0 {
-		c.SMS.ConcatSCTSWindow = DefaultConcatSCTSWindow
-	}
-	if c.SMS.ConcatSCTSWindow < time.Second || c.SMS.ConcatSCTSWindow > time.Hour {
-		return errors.New("sms: concat_scts_window must be between 1s and 1h")
-	}
-	if c.SMS.ConcatPartSpread == nil {
-		d := DefaultConcatPartSpread
-		if d > c.SMS.ConcatSCTSWindow {
-			d = c.SMS.ConcatSCTSWindow
-		}
-		c.SMS.ConcatPartSpread = &d
-	}
-	if *c.SMS.ConcatPartSpread < 0 || *c.SMS.ConcatPartSpread > c.SMS.ConcatSCTSWindow {
-		return errors.New("sms: concat_part_spread must be between 0 and concat_scts_window")
-	}
-	if c.SMS.ConcatHold == 0 {
-		c.SMS.ConcatHold = DefaultConcatHold
-	}
-	if c.SMS.ConcatHold < time.Second || c.SMS.ConcatHold > 10*time.Minute || c.SMS.ConcatHold >= c.SMS.ConcatTimeout {
-		return errors.New("sms: concat_hold must be between 1s and 10m and shorter than concat_timeout")
 	}
 	for i := range c.Proxies {
 		if c.Proxies[i].Refresh == 0 {

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -17,13 +16,6 @@ import (
 // Store wraps the SQLite database.
 type Store struct {
 	db *sql.DB
-	// sctsWindow (nanoseconds; 0: DefaultSCTSWindow) is how far apart the
-	// service-centre timestamps of two parts of one multipart SMS may be.
-	sctsWindow atomic.Int64
-	// partSpreadSet (nanoseconds + 1; 0: DefaultPartSpread) and settleHold
-	// (nanoseconds; 0: DefaultSettleHold), see SetConcatSettle.
-	partSpreadSet atomic.Int64
-	settleHold    atomic.Int64
 }
 
 // SMS is one stored message.
@@ -36,9 +28,6 @@ type SMS struct {
 	Content   string `json:"content"`
 	At        string `json:"at"`
 	State     string `json:"state,omitempty"`
-	// Revision > 0 marks a rewrite of an earlier incomplete multipart
-	// message by a late part (the number of parts it now has).
-	Revision int `json:"-"`
 }
 
 // Call is one call-log row.

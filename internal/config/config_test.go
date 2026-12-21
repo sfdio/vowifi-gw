@@ -179,35 +179,31 @@ notify:
 	if n.Retry.Initial != 2*time.Second || n.Retry.MaxBackoff != 10*time.Minute || n.Retry.MaxAge != 12*time.Hour || n.Retention != 7*24*time.Hour {
 		t.Fatalf("retry %+v retention %v", n.Retry, n.Retention)
 	}
-	if cfg.SMS.ConcatTimeout != DefaultConcatTimeout || cfg.SMS.ConcatSCTSWindow != DefaultConcatSCTSWindow {
-		t.Fatalf("concat timeout %v scts window %v", cfg.SMS.ConcatTimeout, cfg.SMS.ConcatSCTSWindow)
+}
+
+// The reassembly settings of the previous model are deprecated no-ops:
+// still accepted with any value so existing configurations load, and
+// reported for a startup warning.
+func TestSMSConcatConfig(t *testing.T) {
+	cfg, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\n"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nnotify: {retry: {initial: 1h, max_backoff: 1m}}\n")); err == nil {
-		t.Fatal("initial > max_backoff accepted")
+	if cfg.SMS.ConcatTimeout != DefaultConcatTimeout || len(cfg.SMS.DeprecatedKeys()) != 0 {
+		t.Fatalf("defaults %+v %v", cfg.SMS, cfg.SMS.DeprecatedKeys())
 	}
 	if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_timeout: 1s}\n")); err == nil {
 		t.Fatal("tiny concat_timeout accepted")
 	}
-	for _, w := range []string{"500ms", "2h"} {
-		if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_scts_window: " + w + "}\n")); err == nil {
-			t.Fatalf("concat_scts_window %s accepted", w)
-		}
+	old, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_timeout: 168h, concat_scts_window: 5m, concat_part_spread: 0, concat_hold: 11m}\n"))
+	if err != nil {
+		t.Fatalf("configuration of the previous release rejected: %v", err)
 	}
-	if cfg.SMS.ConcatPartSpread == nil || *cfg.SMS.ConcatPartSpread != DefaultConcatPartSpread || cfg.SMS.ConcatHold != DefaultConcatHold {
-		t.Fatalf("part spread %v hold %v", cfg.SMS.ConcatPartSpread, cfg.SMS.ConcatHold)
+	if old.SMS.ConcatTimeout != 168*time.Hour {
+		t.Fatalf("concat_timeout %v", old.SMS.ConcatTimeout)
 	}
-	zero, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_part_spread: 0s, concat_hold: 5s}\n"))
-	if err != nil || zero.SMS.ConcatPartSpread == nil || *zero.SMS.ConcatPartSpread != 0 || zero.SMS.ConcatHold != 5*time.Second {
-		t.Fatalf("explicit part spread 0: %+v %v", zero.SMS, err)
-	}
-	narrow, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_scts_window: 30s}\n"))
-	if err != nil || *narrow.SMS.ConcatPartSpread != 30*time.Second {
-		t.Fatalf("part spread follows a narrow window: %+v %v", narrow.SMS, err)
-	}
-	for _, bad := range []string{"concat_part_spread: 10m", "concat_part_spread: -1s", "concat_hold: 500ms", "concat_hold: 11m"} {
-		if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {" + bad + "}\n")); err == nil {
-			t.Fatalf("%s accepted", bad)
-		}
+	if got := old.SMS.DeprecatedKeys(); len(got) != 3 || got[0] != "sms.concat_scts_window" || got[1] != "sms.concat_part_spread" || got[2] != "sms.concat_hold" {
+		t.Fatalf("deprecated keys %v", got)
 	}
 }
 

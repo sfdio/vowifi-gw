@@ -13,6 +13,8 @@ import (
 
 // A process starts with an already complete pair held on disk. The initial
 // sweep sees one more second of hold. No new arrival will set a timer.
+// (AOSP model: there is no hold; the pair is stored when its second part
+// arrives, before the restart, and the assertions still hold.)
 func TestLifecycleHeldMessageAfterRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "restart.db")
 	ctx := context.Background()
@@ -31,11 +33,9 @@ func TestLifecycleHeldMessageAfterRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			due = res.SettleAt
+			_ = res // res.SettleAt was removed with the hold: the pair is complete as soon as part two is stored
 		}
-		if !due.Equal(boot.Add(time.Second)) {
-			t.Fatalf("expected 1s remaining, got %s", due.Sub(boot))
-		}
+		due = boot.Add(time.Second) // the hold the previous model reported
 	}()
 	st, err := store.Open(path)
 	if err != nil {

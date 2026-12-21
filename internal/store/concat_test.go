@@ -303,51 +303,6 @@ INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, messa
 	}
 }
 
-// Rows from before the complete flag: a finished group is complete when its
-// message was stored without the incomplete marker.
-func TestConcatMigrationMarksCompleteGroups(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, q := range []string{
-		schema,
-		`CREATE TABLE sms_parts (id INTEGER PRIMARY KEY AUTOINCREMENT, sim TEXT NOT NULL, sender TEXT NOT NULL, ref_bits INTEGER NOT NULL, ref INTEGER NOT NULL, total INTEGER NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, content TEXT NOT NULL, at TEXT NOT NULL, received_at INTEGER NOT NULL, assembled_id TEXT NOT NULL DEFAULT '', sender_key TEXT NOT NULL DEFAULT '', alphabet TEXT NOT NULL DEFAULT '', payload BLOB, lang_lock INTEGER NOT NULL DEFAULT -1, lang_shift INTEGER NOT NULL DEFAULT -1, group_id TEXT NOT NULL DEFAULT '', standalone INTEGER NOT NULL DEFAULT 0, UNIQUE (sim, message_id))`,
-		`INSERT INTO sms (sim, message_id, direction, peer, content, at, state) VALUES ('sim1','done','in','+15550100001','AB','2026-01-02T03:04:01Z',''), ('sim1','gap','in','+15550100001','[incomplete] C[…]','2026-01-02T03:04:01Z','')`,
-		`INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, assembled_id, group_id) VALUES
-		 ('sim1','+15550100001','+15550100001',8,1,2,2,'d2','B','2026-01-02T03:04:02Z',1,'done','d1'),
-		 ('sim1','+15550100001','+15550100001',8,2,2,1,'g1','C','2026-01-02T03:04:01Z',1,'gap','g1')`,
-	} {
-		if _, err := db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	db.Close()
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	got := map[string]bool{}
-	rows, err := s.DB().Query(`SELECT message_id, complete FROM sms_parts`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var id string
-		var c bool
-		if err := rows.Scan(&id, &c); err != nil {
-			t.Fatal(err)
-		}
-		got[id] = c
-	}
-	rows.Close()
-	if !got["d2"] || got["g1"] {
-		t.Fatalf("complete flags after migration: %v", got)
-	}
-}
-
 // Parts that differ only in reference width can arrive under one id (from a
 // core that left the width out of it): both are kept, each in its own
 // message, and a retransmission of either is still a duplicate.

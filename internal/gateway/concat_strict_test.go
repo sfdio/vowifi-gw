@@ -26,7 +26,7 @@ import (
 // sweeper's next tick, and the message is stored complete.
 func TestStoreSMSHeldMultipartCompletesAfterHold(t *testing.T) {
 	_, engine, st := newTestSession(t, config.SIM{ID: "sim1", Transport: config.Transport{Type: "at", Device: "/dev/null"}})
-	st.SetConcatSettle(-1, time.Second)
+	// st.SetConcatSettle(-1, time.Second) (removed with the previous model)
 	event := func(id string, seq int, text, at string) string {
 		return fmt.Sprintf(`{"type":"sms","message_id":%q,"sender":"+15550100001","content":%q,"at":%q,"concat_reference":77,"concat_total":2,"concat_sequence":%d,"concat_ref_bits":8}`, id, text, at, seq)
 	}

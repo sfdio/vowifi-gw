@@ -48,6 +48,9 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	for _, key := range cfg.SMS.DeprecatedKeys() {
+		log.Warn("deprecated configuration key has no effect (multipart SMS now follow the Android reassembly model); remove it", "key", key)
+	}
 	for _, sim := range cfg.SIMs {
 		if sim.Transport.Type == "pcsc" && !apdu.PCSCAvailable {
 			return fmt.Errorf("sim %s uses pcsc but this binary was built without -tags pcsc", sim.ID)
@@ -68,8 +71,6 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 		return err
 	}
 	defer st.Close()
-	st.SetSCTSWindow(cfg.SMS.ConcatSCTSWindow)
-	st.SetConcatSettle(*cfg.SMS.ConcatPartSpread, cfg.SMS.ConcatHold)
 	notifier, err := notify.New(cfg.Notify, st.DB(), log)
 	if err != nil {
 		return err

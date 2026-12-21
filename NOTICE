@@ -25,18 +25,32 @@ depends on the following third-party work, each under its own license:
    (core/internal/amrnb) when CGO_ENABLED=1; CGO_ENABLED=0 or -tags noamrcodec
    builds use the PCMA-only stub.
 
-4. Carrier profile data (core/internal/vowifi/carrier/data) — MIT, see
+4. Android Open Source Project, frameworks/opt/telephony (Apache License 2.0)
+   Upstream: https://android.googlesource.com/platform/frameworks/opt/telephony/
+   Files: src/java/com/android/internal/telephony/InboundSmsHandler.java,
+   InboundSmsTracker.java, SmsBroadcastUndelivered.java
+   (Copyright (C) 2013 The Android Open Source Project).
+   The multipart SMS reassembly model in internal/store/concat.go (raw part
+   table keyed by address, reference number, count and sequence; exact
+   duplicate dropped; conflicting segment replaced; assembly once all parts
+   are present; expiry of orphan segments) is ported from the behaviour of
+   these files. The Go code was written for this project and is not a
+   translation of the Java source; this project changes the expiry to store
+   orphan segments as an incomplete message instead of deleting them.
+   Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+5. Carrier profile data (core/internal/vowifi/carrier/data) — MIT, see
    core/internal/vowifi/carrier/data/LICENSE and UPSTREAM.md.
 
-5. Go module dependencies are resolved via go.mod/go.sum and keep their
+6. Go module dependencies are resolved via go.mod/go.sum and keep their
    upstream licenses, notably: emiago/sipgo (BSD-2-Clause), gVisor
    (Apache-2.0), modernc.org/sqlite (BSD-3-Clause), github.com/ebfe/scard
    (BSD-2-Clause, only with -tags pcsc; links libpcsclite), gobwas/ws (MIT),
    golang.org/x/* (BSD-3-Clause), go.yaml.in/yaml/v3 (MIT/Apache-2.0).
 
-6. chenpinetree/SimCallHub (MIT) was reviewed; no code from it is included.
+7. chenpinetree/SimCallHub (MIT) was reviewed; no code from it is included.
 
-7. sing-box (GPL-3.0-or-later, https://github.com/SagerNet/sing-box) and
+8. sing-box (GPL-3.0-or-later, https://github.com/SagerNet/sing-box) and
    Xray-core (MPL-2.0, https://github.com/XTLS/Xray-core) are NOT included,
    linked, vendored or copied. internal/egress only writes JSON configuration
    files and starts these programs as separate, user-installed executables

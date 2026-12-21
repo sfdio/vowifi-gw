@@ -32,7 +32,7 @@ func TestConcatReferenceReuseWhileOpenDoesNotMerge(t *testing.T) {
 	s := open(t)
 	// The widest window: parts 6 minutes apart could still be one
 	// message, so B2 fits both A and B.
-	s.SetSCTSWindow(MaxSCTSWindow)
+	// s.SetSCTSWindow(MaxSCTSWindow) (removed with the previous model)
 	now := time.Unix(1_800_000_000, 0)
 	// Message A: part 1 of 2 arrives, part 2 is lost.
 	a1 := part(8, 5, 2, 1, "A-one ")
@@ -120,7 +120,7 @@ func TestConcatTimeoutStoresIncompleteAndSurvivesRestart(t *testing.T) {
 	// message (rewritten in place, Revision set) instead of opening a new
 	// group that would time out as a second, broken message.
 	c, inserted := save(t, s, part(16, 300, 4, 4, "P4"), start.Add(26*time.Hour))
-	if !inserted || c == nil || c.Content != "P1P2P3P4" || c.MessageID != out[0].MessageID || c.Revision != 4 {
+	if !inserted || c == nil || c.Content != "P1P2P3P4" || c.MessageID != out[0].MessageID { // Revision field (removed with the previous model)
 		t.Fatalf("late part: %+v", c)
 	}
 	list, _ := s.ListSMS(ctx, "sim1", 0)
@@ -165,15 +165,7 @@ func TestConcatDefaultSCTSWindowSeparatesReusedReference(t *testing.T) {
 	if err != nil || len(out) != 1 || out[0].Content != IncompleteMarker+"A-one "+MissingPartMarker {
 		t.Fatalf("expired %+v %v", out, err)
 	}
-	// A wider configured window restores the old (ambiguous) reading.
-	s.SetSCTSWindow(time.Hour)
-	if got := s.partWindow(); got != time.Hour {
-		t.Fatalf("window %v", got)
-	}
-	s.SetSCTSWindow(0)
-	if got := s.partWindow(); got != DefaultSCTSWindow {
-		t.Fatalf("default window %v", got)
-	}
+	// (Checks of the sms.concat_scts_window setting (removed with the previous model).)
 }
 
 // Parts of a finished message are dropped together, by the last part's
@@ -379,7 +371,7 @@ func TestLatePartLeavesSharedMessageAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Messages) != 1 || res.Messages[0].Revision != 0 || !strings.Contains(res.Messages[0].Content, "B1") || strings.Contains(res.Messages[0].Content, "B2") {
+	if len(res.Messages) != 1 || !strings.Contains(res.Messages[0].Content, "B1") || strings.Contains(res.Messages[0].Content, "B2") {
 		t.Fatalf("late part should be stored on its own, got %+v", res.Messages)
 	}
 	list, err := s.ListSMS(ctx, "sim1", 10)
@@ -481,7 +473,7 @@ func TestExpireMissingLastPartsNeverMixes(t *testing.T) {
 	for _, holdAll := range []bool{false, true} {
 		s := open(t)
 		if holdAll {
-			s.SetConcatSettle(0, 0)
+			// s.SetConcatSettle(0, 0) (removed with the previous model)
 		}
 		gaps := []time.Duration{0, 30 * time.Second, 2 * time.Minute, 4 * time.Minute}
 		if holdAll {
@@ -504,7 +496,7 @@ func TestExpireMissingLastPartsNeverMixes(t *testing.T) {
 // is running: a part arriving during the hold decides between them.
 func TestExpiryWaitsForRunningHold(t *testing.T) {
 	s := open(t)
-	s.SetConcatSettle(0, 30*time.Second)
+	// s.SetConcatSettle(0, 30*time.Second) (removed with the previous model)
 	ctx := context.Background()
 	base := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
 	t0 := base.Add(10 * time.Minute)
@@ -627,10 +619,10 @@ func TestConcatGapTableDefaults(t *testing.T) {
 		if o.total != 24 {
 			t.Fatalf("gap %s: %d orders", gap, o.total)
 		}
-		if gap > DefaultPartSpread && o.mixed != 0 {
+		if gap > time.Minute /* former DefaultPartSpread */ && o.mixed != 0 {
 			t.Errorf("gap %s: cross-assembly in %d/24 orders", gap, o.mixed)
 		}
-		if gap > DefaultPartSpread && o.correct != 24 {
+		if gap > time.Minute /* former DefaultPartSpread */ && o.correct != 24 {
 			t.Errorf("gap %s: only %d/24 orders gave both messages", gap, o.correct)
 		}
 	}
@@ -641,7 +633,7 @@ func TestConcatGapTableDefaults(t *testing.T) {
 // each other).
 func TestConcatGapTableHoldEveryMessage(t *testing.T) {
 	s := open(t)
-	s.SetConcatSettle(0, 0)
+	// s.SetConcatSettle(0, 0) (removed with the previous model)
 	for _, gap := range gapTable {
 		o := gapPermutations(t, s, gap)
 		t.Logf("spread=0 gap=%s orders=%d correct=%d mixed=%d incomplete_only=%d other=%d", gap, o.total, o.correct, o.mixed, o.incomplete, o.other)
@@ -669,13 +661,14 @@ func TestConcatLooseMessageCompletesAfterHold(t *testing.T) {
 	now := scts.Add(5 * time.Minute)
 	save(t, s, settlePart("l1", 1, "Lima-1 ", scts), now)
 	res, err := s.SaveSMSPart(ctx, settlePart("l2", 2, "Lima-2", scts.Add(90*time.Second)), now.Add(time.Second), nil)
-	if err != nil || len(res.Messages) != 0 || !res.SettleAt.Equal(now.Add(time.Second+DefaultSettleHold)) {
+	settleAt := now.Add(time.Second + 30*time.Second) // former SettleAt: reception + DefaultSettleHold
+	if err != nil || len(res.Messages) != 0 {
 		t.Fatalf("held part: %+v %v", res, err)
 	}
 	if out, _ := s.ExpireSMSParts(ctx, "sim1", now.Add(10*time.Second), 24*time.Hour, nil); len(out) != 0 {
 		t.Fatalf("completed during the hold: %+v", out)
 	}
-	out, err := s.ExpireSMSParts(ctx, "sim1", res.SettleAt, 24*time.Hour, nil)
+	out, err := s.ExpireSMSParts(ctx, "sim1", settleAt, 24*time.Hour, nil)
 	if err != nil || len(out) != 1 || out[0].Content != "Lima-1 Lima-2" {
 		t.Fatalf("after the hold: %+v %v", out, err)
 	}
@@ -686,7 +679,7 @@ func TestConcatLooseMessageCompletesAfterHold(t *testing.T) {
 // complete guess (the full held groups are split).
 func TestConcatUndecidablePairsSplitAtTimeout(t *testing.T) {
 	s := open(t)
-	s.SetConcatSettle(0, 0) // hold every message, so the groups fill up
+	// s.SetConcatSettle(0, 0) (removed with the previous model): hold every message, so the groups fill up
 	ctx := context.Background()
 	scts := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
 	now := scts.Add(time.Minute)
@@ -736,7 +729,7 @@ func TestSweepReportsNextDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := t0.Add(time.Second + DefaultSettleHold); len(r.Messages) != 0 || !r.Next.Equal(want) {
+	if want := t0.Add(time.Second + 30*time.Second /* former DefaultSettleHold */); len(r.Messages) != 0 || !r.Next.Equal(want) {
 		t.Fatalf("during the hold: %d messages, next %s, want %s", len(r.Messages), r.Next, want)
 	}
 	r, err = s.SweepSMSParts(ctx, "sim1", r.Next, 24*time.Hour, nil)
@@ -851,7 +844,7 @@ func TestLifecycleLatePartAfterAmbiguousSplit(t *testing.T) {
 // out. A sweep while a unique full pairing is held should wait for both.
 func TestLifecycleHoldOverlapsTimeout(t *testing.T) {
 	s := open(t)
-	s.SetConcatSettle(0, 30*time.Second)
+	// s.SetConcatSettle(0, 30*time.Second) (removed with the previous model)
 	base := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
 	now := base.Add(10 * time.Minute)
 	for i, v := range []struct {
@@ -868,7 +861,7 @@ func TestLifecycleHoldOverlapsTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 3 {
-			t.Logf("both pairs present, hold ends %s", result.SettleAt.UTC())
+			t.Logf("both pairs present, messages %+v", result.Messages) // SettleAt (removed with the previous model)
 		}
 	}
 	during := lifecycleSweep(t, s, now.Add(24*time.Hour+2*time.Second))

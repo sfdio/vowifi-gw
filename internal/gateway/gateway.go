@@ -82,9 +82,6 @@ type Session struct {
 
 	concatTimeout time.Duration
 	clock         func() time.Time
-	// concatKick wakes the sweeper when a held multipart SMS may be
-	// completed (store.PartResult.SettleAt).
-	concatKick chan struct{}
 
 	// unattended recovery (supervisor.go)
 	recovery       config.Recovery
@@ -150,7 +147,6 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 		s.deviceCheck = func(t config.Transport) error { return DeviceAvailable(t, openTransport) }
 	}
 	s.kick = make(chan struct{}, 1)
-	s.concatKick = make(chan struct{}, 1)
 	store.SetConcatDecoder(mobilecore.DecodeConcatUserData)
 	if s.concatTimeout <= 0 {
 		s.concatTimeout = config.DefaultConcatTimeout
@@ -289,22 +285,13 @@ func (s *Session) StoreSMS(eventJSON string) error {
 				s.log.Info("SMS part stored", "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
 				s.health.noteSMSIn(s.now())
 			}
-			for _, m := range res.Messages {
-				s.log.Info("SMS stored", "message_id", m.MessageID, "revision", m.Revision)
+			for _, id := range res.Replaced {
+				// Same sender, reference and sequence number with other
+				// text: the waiting part is replaced (as on Android).
+				s.log.Warn("SMS part replaced by a part with the same reference and sequence number", "replaced", id, "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
 			}
-			if !res.SettleAt.IsZero() {
-				// A message held for competing parts: sweep when its hold
-				// ends (the sweeper's own tick is up to a minute later).
-				wait := res.SettleAt.Sub(s.now())
-				if wait < 0 {
-					wait = 0
-				}
-				time.AfterFunc(wait+50*time.Millisecond, func() {
-					select {
-					case s.concatKick <- struct{}{}:
-					default:
-					}
-				})
+			for _, m := range res.Messages {
+				s.log.Info("SMS stored", "message_id", m.MessageID)
 			}
 			s.notify.Kick()
 			return nil
@@ -339,6 +326,8 @@ func BodySource(st *store.Store) func(context.Context, notify.Event) (string, bo
 		if !ok || st == nil {
 			return "", false
 		}
+		// Notifications queued by earlier versions for a message a late
+		// part rewrote carry a revision suffix.
 		if i := strings.LastIndex(rest, ":r"); i > 0 {
 			rest = rest[:i]
 		}
@@ -348,11 +337,6 @@ func BodySource(st *store.Store) func(context.Context, notify.Event) (string, bo
 
 func (s *Session) smsNotification(m store.SMS) notify.Event {
 	key := "sms:" + s.ID + ":" + m.MessageID
-	if m.Revision > 0 {
-		// A late part completed / extended a message already notified
-		// incomplete: notify the new text once per revision.
-		key += fmt.Sprintf(":r%d", m.Revision)
-	}
 	return notify.Event{Key: key, Type: "sms", SIM: s.ID, Peer: m.Peer, Content: m.Content, At: m.At}
 }
 
@@ -364,12 +348,11 @@ func (s *Session) now() time.Time {
 }
 
 // concatSweeper stores multipart messages whose missing parts never came
-// (after concatTimeout) with store.IncompleteMarker, and completes held
-// messages whose hold has passed. It runs once at start so parts left over
-// from before a restart are handled too, and after every sweep it sets a
-// timer for the earliest deadline the store reports (a hold that ends, a
-// part that times out), so held parts already on disk at a restart are
-// completed on time and not only at the next tick or new part.
+// (after concatTimeout) with store.IncompleteMarker. It runs once at start
+// so parts left over from before a restart are handled too, and after every
+// sweep it sets a timer for the earliest deadline the store reports (the
+// oldest waiting part's timeout), so parts already on disk at a restart are
+// stored on time and not only at the next tick or new part.
 func (s *Session) concatSweeper() {
 	interval := s.concatTimeout / 4
 	if interval > time.Minute {
@@ -401,11 +384,7 @@ func (s *Session) concatSweeper() {
 			wake.Reset(wait + 50*time.Millisecond)
 		}
 		for _, m := range expired {
-			if strings.HasPrefix(m.Content, store.IncompleteMarker) {
-				s.log.Warn("multipart SMS stored incomplete after timeout", "message_id", m.MessageID)
-			} else {
-				s.log.Info("SMS stored", "message_id", m.MessageID, "held", true)
-			}
+			s.log.Warn("multipart SMS stored incomplete after timeout", "message_id", m.MessageID)
 		}
 		if len(expired) > 0 {
 			s.notify.Kick()
@@ -415,7 +394,6 @@ func (s *Session) concatSweeper() {
 			return
 		case <-ticker.C:
 		case <-wake.C:
-		case <-s.concatKick:
 		}
 	}
 }
