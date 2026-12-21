@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"strings"
@@ -17,7 +18,7 @@ const (
 	recoveryIdle          = ""               // running, or nothing to recover
 	recoveryWaiting       = "waiting"        // backing off before the next restart
 	recoveryWaitingDevice = "waiting_device" // restart due, reader / serial device absent
-	recoveryGaveUp        = "gave_up"        // recovery.give_up_after exceeded
+	recoveryGaveUp        = "gave_up"        // a recovery limit was reached (gaveUpReason)
 	recoveryConfigError   = "config_error"   // not retryable without a config change
 )
 
@@ -30,6 +31,21 @@ type recoveryState struct {
 	nextRetry    time.Time
 	lastError    string
 	readySince   time.Time
+	// deviceMissingSince is when the device check first failed in the
+	// current wait (zero while the device is present).
+	deviceMissingSince time.Time
+	// gaveUpReason: "give_up_after", "device_missing" or "auth_failures".
+	gaveUpReason string
+}
+
+// giveUpLocked stops automatic recovery; only a manual start resumes it.
+func (s *Session) giveUpLocked(reason, detail string) {
+	rec := &s.rec
+	rec.state, rec.gaveUpReason, rec.nextRetry = recoveryGaveUp, reason, time.Time{}
+	if detail != "" {
+		rec.lastError = detail
+	}
+	s.log.Error("SIM recovery gave up; start it manually to retry", "reason", reason, "error", rec.lastError)
 }
 
 type engineStatus struct {
@@ -129,6 +145,17 @@ func (s *Session) superviseOnce() {
 		s.recordFailureLocked(now, st)
 		return
 	}
+	// The overall deadline comes first: waiting for an absent device is
+	// part of "failing continuously", so a device that returns after
+	// give_up_after does not restart the SIM on its own.
+	if limit := s.recovery.GiveUpAfter; limit > 0 && !rec.firstFailure.IsZero() && now.Sub(rec.firstFailure) >= limit {
+		s.giveUpLocked("give_up_after", "")
+		return
+	}
+	if limit := s.recovery.DeviceTimeout; limit > 0 && rec.state == recoveryWaitingDevice && !rec.deviceMissingSince.IsZero() && now.Sub(rec.deviceMissingSince) >= limit {
+		s.giveUpLocked("device_missing", fmt.Sprintf("reader / device missing for %s: %s", now.Sub(rec.deviceMissingSince).Round(time.Second), rec.lastError))
+		return
+	}
 	if now.Before(rec.nextRetry) {
 		return
 	}
@@ -136,9 +163,15 @@ func (s *Session) superviseOnce() {
 		if rec.state != recoveryWaitingDevice {
 			s.log.Warn("SIM reader / device not available; waiting for it to come back", "error", err)
 		}
+		if rec.deviceMissingSince.IsZero() {
+			rec.deviceMissingSince = now
+		}
+		// Waiting is not a failure: failures and the backoff stay as they
+		// are, and the SIM restarts as soon as the device is back.
 		rec.state, rec.lastError = recoveryWaitingDevice, "device not available: "+err.Error()
 		return
 	}
+	rec.deviceMissingSince = time.Time{}
 	s.log.Info("restarting SIM", "attempt", rec.failures, "restarts", rec.restarts)
 	rec.state = recoveryIdle
 	// startOp takes mu itself; the op lock still excludes Start/Stop.
@@ -174,8 +207,7 @@ func (s *Session) recordFailureLocked(now time.Time, st engineStatus) {
 		rec.firstFailure = now
 	}
 	if limit := s.recovery.GiveUpAfter; limit > 0 && now.Sub(rec.firstFailure) >= limit {
-		rec.state = recoveryGaveUp
-		s.log.Error("SIM recovery gave up", "failing_for", now.Sub(rec.firstFailure).Round(time.Second), "error", message)
+		s.giveUpLocked("give_up_after", "")
 		return
 	}
 	delay := s.recoveryBackoff(rec.failures, kind)
@@ -219,6 +251,13 @@ func (s *Session) recoveryViewLocked() map[string]any {
 	}
 	if (s.rec.state == recoveryWaiting || s.rec.state == recoveryWaitingDevice) && !s.rec.nextRetry.IsZero() {
 		view["next_retry_at"] = s.rec.nextRetry.UTC().Format(time.RFC3339)
+	}
+	if s.rec.state == recoveryGaveUp && s.rec.gaveUpReason != "" {
+		view["gave_up_reason"] = s.rec.gaveUpReason
+	}
+	if !s.rec.deviceMissingSince.IsZero() {
+		view["device_missing_since"] = s.rec.deviceMissingSince.UTC().Format(time.RFC3339)
+		view["device_missing_for"] = s.now().Sub(s.rec.deviceMissingSince).Round(time.Second).String()
 	}
 	return view
 }

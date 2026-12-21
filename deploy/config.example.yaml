@@ -26,7 +26,8 @@ notify:
 
 # recovery:              # unattended restart of failed SIM sessions (see README)
 #   max_backoff: 10m
-#   give_up_after: 0     # 0 = keep retrying
+#   give_up_after: 0     # 0 = keep retrying; counted from the first failure, includes waiting for the device
+#   device_timeout: 0    # give up once the reader / modem has been missing this long (0 = no separate limit)
 #   # disabled: true
 
 # health:              # per-SIM service monitoring (see README)

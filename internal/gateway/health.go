@@ -47,6 +47,7 @@ type healthMonitor struct {
 	selfChecking   bool
 	core           coreHealth
 	failures       int
+	deviceMissing  time.Time // reader / serial device absent since (recovery)
 }
 
 // coreHealth is the part of the core status the monitor reads.
@@ -202,11 +203,12 @@ func (s *Session) evaluateHealth(now time.Time) {
 	want, blocked := s.want, s.blocked
 	running := s.running && s.engineActiveLocked()
 	recState, recError, failures := s.rec.state, s.rec.lastError, s.rec.failures
+	deviceMissing := s.rec.deviceMissingSince
 	s.mu.Unlock()
 
 	h := s.health
 	h.mu.Lock()
-	h.core, h.failures = c, failures
+	h.core, h.failures, h.deviceMissing = c, failures, deviceMissing
 	var down *notify.Event
 	switch {
 	case !want:
@@ -379,6 +381,9 @@ func (s *Session) healthView() map[string]any {
 			"after":   h.cfg.AlertAfter.String(),
 			"sent":    h.alerted,
 		},
+	}
+	if !h.deviceMissing.IsZero() {
+		view["device_missing_since"] = stamp(h.deviceMissing)
 	}
 	if h.cfg.SelfCheckInterval > 0 {
 		view["self_check"] = map[string]any{"interval": h.cfg.SelfCheckInterval.String(), "last_at": stamp(h.lastSelfCheck), "last_error": h.selfCheckErr, "failures": h.selfCheckFails}

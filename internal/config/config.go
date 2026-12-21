@@ -97,8 +97,13 @@ type Recovery struct {
 	InitialBackoff time.Duration `yaml:"initial_backoff"` // default 5s
 	MaxBackoff     time.Duration `yaml:"max_backoff"`     // default 10m
 	// GiveUpAfter stops retrying after failing continuously this long
-	// (0, the default, retries forever).
+	// (0, the default, retries forever). Time spent waiting for an absent
+	// reader / serial device counts: it is measured from the first failure.
 	GiveUpAfter time.Duration `yaml:"give_up_after"`
+	// DeviceTimeout gives up after the reader / serial device has been
+	// absent this long while a restart is due (0, the default: wait for it
+	// indefinitely, bounded only by GiveUpAfter).
+	DeviceTimeout time.Duration `yaml:"device_timeout"`
 	// StableAfter: this long in phase ready resets the backoff (default 10m).
 	StableAfter time.Duration `yaml:"stable_after"`
 }
@@ -352,7 +357,7 @@ func (c *Config) Validate() error {
 		return errors.New("at least one entry under sims is required")
 	}
 	c.Egress.applyDefaults()
-	if r := c.Recovery; r.InitialBackoff < 0 || r.MaxBackoff < 0 || r.GiveUpAfter < 0 || r.StableAfter < 0 || (r.MaxBackoff > 0 && r.InitialBackoff > r.MaxBackoff) {
+	if r := c.Recovery; r.InitialBackoff < 0 || r.MaxBackoff < 0 || r.GiveUpAfter < 0 || r.DeviceTimeout < 0 || r.StableAfter < 0 || (r.MaxBackoff > 0 && r.InitialBackoff > r.MaxBackoff) {
 		return errors.New("recovery: durations must be positive and initial_backoff <= max_backoff")
 	}
 	c.Recovery.ApplyDefaults()

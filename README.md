@@ -228,6 +228,12 @@ IKE 对端认证失败至少等 1 分钟再试，避免频繁冲击 ePDG。连�
 - 重启前先确认设备在：AT 串口检查设备节点是否存在（会跟随 `/dev/serial/by-id/…` 符号链接，
   **建议 `transport.device` 用 by-id 路径**，模组重新枚举成别的 ttyUSB 也能找回）；PC/SC 尝试打开读卡器（需有卡）。
   设备不在时状态为 `waiting_device`，每秒检查一次，回来后立即重启。
+- **设备离线的时限**：等待设备**不算失败**（不增加 `consecutive_failures`、不拉长退避），但**计入 `give_up_after`**：
+  该期限从第一次失败算起、包含等待设备的时间，并且在每次检查时最先判断——超过后进入 `gave_up`（`gave_up_reason: give_up_after`），
+  即使设备随后插回也不会自动启动，需手动“启动”。另可设 `device_timeout`（默认 0 = 不单独限制）：
+  设备连续缺失超过该时长就放弃（`gave_up_reason: device_missing`），两者谁先到按谁。
+  `recovery` 与 `health` 状态里的 `device_missing_since`（以及 `recovery.device_missing_for`）显示设备离线了多久；
+  离线期间健康状态为 `unhealthy`，超过 `health.alert_after` 照常告警。
 - 不可重试的配置错误不会自动重试（状态 `config_error`）：引擎同步校验失败（IMEI、代理格式等）、
   运营商不支持、`carrier_overrides` 解析失败、生效配置不一致。YAML 语法错误或缺必填字段在启动时就会让 vowifid 退出。
 - 出口仍然 fail-closed：出口不健康时 SIM 由出口监控保持停止，监督协程不会启动它。
@@ -238,11 +244,12 @@ recovery:
   # disabled: true
   initial_backoff: 5s
   max_backoff: 10m
-  give_up_after: 0      # 连续失败多久后放弃（0 = 永不放弃）
+  give_up_after: 0      # 从第一次失败起（含等待设备的时间）多久后放弃（0 = 永不放弃）
+  device_timeout: 0     # 设备连续缺失多久后放弃（0 = 不单独限制）
   stable_after: 10m     # ready 持续多久后重置退避
 ```
 
-`/api/status` 里的 `recovery`：`{"enabled":true,"state":"|waiting|waiting_device|gave_up|config_error","restarts":N,"consecutive_failures":N,"next_retry_at":"…","last_error":"…"}`；
+`/api/status` 里的 `recovery`：`{"enabled":true,"state":"|waiting|waiting_device|gave_up|config_error","gave_up_reason":"give_up_after|device_missing|auth_failures","restarts":N,"consecutive_failures":N,"next_retry_at":"…","device_missing_since":"…","device_missing_for":"…","last_error":"…"}`；
 核心状态另有 `error_kind`（`config` / `auth`）。面板“状态”一栏显示自动恢复情况。
 
 ## 服务健康监控
