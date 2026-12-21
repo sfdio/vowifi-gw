@@ -287,8 +287,9 @@ func (s *Session) StoreSMS(eventJSON string) error {
 			}
 			for _, id := range res.Replaced {
 				// Same sender, reference and sequence number with other
-				// text: the waiting part is replaced (as on Android).
-				s.log.Warn("SMS part replaced by a part with the same reference and sequence number", "replaced", id, "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
+				// text: the waiting part is replaced (as on Android) and
+				// stored on its own as an incomplete message.
+				s.log.Warn("SMS part displaced by a part with the same reference and sequence number; stored on its own as incomplete", "replaced", id, "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
 			}
 			for _, m := range res.Messages {
 				s.log.Info("SMS stored", "message_id", m.MessageID)

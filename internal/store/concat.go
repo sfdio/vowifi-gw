@@ -16,8 +16,9 @@ package store
 //     whether the earlier copy is still waiting or was already delivered):
 //     dropped.
 //   - Same key and sequence with other content while the earlier segment is
-//     still waiting: the earlier segment is discarded and replaced by the
-//     new one.
+//     still waiting: the new one takes its place. Android discards the
+//     earlier segment; this gateway stores it on its own as an incomplete
+//     message instead, so no text is lost.
 //   - Once every sequence 1..total of a key is present, the segments are
 //     joined in sequence order, stored as one SMS and notified once; the
 //     segments are closed (Android: marked deleted) and kept for duplicate
@@ -225,12 +226,13 @@ func SetConcatDecoder(d ConcatDecoder) {
 type PartResult struct {
 	// Inserted is false for a duplicate of a part already stored.
 	Inserted bool
-	// Messages is the message this part completed (at most one), to be
-	// notified.
+	// Messages are the messages to notify: the one this part completed (at
+	// most one) and, before it, any displaced part stored on its own as an
+	// incomplete message.
 	Messages []SMS
 	// Replaced lists the ids of waiting parts this part replaced: same
-	// key and sequence number with other content (Android's behaviour; the
-	// earlier part's text is not delivered).
+	// key and sequence number with other content. Each was stored on its own
+	// as an incomplete message (in Messages) rather than dropped.
 	Replaced []string
 }
 
@@ -283,9 +285,14 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 			continue
 		}
 		if o.seq == me.seq && compatibleParts(o, me) {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM sms_parts WHERE id=? AND assembled_id=''`, o.rowID); err != nil {
+			// Android discards the earlier segment. The gateway never drops
+			// text: the displaced segment is stored on its own as an
+			// incomplete message, and the new one takes its place.
+			m, err := assemble(ctx, tx, k, []storedPart{o})
+			if err != nil {
 				return res, err
 			}
+			res.Messages = append(res.Messages, *m)
 			res.Replaced = append(res.Replaced, o.messageID)
 			continue
 		}

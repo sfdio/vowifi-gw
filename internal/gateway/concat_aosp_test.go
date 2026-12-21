@@ -82,7 +82,8 @@ func TestConcatSweeperDeadlineAfterRestart(t *testing.T) {
 }
 
 // A part with the reference and sequence number of a waiting part but other
-// text replaces it (as on Android), and the gateway logs that.
+// text replaces it (as on Android); the displaced part is kept as its own
+// incomplete message, and the gateway logs that.
 func TestStoreSMSReplacedPartIsLogged(t *testing.T) {
 	logs := &syncBuffer{}
 	st, err := store.Open(filepath.Join(t.TempDir(), "gw.db"))
@@ -104,7 +105,7 @@ func TestStoreSMSReplacedPartIsLogged(t *testing.T) {
 		}
 	}
 	list, _ := st.ListSMS(context.Background(), "sim1", 0)
-	if len(list) != 1 || list[0].Content != "Romeo-new two" {
+	if len(list) != 2 || list[0].Content != "Romeo-new two" || list[1].Content != store.IncompleteMarker+"Romeo-old "+store.MissingPartMarker {
 		t.Fatalf("messages %+v", list)
 	}
 	if out := logs.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "replaced=r1-old") {

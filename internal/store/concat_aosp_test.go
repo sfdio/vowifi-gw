@@ -106,7 +106,7 @@ func TestAOSPReplaceOnConflict(t *testing.T) {
 	now := aospAt.Add(time.Minute)
 	mustSave(t, s, seg("r1-old", 8, 22, 2, 1, "Romeo-old ", 0), now)
 	res := mustSave(t, s, seg("r1-new", 8, 22, 2, 1, "Romeo-new ", 30), now.Add(time.Second))
-	if !res.Inserted || len(res.Replaced) != 1 || res.Replaced[0] != "r1-old" || len(res.Messages) != 0 {
+	if !res.Inserted || len(res.Replaced) != 1 || res.Replaced[0] != "r1-old" || len(res.Messages) != 1 || res.Messages[0].Content != IncompleteMarker+"Romeo-old "+MissingPartMarker {
 		t.Fatalf("replacement: %+v", res)
 	}
 	if n := openParts(t, s); n != 1 {
@@ -114,15 +114,17 @@ func TestAOSPReplaceOnConflict(t *testing.T) {
 	}
 	// Same text, another SCTS: also a conflict, not a duplicate.
 	res = mustSave(t, s, seg("r1-newer", 8, 22, 2, 1, "Romeo-new ", 31), now.Add(2*time.Second))
-	if !res.Inserted || len(res.Replaced) != 1 || res.Replaced[0] != "r1-new" {
+	if !res.Inserted || len(res.Replaced) != 1 || res.Replaced[0] != "r1-new" || len(res.Messages) != 1 {
 		t.Fatalf("same text, other SCTS: %+v", res)
 	}
 	res = mustSave(t, s, seg("r2", 8, 22, 2, 2, "two", 32), now.Add(3*time.Second))
 	if len(res.Messages) != 1 || res.Messages[0].Content != "Romeo-new two" {
 		t.Fatalf("completion: %+v", res)
 	}
-	if strings.Contains(strings.Join(storedContents(t, s), "|"), "old") {
-		t.Fatal("replaced part delivered")
+	// No text is lost: both displaced parts are kept as incomplete messages.
+	all := strings.Join(storedContents(t, s), "|")
+	if !strings.Contains(all, "Romeo-old") || strings.Count(all, IncompleteMarker) != 2 {
+		t.Fatalf("displaced parts not kept: %q", all)
 	}
 }
 
@@ -179,7 +181,7 @@ func TestAOSPEncodingMismatch(t *testing.T) {
 	// Unknown encoding (a core that did not report it) is compatible with
 	// every encoding: it replaces the waiting part 2 and joins GSM-7.
 	res := mustSave(t, s, seg("x2", 8, 24, 2, 2, "Unknown-2", 1), now)
-	if len(res.Messages) != 1 || res.Messages[0].Content != "Gsm-1 Unknown-2" || len(res.Replaced) != 1 || res.Replaced[0] != "l2" {
+	if len(res.Messages) != 2 || res.Messages[1].Content != "Gsm-1 Unknown-2" || !strings.Contains(res.Messages[0].Content, "Lang-2") || len(res.Replaced) != 1 || res.Replaced[0] != "l2" {
 		t.Fatalf("unknown encoding: %+v", res)
 	}
 	if n := openParts(t, s); n != 0 {
