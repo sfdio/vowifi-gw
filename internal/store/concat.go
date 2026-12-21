@@ -1027,68 +1027,11 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 	if err != nil {
 		return nil, err
 	}
-	cutoff := now.Add(-timeout).UnixMilli()
-	rows, err := tx.QueryContext(ctx, `SELECT group_id, sender_key, ref_bits, ref, total FROM sms_parts WHERE sim=? AND assembled_id='' GROUP BY group_id HAVING MIN(received_at) <= ? ORDER BY MIN(id)`, sim, cutoff)
+	expired, err := s.expireOpenParts(ctx, tx, sim, now.Add(-timeout).UnixMilli(), pending)
 	if err != nil {
 		return nil, err
 	}
-	type expiring struct {
-		group string
-		k     partKey
-	}
-	var groups []expiring
-	for rows.Next() {
-		e := expiring{k: partKey{sim: sim}}
-		if err := rows.Scan(&e.group, &e.k.senderKey, &e.k.refBits, &e.k.ref, &e.k.n); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		groups = append(groups, e)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for _, e := range groups {
-		parts, err := loadParts(ctx, tx, `sim=? AND group_id=? AND assembled_id=''`, sim, e.group)
-		if err != nil {
-			return nil, err
-		}
-		if len(parts) == 0 {
-			continue
-		}
-		waiting := false
-		for _, p := range parts {
-			waiting = waiting || pending[p.rowID]
-		}
-		if waiting {
-			continue // completed once its hold has passed
-		}
-		sort.Slice(parts, func(i, j int) bool { return parts[i].seq < parts[j].seq })
-		if len(parts) == e.k.n {
-			// Every sequence number is here, yet settle did not complete
-			// them as one message: they compete with other parts and
-			// nothing decides between them. Never store a guess as a
-			// complete message: each part is stored on its own.
-			for i, p := range parts {
-				group := e.group
-				if i > 0 {
-					group = splitGroupID(p)
-				}
-				m, err := s.assemble(ctx, tx, e.k, []storedPart{p}, group, "")
-				if err != nil {
-					return nil, fmt.Errorf("store: expire SMS parts: %w", err)
-				}
-				out = append(out, *m)
-			}
-			continue
-		}
-		m, err := s.assemble(ctx, tx, e.k, parts, e.group, "")
-		if err != nil {
-			return nil, fmt.Errorf("store: expire SMS parts: %w", err)
-		}
-		out = append(out, *m)
-	}
+	out = append(out, expired...)
 	// Finished groups are dropped whole, once their last part is older than
 	// the duplicate-detection window. Dropping part by part would leave a
 	// stored message looking like it has gaps, which a retransmission

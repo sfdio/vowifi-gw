@@ -2,12 +2,8 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
-	"fmt"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -471,27 +467,9 @@ func (s *Store) completeCandidate(ctx context.Context, tx *sql.Tx, k partKey, po
 		}
 	}
 	if !same {
-		ids := make([]string, 0, len(c.parts))
-		for _, p := range c.parts {
-			ids = append(ids, p.messageID)
-		}
-		sort.Strings(ids)
-		base := strings.Join(ids, ",")
-		for n := 0; ; n++ {
-			digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", base, n)))
-			group = "settled-" + hex.EncodeToString(digest[:12])
-			var taken int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sms_parts WHERE sim=? AND group_id=?`, k.sim, group).Scan(&taken); err != nil {
-				return nil, err
-			}
-			if taken == 0 {
-				break
-			}
-		}
-		for _, p := range c.parts {
-			if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET group_id=? WHERE id=?`, group, p.rowID); err != nil {
-				return nil, err
-			}
+		var err error
+		if group, err = freeGroupID(ctx, tx, k.sim, "settled", c.parts); err != nil {
+			return nil, err
 		}
 	}
 	return s.assemble(ctx, tx, k, c.parts, group, "")
@@ -529,10 +507,4 @@ func (s *Store) settleSIM(ctx context.Context, tx *sql.Tx, sim string, now time.
 		}
 	}
 	return out, pending, nil
-}
-
-// splitGroupID is the group of a part split off an unresolved group.
-func splitGroupID(p storedPart) string {
-	digest := sha256.Sum256([]byte(fmt.Sprintf("split\x00%s\x00%d", p.messageID, p.rowID)))
-	return "split-" + hex.EncodeToString(digest[:12])
 }
