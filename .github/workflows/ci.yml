@@ -33,6 +33,7 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "These files need gofmt:"
             echo "$unformatted"
+            gofmt -d .
             exit 1
           fi
       - name: go vet (CGO_ENABLED=0)
@@ -119,5 +120,18 @@ jobs:
           cache-dependency-path: |
             go.sum
             core/third_party/swu-go/go.sum
+      - name: Install wideband runtime libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvo-amrwbenc0 libopencore-amrwb0
       - name: go test -race
+        env:
+          VOWIFID_REQUIRE_AMRWB: "1"
         run: go test -count=1 -race ./internal/... ./core/internal/vowifi/imscore/
+
+  hd-image:
+    name: HD Docker build and offline checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build HD image, exercise local media and verify bundled sing-box
+        run: sh deploy/check-hd.sh
