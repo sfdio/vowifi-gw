@@ -11,8 +11,8 @@
   header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 16px; background:#111827; color:#fff; }
   header h1 { font-size:16px; margin:0 12px 0 0; }
   header input, header select { padding:4px 6px; }
-  main { display:grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap:12px; padding:12px; }
-  section { background:var(--card); border-radius:8px; padding:12px; box-shadow:0 1px 2px rgba(0,0,0,.08); }
+  main { display:grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap:12px; padding:12px; }
+  section { min-width:0; overflow-wrap:anywhere; background:var(--card); border-radius:8px; padding:12px; box-shadow:0 1px 2px rgba(0,0,0,.08); }
   h2 { font-size:15px; margin:0 0 8px; }
   .row { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0; align-items:center; }
   input[type=text], textarea { flex:1; min-width:120px; padding:6px; border:1px solid #d1d5db; border-radius:6px; font:inherit; }
@@ -20,7 +20,7 @@
   button { padding:6px 10px; border:0; border-radius:6px; background:var(--acc); color:#fff; cursor:pointer; font:inherit; }
   button.secondary { background:#4b5563; } button.danger { background:var(--bad); } button.ok { background:var(--ok); }
   button:disabled { opacity:.45; cursor:not-allowed; }
-  .kv { display:grid; grid-template-columns: 130px 1fr; gap:2px 8px; }
+  .kv { display:grid; grid-template-columns: minmax(90px, 35%) minmax(0, 1fr); gap:2px 8px; }
   .kv div:nth-child(odd) { color:var(--muted); }
   .yes { color:var(--ok); font-weight:600; } .no { color:var(--bad); font-weight:600; }
   .pad { display:grid; grid-template-columns: repeat(4, 44px); gap:4px; }
@@ -82,7 +82,11 @@
     <h2>短信</h2>
     <div class="row"><input type="text" id="smsTo" placeholder="收件人号码"></div>
     <textarea id="smsText" placeholder="内容"></textarea>
-    <div class="row"><button id="smsSend">发送</button></div>
+    <div class="row">
+      <button id="smsSend">发送</button>
+      <button id="smsNew" class="secondary" hidden>作为新短信发送</button>
+      <span class="meta" id="smsResult" role="status"></span>
+    </div>
     <div class="list" id="smsList"></div>
   </section>
   <section>
@@ -103,7 +107,11 @@
 const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem("vowifid.token") || "";
 $("token").value = token;
-$("saveToken").onclick = () => { token = $("token").value.trim(); localStorage.setItem("vowifid.token", token); refreshAll(); };
+$("saveToken").onclick = () => {
+  token = $("token").value.trim();
+  localStorage.setItem("vowifid.token", token);
+  loadSIMs();
+};
 
 function showError(text) {
   const m = $("msg");
@@ -122,8 +130,27 @@ async function api(path, options = {}) {
   return data;
 }
 
-const sim = () => $("sim").value;
-const q = (path) => path + (path.includes("?") ? "&" : "?") + "sim=" + encodeURIComponent(sim());
+// A new view is created even for A -> B -> A. An earlier A request must
+// never update the new view. Writes may finish after switching cards.
+let view = null;
+const drafts = new Map();
+const q = (path, current) => path + (path.includes("?") ? "&" : "?") + "sim=" + encodeURIComponent(current.id);
+
+async function readSIM(path, render, poll = false) {
+  const current = view;
+  if (!current || (poll && current.reads.has(path))) return;
+  current.reads.get(path)?.abort();
+  const request = new AbortController();
+  current.reads.set(path, request);
+  try {
+    const data = await api(q(path, current), { signal: request.signal });
+    if (current === view && !request.signal.aborted) render(data);
+  } catch (err) {
+    if (current === view && !request.signal.aborted) showError(err.message);
+  } finally {
+    if (current.reads.get(path) === request) current.reads.delete(path);
+  }
+}
 
 function kv(target, pairs) {
   target.replaceChildren();
@@ -136,12 +163,52 @@ function kv(target, pairs) {
   }
 }
 
+let listVersion = 0;
 async function loadSIMs() {
-  const sims = await api("/api/sims");
-  const select = $("sim"); const current = select.value;
+  const version = ++listVersion;
+  const select = $("sim"), previous = select.value;
   select.replaceChildren();
-  for (const s of sims) { const o = document.createElement("option"); o.value = s.sim; o.textContent = s.sim; select.append(o); }
-  if (current) select.value = current;
+  selectSIM();
+  try {
+    const sims = await api("/api/sims");
+    if (version !== listVersion) return;
+    for (const s of sims) {
+      const option = document.createElement("option");
+      option.value = option.textContent = s.sim;
+      select.append(option);
+    }
+    if (sims.some(s => s.sim === previous)) select.value = previous;
+    selectSIM();
+    refreshNotifications().catch(() => {});
+  } catch (err) {
+    if (version === listVersion) showError(err.message === "unauthorized" ? "未授权，请填写 Token 或刷新页面进行 Basic 认证" : err.message);
+  }
+}
+
+function selectSIM() {
+  audioStop();
+  if (view) {
+    for (const request of view.reads.values()) request.abort();
+    view.draft.peer = $("peer").value;
+    view.draft.to = $("smsTo").value;
+    view.draft.text = $("smsText").value;
+  }
+  const id = $("sim").value;
+  const draft = drafts.get(id) || { to: "", text: "", peer: "", busy: false, result: "" };
+  view = id ? { id, draft, reads: new Map(), testing: false, callState: "" } : null;
+  if (id) drafts.set(id, draft);
+  for (const name of ["phase", "status", "callinfo", "egress", "egressMsg", "smsList", "callList"]) $(name).replaceChildren();
+  for (const name of ["dial", "answer", "reject", "hangup", "egressTest"]) $(name).disabled = true;
+  for (const name of ["start", "stop", "audio", "peer"]) $(name).disabled = !view;
+  for (const button of $("pad").children) button.disabled = true;
+  $("peer").value = draft.peer;
+  renderDraft(draft);
+  showError("");
+  if (view) {
+    refreshStatus();
+    refreshSMS();
+    refreshCalls();
+  }
 }
 
 const recoveryStates = { "": "正常", waiting: "等待重启", waiting_device: "等待设备/读卡器", gave_up: "已放弃（请手动启动）", config_error: "配置错误（不自动重试）" };
@@ -179,9 +246,8 @@ function healthRows(h) {
   ];
 }
 
-let lastCallState = "";
-async function refreshStatus() {
-  const s = await api(q("/api/status"));
+const refreshStatus = (poll) => readSIM("/api/status", renderStatus, poll);
+function renderStatus(s) {
   $("phase").textContent = "phase: " + s.phase;
   kv($("status"), [
     ["phase", s.phase], ["运行中", !!s.running], ["已注册", !!s.registered], ["可收发短信", !!s.messaging_ready],
@@ -202,20 +268,26 @@ async function refreshStatus() {
   $("answer").disabled = state !== "incoming";
   $("reject").disabled = state !== "incoming";
   $("hangup").disabled = !live;
-  if (state !== lastCallState) { lastCallState = state; refreshCalls().catch(() => {}); }
+  for (const button of $("pad").children) button.disabled = state !== "active";
+  if (state !== view.callState) {
+    if (view.callState) refreshCalls();
+    view.callState = state;
+  }
 }
 
 const egressStates = { idle: "未启动", starting: "启动中", up: "正常", down: "异常", error: "不可用（已阻断）", unchecked: "未检测" };
 function renderEgress(s) {
   const e = s.egress;
   if (!e) { kv($("egress"), [["出口", "直连（未配置代理）"]]); $("egressTest").disabled = true; return; }
-  $("egressTest").disabled = false;
+  $("egressTest").disabled = view.testing;
   const last = e.last_check || null;
   let check = "";
   if (last) check = fmtTime(last.at) + " · " + (last.ok ? "通过" : "失败");
   kv($("egress"), [
     ["代理", e.proxy + (e.kind ? "（" + e.kind + "）" : "")], ["节点", e.node || (e.node_select && e.node_select !== "auto" ? e.node_select : "")],
-    ["选择", e.node_select], ["协议", e.protocol], ["国家/地区", e.country], ["方式", e.mode],
+    ["选择", e.node_select], ["协议", e.protocol], ["配置地区", e.country], ["方式", e.mode],
+    ["出口地区检测", e.country_check ? (last?.observed_country || "未确认") : "未启用"],
+    ["IKE 隧道", s.health?.ike_sa_up ? "已建立" : "未确认"], ["IMS 注册", !!s.registered],
     ["本地端口", e.local_port || ""], ["SOCKS 地址", e.socks_addr], ["状态", egressStates[e.state] || e.state],
     ["已阻断启动", s.egress_blocked === undefined ? "" : !!s.egress_blocked],
     ["上次检测", check], ["延迟", last && last.ok ? last.latency_ms + " ms" : ""], ["重启次数", e.restarts],
@@ -224,20 +296,30 @@ function renderEgress(s) {
   ]);
 }
 $("egressTest").onclick = async () => {
+  const current = view;
+  if (!current || current.testing) return;
+  current.testing = true;
   $("egressTest").disabled = true; $("egressMsg").textContent = "检测中…";
   try {
-    const e = await api(q("/api/egress/test"), { method: "POST" });
+    const e = await api(q("/api/egress/test", current), { method: "POST" });
+    if (view !== current) return;
     const last = e.last_check || {};
-    $("egressMsg").textContent = last.ok ? "UDP 正常，" + last.latency_ms + " ms" : "失败：" + (e.error || last.error || "未知");
+    $("egressMsg").textContent = last.ok && e.state === "up"
+      ? "UDP 探测通过，" + last.latency_ms + " ms。通话状态请看 IKE 和 IMS。"
+      : "检测失败，" + (e.error || last.error || "未知原因");
     showError("");
-  } catch (err) { $("egressMsg").textContent = "失败：" + err.message; }
-  $("egressTest").disabled = false; refreshStatus().catch(() => {});
+  } catch (err) {
+    if (view === current) $("egressMsg").textContent = "检测失败，" + err.message;
+  } finally {
+    current.testing = false;
+    if (view === current) { $("egressTest").disabled = false; refreshStatus(); }
+  }
 };
 
 function fmtTime(iso) { if (!iso) return ""; const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(); }
 
-async function refreshSMS() {
-  const list = await api(q("/api/sms"));
+const refreshSMS = (poll) => readSIM("/api/sms", renderSMS, poll);
+function renderSMS(list) {
   const box = $("smsList"); box.replaceChildren();
   for (const m of list) {
     const item = document.createElement("div"); item.className = "item";
@@ -248,8 +330,8 @@ async function refreshSMS() {
   }
 }
 
-async function refreshCalls() {
-  const list = await api(q("/api/calls"));
+const refreshCalls = () => readSIM("/api/calls", renderCalls);
+function renderCalls(list) {
   const body = $("callList"); body.replaceChildren();
   for (const c of list) {
     const tr = document.createElement("tr");
@@ -286,91 +368,248 @@ async function retryNotification(body) {
 }
 $("notifyRetryAll").onclick = () => retryNotification({ all: true });
 
-async function call(action, extra = {}) {
-  try { await api(q("/api/call"), { method: "POST", body: JSON.stringify(Object.assign({ action }, extra)) }); showError(""); refreshStatus(); }
-  catch (e) { showError(action + "：" + e.message); }
-}
-$("dial").onclick = () => call("dial", { peer: $("peer").value.trim() });
-$("answer").onclick = () => call("answer");
-$("reject").onclick = () => call("reject");
-$("hangup").onclick = () => call("hangup");
-for (const d of "123A456B789C*0#D") {
-  const b = document.createElement("button"); b.textContent = d; b.onclick = () => call("dtmf", { digit: d }); $("pad").append(b);
-}
-$("start").onclick = async () => { try { await api(q("/api/start"), { method: "POST" }); showError(""); } catch (e) { showError(e.message); } refreshStatus(); };
-$("stop").onclick = async () => { try { await api(q("/api/stop"), { method: "POST" }); showError(""); } catch (e) { showError(e.message); } refreshStatus(); };
-$("smsSend").onclick = async () => {
+async function command(path, body) {
+  const current = view;
+  if (!current) return;
   try {
-    await api(q("/api/sms"), { method: "POST", body: JSON.stringify({ to: $("smsTo").value.trim(), text: $("smsText").value }) });
-    $("smsText").value = ""; showError(""); refreshSMS();
-  } catch (e) { showError("发送失败：" + e.message); }
-};
-$("sim").onchange = () => refreshAll();
+    await api(q("/api/" + path, current), { method: "POST", body: JSON.stringify(body) });
+    if (view === current) { showError(""); refreshStatus(); }
+  } catch (e) {
+    if (view === current) showError(e.message);
+  }
+}
+$("dial").onclick = () => command("call", { action: "dial", peer: $("peer").value.trim() });
+for (const action of ["answer", "reject", "hangup"]) {
+  $(action).onclick = () => command("call", { action });
+}
+for (const d of "123A456B789C*0#D") {
+  const b = document.createElement("button");
+  b.textContent = d;
+  b.onclick = () => command("call", { action: "dtmf", digit: d });
+  $("pad").append(b);
+}
+$("start").onclick = () => command("start");
+$("stop").onclick = () => command("stop");
+
+function renderDraft(draft) {
+  $("smsTo").value = draft.to;
+  $("smsText").value = draft.text;
+  for (const name of ["smsSend", "smsTo", "smsText"]) $(name).disabled = !view || draft.busy;
+  $("smsSend").textContent = draft.busy ? "提交中…" : draft.key ? "用原请求重试" : "发送";
+  $("smsNew").hidden = !draft.key || draft.busy;
+  $("smsResult").textContent = draft.result;
+}
+
+function updateDraft() {
+  if (!view) return;
+  const draft = view.draft;
+  draft.to = $("smsTo").value;
+  draft.text = $("smsText").value;
+  const same = draft.attempt && draft.attempt.to === draft.to.trim() && draft.attempt.text === draft.text;
+  draft.key = same ? draft.attempt.key : "";
+  draft.result = same ? draft.attempt.result : "";
+  renderDraft(draft);
+}
+$("smsTo").oninput = $("smsText").oninput = updateDraft;
+
+async function sendSMS(asNew) {
+  const current = view;
+  if (!current || current.draft.busy) return;
+  updateDraft();
+  const draft = current.draft;
+  const to = draft.to.trim(), text = draft.text;
+  if (!to || !text.trim()) { showError("请填写收件人和短信内容"); return; }
+  if (asNew && !confirm("上一次可能已提交，请先核对发送记录。确定要用新请求再次发送吗？")) return;
+  if (asNew || !draft.key) {
+    draft.key = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+  }
+  draft.busy = true;
+  draft.result = "";
+  renderDraft(draft);
+  showError("");
+  try {
+    const out = await api(q("/api/sms", current), {
+      method: "POST", headers: { "Idempotency-Key": draft.key }, body: JSON.stringify({ to, text }),
+    });
+    if (!out?.message_id) throw new Error("未收到提交凭据");
+    draft.text = draft.key = "";
+    draft.attempt = null;
+    draft.result = "已提交，最终送达情况以运营商为准";
+  } catch (err) {
+    draft.result = "未确认提交结果，请先核对发送记录。" + err.message;
+    draft.attempt = { to, text, key: draft.key, result: draft.result };
+  } finally {
+    draft.busy = false;
+    if (view?.draft === draft) { renderDraft(draft); refreshSMS(); }
+  }
+}
+$("smsSend").onclick = () => sendSMS(false);
+$("smsNew").onclick = () => sendSMS(true);
+$("sim").onchange = selectSIM;
 
 // ---- call audio: 8 kHz mono s16le, 320-byte (20 ms) frames over WebSocket ----
 let audio = null;
-async function audioStart() {
-  const ctx = new AudioContext({ sampleRate: 8000 });
-  const proto = location.protocol === "https:" ? "wss://" : "ws://";
-  const socket = new WebSocket(proto + location.host + q("/api/audio") + (token ? "&token=" + encodeURIComponent(token) : ""));
-  socket.binaryType = "arraybuffer";
-  const state = { ctx, socket, playAt: 0, stream: null, node: null };
-  socket.onmessage = (event) => {
-    if (!(event.data instanceof ArrayBuffer)) return;
-    const view = new DataView(event.data); const n = view.byteLength >> 1;
-    const buffer = ctx.createBuffer(1, n, 8000); const channel = buffer.getChannelData(0);
-    for (let i = 0; i < n; i++) channel[i] = view.getInt16(i * 2, true) / 32768;
-    const source = ctx.createBufferSource(); source.buffer = buffer; source.connect(ctx.destination);
-    const now = ctx.currentTime;
-    if (state.playAt < now + 0.02 || state.playAt > now + 0.4) state.playAt = now + 0.06; // jitter buffer ~60 ms
-    source.start(state.playAt); state.playAt += buffer.duration;
-  };
-  socket.onclose = () => audioStop("已断开");
-  socket.onopen = () => { $("audiostate").textContent = "已连接"; };
-  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-    try {
-      state.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-      const input = ctx.createMediaStreamSource(state.stream);
-      const node = ctx.createScriptProcessor(1024, 1, 1);
-      let pending = new Float32Array(0);
-      node.onaudioprocess = (event) => {
-        const data = event.inputBuffer.getChannelData(0);
-        const joined = new Float32Array(pending.length + data.length); joined.set(pending); joined.set(data, pending.length);
-        let offset = 0;
-        while (joined.length - offset >= 160) {
-          const frame = new ArrayBuffer(320); const view = new DataView(frame);
-          for (let i = 0; i < 160; i++) { const s = Math.max(-1, Math.min(1, joined[offset + i])); view.setInt16(i * 2, s < 0 ? s * 32768 : s * 32767, true); }
-          if (socket.readyState === WebSocket.OPEN) socket.send(frame);
-          offset += 160;
-        }
-        pending = joined.slice(offset);
-        event.outputBuffer.getChannelData(0).fill(0);
-      };
-      input.connect(node); node.connect(ctx.destination); state.node = node;
-    } catch (e) { $("audiostate").textContent = "仅收听（麦克风不可用：" + e.message + "）"; }
-  } else {
-    $("audiostate").textContent = "仅收听（非安全上下文无法使用麦克风）";
+const frameBytes = 320;
+const frameMs = 20;
+const maxFrames = 5;
+
+function capture(state, samples, at) {
+  if (audio !== state || state.socket.readyState !== WebSocket.OPEN) return;
+  if (state.ctx.currentTime - at > 0.12) {
+    state.offset = 0;
+    return;
   }
-  audio = state; $("audio").textContent = "🔇 断开音频";
+  for (const sample of samples) {
+    const x = Math.max(-1, Math.min(1, sample));
+    state.frame.setInt16(state.offset, x < 0 ? x * 32768 : x * 32767, true);
+    state.offset += 2;
+    if (state.offset === frameBytes) {
+      if (state.queue.length >= maxFrames) state.queue.shift();
+      state.queue.push({ data: state.frame.buffer, at });
+      state.frame = new DataView(new ArrayBuffer(frameBytes));
+      state.offset = 0;
+    }
+  }
 }
+
+function sendFrame(state) {
+  const { ctx, socket, queue } = state;
+  if (state !== audio || socket.readyState !== WebSocket.OPEN) return;
+  while (queue.length && ctx.currentTime - queue[0].at > 0.12) queue.shift();
+  if (!queue.length) return;
+  // Never replay a backlog as a burst after a slow socket or UI stall.
+  if (socket.bufferedAmount >= frameBytes * maxFrames) { queue.length = 0; return; }
+  const now = performance.now();
+  if (now - state.lastSend < 15) return;
+  state.lastSend = now;
+  socket.send(queue.shift().data);
+}
+
+function playFrame(state, data) {
+  if (audio !== state || !(data instanceof ArrayBuffer) || data.byteLength !== frameBytes) return;
+  const { ctx } = state;
+  const now = ctx.currentTime;
+  if (state.lastArrival !== null) {
+    const jitter = Math.min(0.1, Math.abs(now - state.lastArrival - 0.02));
+    state.jitter += (jitter - state.jitter) / 16;
+  }
+  state.lastArrival = now;
+  if (state.playAt > now + 0.2) return;
+  if (state.playAt < now + 0.005) state.playAt = now + Math.min(0.12, 0.04 + 3 * state.jitter);
+  const samples = new DataView(data);
+  const buffer = ctx.createBuffer(1, frameBytes / 2, 8000);
+  const channel = buffer.getChannelData(0);
+  for (let i = 0; i < channel.length; i++) channel[i] = samples.getInt16(i * 2, true) / 32768;
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  source.start(state.playAt);
+  state.playAt += buffer.duration;
+}
+
+function releaseMic(stream) {
+  if (stream) for (const track of stream.getTracks()) track.stop();
+}
+
+async function startMic(state) {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("请使用 HTTPS 或 localhost");
+  const { ctx } = state;
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  // Permission dialogs can outlive both the WebSocket and the selected SIM.
+  if (audio !== state) { releaseMic(stream); return; }
+  state.stream = stream;
+  state.input = ctx.createMediaStreamSource(stream);
+  if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+    try {
+      await ctx.audioWorklet.addModule("/pcm-capture.js");
+      if (audio !== state) return;
+      state.node = new AudioWorkletNode(ctx, "vowifid-pcm");
+      state.node.port.onmessage = ({ data }) => capture(state, data.samples, data.at);
+    } catch (_) {
+      if (audio !== state) return;
+    }
+  }
+  if (!state.node) {
+    // Older browsers use a small capture buffer and the same paced sender.
+    state.node = ctx.createScriptProcessor(256, 1, 1);
+    state.node.onaudioprocess = (event) => {
+      capture(state, event.inputBuffer.getChannelData(0), ctx.currentTime);
+      event.outputBuffer.getChannelData(0).fill(0);
+    };
+  }
+  state.input.connect(state.node);
+  state.node.connect(ctx.destination);
+  state.sender = setInterval(() => sendFrame(state), frameMs);
+}
+
+async function audioStart() {
+  if (!view || audio) return;
+  const ctx = new AudioContext({ sampleRate: 8000, latencyHint: "interactive" });
+  const proto = location.protocol === "https:" ? "wss://" : "ws://";
+  const state = {
+    ctx, playAt: 0, lastArrival: null, jitter: 0, lastSend: -Infinity,
+    frame: new DataView(new ArrayBuffer(frameBytes)), offset: 0, queue: [],
+  };
+  audio = state;
+  $("audio").textContent = "🔇 断开音频";
+  $("audiostate").textContent = "连接中…";
+  try {
+    const socket = new WebSocket(proto + location.host + q("/api/audio", view) + (token ? "&token=" + encodeURIComponent(token) : ""));
+    state.socket = socket;
+    socket.binaryType = "arraybuffer";
+    socket.onmessage = (event) => playFrame(state, event.data);
+    socket.onclose = () => { if (audio === state) audioStop("已断开"); };
+    socket.onopen = () => {
+      if (audio !== state) return;
+      if (!state.listenOnly) $("audiostate").textContent = "已连接";
+      // Empty binary messages keep receive-only sessions alive without PCM.
+      state.heartbeat = setInterval(() => {
+        if (audio === state && socket.readyState === WebSocket.OPEN && !socket.bufferedAmount) socket.send(new ArrayBuffer(0));
+      }, 20000);
+    };
+    await ctx.resume();
+  } catch (err) {
+    if (audio === state) audioStop("连接失败，" + err.message);
+    return;
+  }
+  if (audio !== state) return;
+  try {
+    await startMic(state);
+  } catch (err) {
+    if (audio !== state) return;
+    releaseMic(state.stream);
+    state.listenOnly = true;
+    $("audiostate").textContent = "仅收听，" + err.message;
+  }
+}
+
 function audioStop(text) {
   if (!audio) return;
-  const a = audio; audio = null;
-  try { a.socket.close(); } catch (_) {}
-  if (a.node) a.node.disconnect();
-  if (a.stream) a.stream.getTracks().forEach((t) => t.stop());
-  a.ctx.close();
-  $("audio").textContent = "🎧 连接音频"; $("audiostate").textContent = text || "未连接";
+  const a = audio;
+  audio = null;
+  clearInterval(a.sender);
+  clearInterval(a.heartbeat);
+  a.queue.length = 0;
+  a.socket?.close();
+  a.input?.disconnect();
+  a.node?.disconnect();
+  if (a.node?.port) a.node.port.close();
+  releaseMic(a.stream);
+  a.ctx.close().catch(() => {});
+  $("audio").textContent = "🎧 连接音频";
+  $("audiostate").textContent = text || "未连接";
 }
-$("audio").onclick = () => { if (audio) audioStop(); else audioStart().catch((e) => showError("音频：" + e.message)); };
+$("audio").onclick = () => { if (audio) audioStop(); else audioStart().catch((e) => showError("音频连接失败，" + e.message)); };
+window.addEventListener("pagehide", () => audioStop());
 
-async function refreshAll() {
-  try { await loadSIMs(); await Promise.all([refreshStatus(), refreshSMS(), refreshCalls(), refreshNotifications()]); showError(""); }
-  catch (e) { showError(e.message === "unauthorized" ? "未授权：请填写 Token 或刷新页面进行 Basic 认证" : e.message); }
-}
-refreshAll();
-setInterval(() => { refreshStatus().catch(() => {}); }, 1000);
-setInterval(() => { refreshSMS().catch(() => {}); refreshNotifications().catch(() => {}); }, 5000);
+loadSIMs();
+setInterval(() => refreshStatus(true), 1000);
+setInterval(() => {
+  refreshSMS(true);
+  refreshNotifications().catch(() => {});
+}, 5000);
 </script>
 </body>
 </html>

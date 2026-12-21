@@ -149,6 +149,28 @@ sims:
 `hysteria2://` / `hy2://`（salamander 混淆，不支持端口跳跃与 pinSHA256）、`tuic://`（v5，uuid:password）。
 **未知参数或不支持的取值会直接报错**，而不是被悄悄忽略。`vowifid -check` 会解析全部单链接。
 
+### 出口检测与地区校验
+
+只设置 `country` 时，面板把它标为配置地区，沿用旧版的选点规则。若需要按实际检测结果筛选，给该 SIM 增加
+`country_url`，将下面的示例地址替换为你信任的 HTTPS 服务。服务要按请求来源 IP 返回两位国家或地区代码，例如 `HK`。
+
+```yaml
+egress:
+  proxy: hk-sub
+  node: auto
+  country: HK
+  country_url: https://geo.example.com/country
+```
+
+这段配置写在 `sims` 的对应条目下。检测通过该候选节点的 SOCKS5 出口发起 HTTPS GET，服务会看到出口 IP。
+程序拒绝重定向，要求 HTTP 200 且响应正文去除首尾空白后为两位英文字母。校验和 UDP 探测并行，共用超时。
+地区不匹配、服务不可用或响应无效均算检测失败。启动时跳过失败节点，固定节点不替换。
+运行时按原有的连续失败阈值处理。状态里 `country_check` 表示已启用，`last_check.observed_country` 记录本次返回的地区。
+
+IP 地区归属取决于所选服务，HTTPS 和 UDP 也可能走不同出口。DNS 或 STUN 能收到应答只说明相应 UDP 探测通过。
+请另看面板的 IKE 隧道和 IMS 注册状态判断实际 VoWiFi 连接。运行中点击「测试出口」只检测当前代理，不重建进程、不改端口，
+也不计入自动切换的连续失败次数。尚未运行时可以拉起代理做检测。
+
 ### 工作方式
 
 - 每张 SIM 在 `data_dir/egress/<sim>/` 下生成私有（目录 0700，文件 0600）的 `sing-box.json`：
@@ -157,7 +179,7 @@ sims:
   ePDG 域名放在 SOCKS5 请求里由远端解析。
 - 配置了 `egress.xray` 时，REALITY 与 XHTTP 节点由 Xray-core 承载：先起 `xray run -config xray.json`（本地 SOCKS 入站），
   sing-box 的出站改成指向这个本地端口的 socks（sing-box → Xray → 节点）。未配置 xray 时 REALITY 用 sing-box 自带实现，XHTTP 报错。
-- 健康检查：通过 SOCKS5 UDP ASSOCIATE 同时发一个 DNS A 查询和一个 STUN Binding 请求，任一收到匹配的应答即为健康
+- 通过 SOCKS5 UDP ASSOCIATE 同时发一个 DNS A 查询和一个 STUN Binding 请求，任一收到匹配的应答即通过 UDP 检测
   （有的出口屏蔽 53 端口或 STUN，但 IKE 照常可用）。启动前检查一次，之后每 `check_interval` 检查一次。
 - `node: auto`（默认）按顺序逐个尝试，用第一个健康的节点；全部不健康则 SIM 不启动，状态里给出原因。
   运行中连续 `fail_threshold` 次失败会停止 SIM，并在之后的检查中重新选节点，恢复后自动重新启动该 SIM。
@@ -216,7 +238,23 @@ vowifid 只生成 JSON 配置文件，并把它们作为独立的外部程序启
 - 确实要明文 HTTP（例如前面已有 Nginx/Caddy 反代终结 TLS）设 `web.tls: off`。
 
 **浏览器只有在 HTTPS 或 localhost 下才允许使用麦克风**，默认 HTTPS 后远程也能用麦克风（需先信任证书）。
-同一时间只允许一个音频客户端。
+每张 SIM 同一时间只允许一个音频客户端。切卡会断开原卡音频、释放麦克风、取消旧页面读取，通话本身不会自动挂断。
+切换后如需使用新卡音频，请重新连接。优先通过 AudioWorklet 采集，兼容模式使用 256 采样点的缓冲区。
+浏览器以每 20 ms 一帧为目标发送音频，最多缓存 5 帧，网络拥塞时丢弃积压，实际时序受浏览器调度影响。
+
+### 短信提交防重
+
+面板会在提交时禁用发送按钮。切卡后按 SIM 分别保留草稿和待确认请求，刷新页面或关闭标签页会清除这些内存数据。
+未收到明确结果时请先核对发送记录。「用原请求重试」复用同一请求键，「作为新短信发送」经确认后使用新键，可能再次收费。
+面板显示「已提交」代表请求已被接受，最终送达情况以运营商为准。
+
+API 客户端可在 `POST /api/sms?sim=ID` 附带 `Idempotency-Key` 请求头。每次有意发送一条新短信时生成唯一随机键，
+网络超时后重试同一条时复用原键。键长 1 到 128 个字符，可用英文字母、数字和 `._:-`。旧客户端不带该头仍可发送，但不享受此防重保护。
+
+- 同一 SIM、键、收件人和内容已有成功回执时返回原结果，响应头包含 `Idempotency-Replayed: true`。
+- 同键更换收件人或内容、正在提交、服务重启后仍无法确认结果时返回 HTTP 409。遇到发送错误时保留占用记录，避免自动重发。
+- SQLite 在调用 IMS 前写入 `sms_submissions`，记录按 SIM 隔离，保留至数据库被清理。表内只保存请求键、内容与收件人的联合摘要、时间和回执。
+  升级时自动建表并为短信和通话历史建立分卡索引。更换数据库或回滚到旧备份后，缺失的请求记录无法防重。
 
 ## 无人值守恢复
 
@@ -573,6 +611,9 @@ backup: {interval: 24h, keep: 7}   # disabled: true 关闭
 - 来电对话记录本地/远端 tag、URI、Contact 与 Record-Route，修复我方在来电中挂断时 BYE 无法匹配对话的问题；2xx 带 Contact。
 
 ## 测试
+
+安装 Node.js 18 或更高版本时，`go test ./internal/web` 还会执行离线面板测试。也可在仓库根目录单独运行
+`node --test internal/web/panel_test.mjs`，无需安装 npm 包或接入 SIM。
 
 ```sh
 CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...

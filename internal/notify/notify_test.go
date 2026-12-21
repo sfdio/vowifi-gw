@@ -139,7 +139,16 @@ func TestRetriesWithBackoffUntilDelivered(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "delivery after 3 failures", func() bool { return len(sink.delivered()) == 1 })
-	items, _ := n.List(context.Background(), "", 0)
+	// The sink records the body before returning its HTTP response. Only
+	// then can the worker commit the result of that fourth attempt.
+	waitFor(t, "delivery receipt committed", func() bool {
+		items, err := n.List(context.Background(), StatusSent, 0)
+		return err == nil && len(items) == 1
+	})
+	items, err := n.List(context.Background(), "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(items) != 1 || items[0].Status != StatusSent || items[0].Attempts != 4 || items[0].LastError != "" {
 		t.Fatalf("outbox %+v", items)
 	}
