@@ -24,6 +24,7 @@ import (
 
 	"github.com/sfdio/vowifi-gw/internal/config"
 	"github.com/sfdio/vowifi-gw/internal/notify"
+	"github.com/sfdio/vowifi-gw/internal/sms"
 	"github.com/sfdio/vowifi-gw/internal/store"
 )
 
@@ -42,8 +43,8 @@ type SIM interface {
 	SendSMS(ctx context.Context, to, text string) (json.RawMessage, error)
 	TestEgress(ctx context.Context) (json.RawMessage, error)
 	AcquireAudio() (func(), bool)
-	ReadPCM() []byte
-	WritePCM([]byte) error
+	ReadCallPCM(epoch int64) ([]byte, error)
+	WriteCallPCM(epoch int64, pcm []byte) error
 }
 
 // Notifications is the notification outbox as the API sees it.
@@ -339,6 +340,17 @@ func (s *Server) handleSendSMS(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	out, err := sim.SendSMS(ctx, to, body.Text)
 	if err != nil {
+		if sms.IsNotSubmitted(err) {
+			if key != "" {
+				if saveErr := s.store.AllowSMSRetry(ctx, id, key); saveErr != nil {
+					s.log.Warn("could not mark SMS as retryable", "sim", id, "error", saveErr)
+					writeError(w, http.StatusServiceUnavailable, errors.New("could not save SMS retry status"))
+					return
+				}
+			}
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "submitted": false, "retryable": true})
+			return
+		}
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
@@ -397,6 +409,14 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, err)
 		return
 	}
+	var epoch int64
+	if values, present := r.URL.Query()["epoch"]; present {
+		epoch, err = strconv.ParseInt(values[0], 10, 64)
+		if len(values) != 1 || err != nil || epoch <= 0 {
+			writeError(w, http.StatusBadRequest, errors.New("invalid audio epoch"))
+			return
+		}
+	}
 	release, ok := sim.AcquireAudio()
 	if !ok {
 		writeError(w, http.StatusConflict, errors.New("audio is in use by another client"))
@@ -413,15 +433,19 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	go func() { // downlink: core -> browser
+		defer conn.Close() // unblock an idle reader on hangup, including listen-only clients
 		defer cancel()
 		for ctx.Err() == nil {
-			frame := sim.ReadPCM()
+			frame, err := sim.ReadCallPCM(epoch)
+			if err != nil || ctx.Err() != nil {
+				return
+			}
 			if frame == nil {
 				continue
 			}
 			out.mu.Lock()
 			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			err := wsutil.WriteServerMessage(conn, ws.OpBinary, frame)
+			err = wsutil.WriteServerMessage(conn, ws.OpBinary, frame)
 			out.mu.Unlock()
 			if err != nil {
 				return
@@ -453,8 +477,11 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 		}
 		pending = append(pending, data...)
 		for len(pending) >= PCMFrameBytes {
-			// Errors (no active call yet) are expected; keep the socket.
-			_ = sim.WritePCM(append([]byte(nil), pending[:PCMFrameBytes]...))
+			// Legacy clients may pre-connect without a call. Bound clients
+			// must disconnect as soon as their call becomes invalid.
+			if err := sim.WriteCallPCM(epoch, append([]byte(nil), pending[:PCMFrameBytes]...)); err != nil && epoch != 0 {
+				return
+			}
 			pending = pending[PCMFrameBytes:]
 		}
 	}

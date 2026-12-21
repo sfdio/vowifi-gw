@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/sfdio/vowifi-gw/internal/config"
+	"github.com/sfdio/vowifi-gw/internal/sms"
 	"github.com/sfdio/vowifi-gw/internal/store"
 )
 
@@ -27,7 +28,40 @@ func (s *submissionSIM) SendSMS(ctx context.Context, to, text string) (json.RawM
 	if text == "timeout" {
 		return nil, errors.New("timeout")
 	}
+	if text == "offline" && s.attempts.Load() == 1 {
+		return nil, sms.NotSubmitted(errors.New("IMS is not ready"))
+	}
 	return s.fakeSIM.SendSMS(ctx, to, text)
+}
+
+func TestSubmissionRetryAfterIMSRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "submissions.db")
+	sim := &submissionSIM{}
+	send := func(text string) *httptest.ResponseRecorder {
+		st, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		h := New(config.Web{}, map[string]SIM{"a": sim}, []string{"a"}, st, slog.Default())
+		req := httptest.NewRequest("POST", "/api/sms?sim=a", strings.NewReader(`{"to":"123","text":"`+text+`"}`))
+		req.Header.Set("Idempotency-Key", "retry")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	if w := send("offline"); w.Code != 502 || !strings.Contains(w.Body.String(), `"submitted":false`) || !strings.Contains(w.Body.String(), `"retryable":true`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := send("different"); w.Code != 409 {
+		t.Fatal("changed payload was allowed", w.Code)
+	}
+	if w := send("offline"); w.Code != 200 || w.Header().Get("Idempotency-Replayed") != "" {
+		t.Fatal("retry was not sent", w.Code, w.Body.String())
+	}
+	if w := send("offline"); w.Code != 200 || w.Header().Get("Idempotency-Replayed") != "true" || sim.attempts.Load() != 2 {
+		t.Fatal("replay dispatched another SMS", w.Code)
+	}
 }
 
 func TestSubmissionReplayAfterRestart(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
 	"github.com/sfdio/vowifi-gw/core/internal/vowifi/policy"
 	"github.com/sfdio/vowifi-gw/core/internal/vowifi/voiceclient"
+	"github.com/sfdio/vowifi-gw/internal/sms"
 )
 
 // Service is the RE-recovered imscore IMS messaging surface.
@@ -277,7 +278,7 @@ func Dial(ctx context.Context, cfg Config) (*Service, error) {
 func (s *Service) SendSMS(ctx context.Context, peer, content string, parts []messaging.SMSPart) (messaging.SendOutcome, error) {
 	op, release, ok := s.acquireOperation(true)
 	if !ok {
-		return messaging.SendOutcome{}, fmt.Errorf("IMS service not ready")
+		return messaging.SendOutcome{}, sms.NotSubmitted(fmt.Errorf("IMS service not ready"))
 	}
 	defer release()
 	operationCtx, cancel := op.context(ctx)

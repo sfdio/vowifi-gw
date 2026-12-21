@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS sms_submissions (
   fingerprint BLOB NOT NULL,
   created_at INTEGER NOT NULL,
   response TEXT,
+  retryable INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (sim, request_key)
 ) WITHOUT ROWID;
 `
@@ -100,6 +101,10 @@ func Open(path string) (*Store, error) {
 	if err := migrateConcat(context.Background(), db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: migrate sms_parts: %w", err)
+	}
+	if err := migrateSubmissions(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: migrate sms_submissions: %w", err)
 	}
 	// Messages are private: keep the database owner-only.
 	for _, suffix := range []string{"", "-wal", "-shm"} {

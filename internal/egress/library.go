@@ -64,7 +64,9 @@ func ParseSubscription(body []byte) (nodes []*Node, skipped []string, err error)
 type libEntry struct {
 	cfg       config.Proxy
 	nodes     []*Node
-	fetched   time.Time // zero: never fetched in this process
+	fetched   time.Time // last successful download in this process
+	retryAt   time.Time
+	backoff   time.Duration
 	lastError string
 	fetching  sync.Mutex
 }
@@ -135,9 +137,15 @@ func (l *Library) Nodes(ctx context.Context, name string) ([]*Node, error) {
 	}
 	entry.fetching.Lock()
 	defer entry.fetching.Unlock()
-	if entry.fetched.IsZero() || l.now().Sub(entry.fetched) >= entry.cfg.Refresh {
+	now := l.now()
+	if !entry.retryAt.IsZero() && now.Before(entry.retryAt) {
+		if len(entry.nodes) == 0 {
+			return nil, fmt.Errorf("subscription %s: %s", name, entry.lastError)
+		}
+		return entry.nodes, nil
+	}
+	if !entry.retryAt.IsZero() || entry.fetched.IsZero() || now.Sub(entry.fetched) >= entry.cfg.Refresh {
 		if err := l.refresh(ctx, entry); err != nil {
-			entry.lastError = err.Error()
 			if len(entry.nodes) == 0 {
 				return nil, fmt.Errorf("subscription %s: %w", name, err)
 			}
@@ -164,9 +172,22 @@ func (l *Library) Refresh(ctx context.Context, name string) error {
 }
 
 func (l *Library) refresh(ctx context.Context, entry *libEntry) error {
-	// Record the attempt even when it fails, so a dead subscription server
-	// is retried on the refresh interval rather than on every call.
+	// All SIMs sharing this entry share one retry schedule. A failed download
+	// must neither advance the success timestamp nor erase cached nodes.
+	if err := l.download(ctx, entry); err != nil {
+		entry.lastError = err.Error()
+		entry.backoff = min(5*time.Minute, max(30*time.Second, 2*entry.backoff))
+		entry.retryAt = l.now().Add(entry.backoff)
+		return err
+	}
 	entry.fetched = l.now()
+	entry.lastError = ""
+	entry.retryAt = time.Time{}
+	entry.backoff = 0
+	return nil
+}
+
+func (l *Library) download(ctx context.Context, entry *libEntry) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.cfg.URL, nil)
 	if err != nil {
 		return errors.New("invalid subscription URL")
@@ -196,7 +217,6 @@ func (l *Library) refresh(ctx context.Context, entry *libEntry) error {
 		l.log.Warn("subscription lines skipped", "proxy", entry.cfg.Name, "count", len(skipped), "first", skipped[0])
 	}
 	entry.nodes = nodes
-	entry.lastError = ""
 	if err := writePrivate(l.cachePath(entry.cfg.Name), body); err != nil {
 		l.log.Warn("subscription cache not written", "proxy", entry.cfg.Name, "error", err)
 	}
@@ -216,6 +236,7 @@ func redactURLError(err error) string {
 // SubscriptionInfo describes a subscription's refresh state for the status API.
 type SubscriptionInfo struct {
 	FetchedAt *time.Time `json:"fetched_at,omitempty"`
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
 	Error     string     `json:"error,omitempty"`
 	Nodes     int        `json:"nodes"`
 }
@@ -236,6 +257,10 @@ func (l *Library) Info(name string) *SubscriptionInfo {
 	if !entry.fetched.IsZero() {
 		at := entry.fetched.UTC()
 		info.FetchedAt = &at
+	}
+	if !entry.retryAt.IsZero() {
+		at := entry.retryAt.UTC()
+		info.RetryAt = &at
 	}
 	return info
 }

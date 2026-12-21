@@ -29,8 +29,8 @@ type Engine interface {
 	Stop() error
 	Status() string
 	Command(requestJSON string) (string, error)
-	WritePCM(pcm []byte) error
-	ReadPCM() []byte
+	WriteCallPCM(epoch int64, pcm []byte) error
+	ReadCallPCM(epoch int64) ([]byte, error)
 }
 
 // EngineFactory builds an engine bound to host.
@@ -875,8 +875,13 @@ func (s *Session) AcquireAudio() (release func(), ok bool) {
 	return func() { s.audioBusy.Store(false) }, true
 }
 
-func (s *Session) ReadPCM() []byte           { return s.engine.ReadPCM() }
-func (s *Session) WritePCM(pcm []byte) error { return s.engine.WritePCM(pcm) }
+func (s *Session) ReadCallPCM(epoch int64) ([]byte, error) {
+	return s.engine.ReadCallPCM(epoch)
+}
+
+func (s *Session) WriteCallPCM(epoch int64, pcm []byte) error {
+	return s.engine.WriteCallPCM(epoch, pcm)
+}
 
 // AutoStart reports whether the SIM starts at daemon boot.
 func (s *Session) AutoStart() bool { return s.cfg.AutoStartEnabled() }

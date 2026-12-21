@@ -80,8 +80,12 @@ func (e *cardEngine) Status() string {
 	return string(raw)
 }
 func (e *cardEngine) Command(string) (string, error) { return "{}", nil }
-func (e *cardEngine) WritePCM([]byte) error          { return nil }
-func (e *cardEngine) ReadPCM() []byte                { return nil }
+func (e *cardEngine) WriteCallPCM(int64, []byte) error {
+	return nil
+}
+func (e *cardEngine) ReadCallPCM(int64) ([]byte, error) {
+	return nil, nil
+}
 
 // flakyReader fails to open while unplugged or for the first n opens.
 type flakyReader struct {

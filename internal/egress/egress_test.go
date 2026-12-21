@@ -311,6 +311,63 @@ func TestSubscriptionCacheAndRefresh(t *testing.T) {
 	}
 }
 
+func TestSubscriptionRetryAfterColdStartFailure(t *testing.T) {
+	var hits atomic.Int32
+	var online atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if !online.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, healthyLink)
+	}))
+	defer srv.Close()
+	lib, err := NewLibrary([]config.Proxy{{Name: "sub", URL: srv.URL + "/s", Refresh: 6 * time.Hour}}, t.TempDir(), quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	lib.now = func() time.Time { return now }
+	nodes := func() ([]*Node, error) { return lib.Nodes(context.Background(), "sub") }
+	for i, delay := range []time.Duration{30, 60, 120, 240, 300, 300} {
+		if _, err := nodes(); err == nil || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("cold start: %v", err)
+		}
+		info := lib.Info("sub")
+		now = now.Add(delay * time.Second)
+		if info.FetchedAt != nil || info.RetryAt == nil || !info.RetryAt.Equal(now) {
+			t.Fatalf("wrong backoff at step %d: %+v", i, info)
+		}
+		now = now.Add(-time.Second)
+		if _, err := nodes(); err == nil || !strings.Contains(err.Error(), "503") || hits.Load() != int32(i+1) {
+			t.Fatalf("lost failure or downloaded during backoff: hits=%d err=%v", hits.Load(), err)
+		}
+		now = now.Add(time.Second)
+	}
+	online.Store(true)
+	if got, err := nodes(); err != nil || len(got) != 1 || hits.Load() != 7 {
+		t.Fatalf("no recovery: hits=%d err=%v", hits.Load(), err)
+	}
+	success := now
+	if info := lib.Info("sub"); info.Error != "" || info.RetryAt != nil || info.FetchedAt == nil || !info.FetchedAt.Equal(success) {
+		t.Fatalf("success not recorded: %+v", info)
+	}
+	online.Store(false)
+	now = now.Add(5 * time.Hour)
+	if _, err := nodes(); err != nil || hits.Load() != 7 {
+		t.Fatal("healthy subscription did not respect refresh interval")
+	}
+	now = now.Add(time.Hour)
+	if got, err := nodes(); err != nil || len(got) != 1 || hits.Load() != 8 {
+		t.Fatal("lost cached nodes on failure")
+	}
+	info := lib.Info("sub")
+	if info.RetryAt == nil || !info.RetryAt.Equal(now.Add(30*time.Second)) || !info.FetchedAt.Equal(success) {
+		t.Fatal("previous success time or reset backoff lost")
+	}
+}
+
 func TestSameNameUpdatedNode(t *testing.T) {
 	first := startFakeSOCKS(t, modeHealthy, "", "")
 	second := startFakeSOCKS(t, modeHealthy, "", "")

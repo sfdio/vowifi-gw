@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ type fakeSIM struct {
 	written  [][]byte
 	downlink chan []byte
 	busy     bool
+	epoch    int64
 }
 
 func (f *fakeSIM) Status() json.RawMessage {
@@ -58,17 +60,26 @@ func (f *fakeSIM) AcquireAudio() (func(), bool) {
 	f.busy = true
 	return func() { f.mu.Lock(); f.busy = false; f.mu.Unlock() }, true
 }
-func (f *fakeSIM) ReadPCM() []byte {
+func (f *fakeSIM) ReadCallPCM(epoch int64) ([]byte, error) {
+	f.mu.Lock()
+	current := f.epoch
+	f.mu.Unlock()
+	if epoch != 0 && epoch != current {
+		return nil, errors.New("call changed")
+	}
 	select {
 	case frame := <-f.downlink:
-		return frame
+		return frame, nil
 	case <-time.After(20 * time.Millisecond):
-		return nil
+		return nil, nil
 	}
 }
-func (f *fakeSIM) WritePCM(pcm []byte) error {
+func (f *fakeSIM) WriteCallPCM(epoch int64, pcm []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if epoch != 0 && epoch != f.epoch {
+		return errors.New("call changed")
+	}
 	f.written = append(f.written, pcm)
 	return nil
 }
@@ -182,6 +193,36 @@ func TestEgressTestNeedsAuth(t *testing.T) {
 	srv, _, _ := newServer(t, config.Web{Token: "tok-fake"})
 	if resp, _ := request(t, "POST", srv.URL+"/api/egress/test", "", nil); resp.StatusCode != 401 {
 		t.Fatalf("unauthenticated egress test: %d", resp.StatusCode)
+	}
+}
+
+func TestBoundAudioClosesOnCallChangeWithoutClientTraffic(t *testing.T) {
+	srv, sim, _ := newServer(t, config.Web{})
+	for _, value := range []string{"-1", "0", "bad", "1&epoch=2"} {
+		resp, _ := request(t, "GET", srv.URL+"/api/audio?epoch="+value, "", nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid epoch %s accepted: %d", value, resp.StatusCode)
+		}
+	}
+	sim.mu.Lock()
+	sim.epoch = 7
+	sim.mu.Unlock()
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/audio?sim=sim1&epoch=7"
+	conn, _, _, err := ws.Dial(context.Background(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	sim.downlink <- make([]byte, PCMFrameBytes)
+	if _, _, err := wsutil.ReadServerData(conn); err != nil {
+		t.Fatal(err)
+	}
+	sim.mu.Lock()
+	sim.epoch++
+	sim.mu.Unlock()
+	if _, _, err := wsutil.ReadServerData(conn); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("idle client not closed on change: %v", err)
 	}
 }
 

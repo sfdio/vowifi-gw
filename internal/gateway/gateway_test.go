@@ -55,8 +55,12 @@ func (f *fakeEngine) Command(req string) (string, error) {
 	f.commands = append(f.commands, req)
 	return f.reply, f.err
 }
-func (f *fakeEngine) WritePCM([]byte) error { return nil }
-func (f *fakeEngine) ReadPCM() []byte       { return nil }
+func (f *fakeEngine) WriteCallPCM(int64, []byte) error {
+	return nil
+}
+func (f *fakeEngine) ReadCallPCM(int64) ([]byte, error) {
+	return nil, nil
+}
 
 type nopTransport struct{ resp []byte }
 

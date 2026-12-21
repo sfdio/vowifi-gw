@@ -23,6 +23,7 @@ import (
 	"github.com/sfdio/vowifi-gw/core/internal/vowifi/carrier"
 	"github.com/sfdio/vowifi-gw/core/internal/vowifi/imscore"
 	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/internal/sms"
 )
 
 // Host must execute every APDU batch under one reader/profile lease, handling
@@ -97,6 +98,8 @@ type Engine struct {
 	audio                    *net.UDPConn
 	audioToken               string
 	audioPort                int
+	audioCallID              string
+	audioEpoch               int64
 	ikeAuthDiagnostic        *ikeAuthDiagnosticStatus
 	ikeAuthRequestDiagnostic *ikeAuthRequestDiagnosticStatus
 	connectionPolicy         *connectionPolicyStatus
@@ -219,6 +222,9 @@ func (e *Engine) Status() string {
 		e.mu.Lock()
 		current := e.run == run && run.service == service && run.ctx.Err() == nil
 		checking := run.checking
+		if current && call.CallID != "" && call.CallID == e.audioCallID {
+			status["audio_epoch"] = e.audioEpoch
+		}
 		e.mu.Unlock()
 		if !current {
 			return marshalJSON(status)
@@ -777,14 +783,20 @@ func (e *Engine) Command(requestJSON string) (string, error) {
 	}
 	checking := run != nil && run.checking
 	e.mu.Unlock()
+	beforeSend := func(err error) (string, error) {
+		if request.Action == "sms" {
+			err = sms.NotSubmitted(err)
+		}
+		return "", err
+	}
 	if run == nil || service == nil || run.ctx.Err() != nil {
-		return "", errors.New("IMS is not ready")
+		return beforeSend(errors.New("IMS is not ready"))
 	}
 	if request.Generation != nil && *request.Generation != config.Generation {
-		return "", errors.New("reader generation changed")
+		return beforeSend(errors.New("reader generation changed"))
 	}
 	if checking && (request.Action == "sms" || request.Action == "dial") {
-		return "", errors.New("IMS connection verification is in progress")
+		return beforeSend(errors.New("IMS connection verification is in progress"))
 	}
 	ctx, cancel := context.WithTimeout(run.ctx, 90*time.Second)
 	defer cancel()
@@ -792,15 +804,15 @@ func (e *Engine) Command(requestJSON string) (string, error) {
 	switch request.Action {
 	case "sms":
 		if config.SMSC == "" || config.SMSCTarget == "" {
-			return "", errors.New("the active SIM did not provide an SMSC address")
+			return beforeSend(errors.New("the active SIM did not provide an SMSC address"))
 		}
 		parts, encodeErr := device.PrepareSMSSubmitTPDUs(request.Recipient, request.Text)
 		if encodeErr != nil {
-			return "", encodeErr
+			return beforeSend(encodeErr)
 		}
 		seed := make([]byte, 1)
 		if _, err = rand.Read(seed); err != nil {
-			return "", err
+			return beforeSend(err)
 		}
 		messages := make([]messaging.SMSPart, 0, len(parts))
 		for i, part := range parts {
@@ -808,7 +820,7 @@ func (e *Engine) Command(requestJSON string) (string, error) {
 			part.TPDU[1] = ref
 			body, wrapErr := messaging.BuildRPMOData(ref, config.SMSC, part.TPDU)
 			if wrapErr != nil {
-				return "", wrapErr
+				return beforeSend(wrapErr)
 			}
 			messages = append(messages, messaging.SMSPart{RPMR: ref, Body: body})
 		}

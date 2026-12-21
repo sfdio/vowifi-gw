@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/sfdio/vowifi-gw/core/internal/vowifi/messaging"
+	"github.com/sfdio/vowifi-gw/internal/sms"
 )
 
 const imsSMSContentType = "application/vnd.3gpp.sms"
@@ -38,9 +39,18 @@ func (s *Service) sendIncomingRPAck(lifecycleCtx context.Context, lifecycleID ui
 	logger.Info("IMS RP-ACK sent", logger.String("target", target), logger.Int("reference", int(reference)))
 }
 
+// Failure preparing the second or later part must never authorize resending
+// the whole SMS. Only the first part can fail before any write was attempted.
+func smsPreparationError(partIndex int, err error) error {
+	if partIndex == 0 {
+		return sms.NotSubmitted(err)
+	}
+	return err
+}
+
 func (s *Service) sendSMSOnRegisteredTransport(ctx context.Context, peer, content string, parts []messaging.SMSPart) (messaging.SendOutcome, error) {
 	if len(parts) == 0 {
-		return messaging.SendOutcome{}, fmt.Errorf("imscore: no SMS parts")
+		return messaging.SendOutcome{}, sms.NotSubmitted(fmt.Errorf("imscore: no SMS parts"))
 	}
 	s.messageMu.Lock()
 	defer s.messageMu.Unlock()
@@ -53,11 +63,11 @@ func (s *Service) sendSMSOnRegisteredTransport(ctx context.Context, peer, conten
 		callID := uuid.NewString()
 		payload, err := s.buildSMSMessage(peer, callID, s.messageCSeq, part.Body)
 		if err != nil {
-			return messaging.SendOutcome{}, err
+			return messaging.SendOutcome{}, smsPreparationError(i, err)
 		}
 		responses, unsubscribe, err := s.transportRuntime.subscribeResponses(callID)
 		if err != nil {
-			return messaging.SendOutcome{}, err
+			return messaging.SendOutcome{}, smsPreparationError(i, err)
 		}
 		if err := s.transportRuntime.enqueueWrite(ctx, payload); err != nil {
 			unsubscribe()
