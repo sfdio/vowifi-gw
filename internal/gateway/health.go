@@ -32,23 +32,24 @@ type healthMonitor struct {
 	// The alert episode, persisted in the store (health_episodes) so a
 	// restart neither restarts the alert_after timer, nor forgets that an
 	// alert went out (its recovery notice is still owed), nor alerts twice.
-	episodeSince   time.Time       // start of the open unhealthy spell; zero: none
-	alerted        bool            // its "down" alert is in the outbox
-	pendingUp      []*notify.Event // recovery notices not yet in the outbox, one per spell, oldest first
-	warnedSince    time.Time       // spell whose alert was logged with no channel to send it
-	everWanted     bool            // the SIM was wanted running in this process
-	lastSaved      store.HealthEpisode
-	saveFailed     bool
-	lastSMSIn      time.Time
-	lastSMSOut     time.Time
-	lastCall       time.Time
-	lastSelfCheck  time.Time
-	selfCheckErr   string
-	selfCheckFails int
-	selfChecking   bool
-	core           coreHealth
-	failures       int
-	deviceMissing  time.Time // reader / serial device absent since (recovery)
+	episodeSince    time.Time       // start of the open unhealthy spell; zero: none
+	alerted         bool            // its "down" alert is in the outbox
+	pendingUp       []*notify.Event // recovery notices not yet in the outbox, one per spell, oldest first
+	warnedSince     time.Time       // spell whose alert was logged with no channel to send it
+	warnedUpWaiting bool            // owed recovery notices logged as waiting for a channel
+	everWanted      bool            // the SIM was wanted running in this process
+	lastSaved       store.HealthEpisode
+	saveFailed      bool
+	lastSMSIn       time.Time
+	lastSMSOut      time.Time
+	lastCall        time.Time
+	lastSelfCheck   time.Time
+	selfCheckErr    string
+	selfCheckFails  int
+	selfChecking    bool
+	core            coreHealth
+	failures        int
+	deviceMissing   time.Time // reader / serial device absent since (recovery)
 }
 
 // coreHealth is the part of the core status the monitor reads.
@@ -267,6 +268,16 @@ func (s *Session) evaluateHealth(now time.Time) {
 		}
 		down = nil
 	}
+	// Likewise a recovery notice owed for an alert that went out stays owed
+	// while there is no channel to queue it on (Send would return nil and
+	// queue nothing): it is kept, across restarts, until a channel exists.
+	if !disabled && len(ups) > 0 && !s.notify.Enabled() {
+		if !h.warnedUpWaiting {
+			h.warnedUpWaiting = true
+			s.log.Warn("SIM healthy again; recovery notice kept until a notification channel is configured", "owed", len(ups))
+		}
+		ups = nil
+	}
 	h.mu.Unlock()
 
 	if disabled {
@@ -285,6 +296,7 @@ func (s *Session) evaluateHealth(now time.Time) {
 		}
 		s.log.Info("SIM healthy again", "detail", up.Detail)
 		h.mu.Lock()
+		h.warnedUpWaiting = false
 		for i, p := range h.pendingUp {
 			if p == up {
 				h.pendingUp = append(h.pendingUp[:i:i], h.pendingUp[i+1:]...)
