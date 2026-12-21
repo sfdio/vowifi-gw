@@ -415,25 +415,14 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	switch dup, err := samePartStored(ctx, tx, k, p); {
+	me := storedPart{seq: p.Seq, messageID: p.MessageID, sender: p.Sender, content: p.Content, at: p.At, alphabet: p.Alphabet, payload: p.Payload, lock: langOrNone(p, true), shift: langOrNone(p, false), receivedAt: now.UnixMilli()}
+	switch id, dup, err := partStorageID(ctx, tx, k, p, me); {
 	case err != nil:
 		return res, err
 	case dup:
 		return res, tx.Commit() // retransmission
-	}
-	if taken, err := idTaken(ctx, tx, p.SIM, p.MessageID); err != nil {
-		return res, err
-	} else if taken {
-		// The id is held by a part with the other reference width (an
-		// id that left the width out): store this one under an id that
-		// includes its identity.
-		p.MessageID = partIdentityID(k, p)
-		if dup, err := idTaken(ctx, tx, p.SIM, p.MessageID); err != nil || dup {
-			if err == nil {
-				err = tx.Commit()
-			}
-			return res, err
-		}
+	default:
+		p.MessageID, me.messageID = id, id
 	}
 
 	all, err := loadParts(ctx, tx, `sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=?`, k.sim, k.senderKey, k.refBits, k.ref, k.n)
@@ -441,7 +430,6 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		return res, err
 	}
 	window := s.partWindow()
-	me := storedPart{seq: p.Seq, messageID: p.MessageID, sender: p.Sender, content: p.Content, at: p.At, alphabet: p.Alphabet, payload: p.Payload, lock: langOrNone(p, true), shift: langOrNone(p, false), receivedAt: now.UnixMilli()}
 	groups := groupParts(all)
 	if err := markFinishedMessages(ctx, tx, k.sim, groups); err != nil {
 		return res, err
@@ -449,8 +437,13 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	var candidates []*partGroup
 	for _, g := range groups {
 		if have, ok := g.bySeq[p.Seq]; ok {
-			if have.content == me.content && sameTime(have, me) {
-				return res, tx.Commit() // the same part under another id
+			// The same part under another id (an id from an earlier
+			// version): same sequence, text and timestamp, and (the
+			// sender key being equal already) a compatible encoding.
+			// The encoding is checked first: the same text in UCS-2 and
+			// in GSM-7 is two parts.
+			if have.content == me.content && sameTime(have, me) && compatibleParts(have, me) {
+				return res, tx.Commit()
 			}
 			continue
 		}
@@ -568,22 +561,55 @@ func markFinishedMessages(ctx context.Context, tx *sql.Tx, sim string, groups []
 	return nil
 }
 
-// samePartStored reports whether a part with p's id is stored with the same
-// reference width: a retransmission. The core's id covers the SIM, sender,
-// text, timestamp, reference, total and sequence, but (before the 16-bit
-// form) not the reference width: a part under the same id with the other
-// width is a different message. Width 0 (not reported) matches either.
-func samePartStored(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart) (bool, error) {
-	var n int
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sms_parts WHERE sim=? AND message_id=? AND (ref_bits=? OR ref_bits=0 OR ?=0)`,
-		p.SIM, p.MessageID, k.refBits, k.refBits).Scan(&n)
-	return n > 0, err
+// partStorageID returns the id p is stored under, or dup when a part with
+// the same identity is already stored under it: a retransmission.
+//
+// The core's id covers the SIM, sender text, decoded text, timestamp,
+// reference, total and sequence, and (since this version) the reference
+// width, type of number and encoding. Ids from earlier cores lack some of
+// these, so the same id can belong to a different part: a part with the
+// other reference width, a numeric short code versus an alphanumeric sender
+// with the same digits, or the same text in another encoding. A stored part
+// under the id is a retransmission only when its identity matches: same
+// reference width (0 = not reported matches either), same sender key (which
+// carries the type of number) and a compatible encoding (equal, or unknown
+// on either side). Otherwise p moves to a derived id that includes its
+// identity, checked the same way.
+func partStorageID(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, me storedPart) (id string, dup bool, err error) {
+	for _, id := range []string{p.MessageID, partIdentityID(k, p), partEncodingID(k, p)} {
+		stored, found, err := partByID(ctx, tx, p.SIM, id)
+		if err != nil || !found {
+			return id, false, err
+		}
+		if stored.sameIdentity(k, me) {
+			return "", true, nil
+		}
+	}
+	// Every derived id is held by a part of another identity: cannot
+	// happen unless the derived ids collide; keep the earlier behavior and
+	// treat it as stored.
+	return "", true, nil
 }
 
-func idTaken(ctx context.Context, tx *sql.Tx, sim, id string) (bool, error) {
-	var n int
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sms_parts WHERE sim=? AND message_id=?`, sim, id).Scan(&n)
-	return n > 0, err
+type identityRow struct {
+	refBits   int
+	senderKey string
+	part      storedPart
+}
+
+func (r identityRow) sameIdentity(k partKey, me storedPart) bool {
+	return (r.refBits == k.refBits || r.refBits == 0 || k.refBits == 0) &&
+		r.senderKey == k.senderKey && compatibleParts(r.part, me)
+}
+
+func partByID(ctx context.Context, tx *sql.Tx, sim, id string) (identityRow, bool, error) {
+	var r identityRow
+	err := tx.QueryRowContext(ctx, `SELECT ref_bits, sender_key, alphabet, lang_lock, lang_shift FROM sms_parts WHERE sim=? AND message_id=? LIMIT 1`, sim, id).
+		Scan(&r.refBits, &r.senderKey, &r.part.alphabet, &r.part.lock, &r.part.shift)
+	if errors.Is(err, sql.ErrNoRows) {
+		return r, false, nil
+	}
+	return r, err == nil, err
 }
 
 // partIdentityID is the storage id of a part whose own id collides with a
@@ -591,6 +617,13 @@ func idTaken(ctx context.Context, tx *sql.Tx, sim, id string) (bool, error) {
 // the part maps to it again.
 func partIdentityID(k partKey, p SMSPart) string {
 	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%d", p.MessageID, k.senderKey, k.refBits, k.ref, k.n, p.Seq)))
+	return p.MessageID + "#" + hex.EncodeToString(digest[:8])
+}
+
+// partEncodingID extends partIdentityID (kept as it was, so parts stored
+// under it are still found) with the encoding.
+func partEncodingID(k partKey, p SMSPart) string {
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d", partIdentityID(k, p), p.Alphabet, langOrNone(p, true), langOrNone(p, false))))
 	return p.MessageID + "#" + hex.EncodeToString(digest[:8])
 }
 
@@ -634,14 +667,21 @@ func groupParts(all []storedPart) []*partGroup {
 // same alphabet (and GSM-7 language tables) wherever both are known.
 func (g *partGroup) compatible(p storedPart) bool {
 	for _, o := range g.parts {
-		if o.alphabet == "" || p.alphabet == "" {
-			continue
-		}
-		if o.alphabet != p.alphabet || o.lock != p.lock || o.shift != p.shift {
+		if !compatibleParts(o, p) {
 			return false
 		}
 	}
 	return true
+}
+
+// compatibleParts is the encoding criterion shared by duplicate detection
+// and grouping: the same alphabet and GSM-7 language tables, unless either
+// part's alphabet is unknown.
+func compatibleParts(a, b storedPart) bool {
+	if a.alphabet == "" || b.alphabet == "" {
+		return true
+	}
+	return a.alphabet == b.alphabet && a.lock == b.lock && a.shift == b.shift
 }
 
 // together reports whether p was submitted together with every part of g.

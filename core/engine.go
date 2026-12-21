@@ -890,10 +890,26 @@ func (e *Engine) storeIncomingSMSMessage(ctx context.Context, card cardConfig, m
 			concat := fmt.Sprintf("%d/%d/%d", message.ConcatReference, message.ConcatTotal, message.ConcatSequence)
 			if message.ConcatReferenceBits == 16 {
 				// An 8-bit and a 16-bit header can carry the same
-				// number: they are different messages. 8-bit ids keep
-				// their earlier form, so a retransmission of a part
-				// stored by an earlier version is still recognized.
+				// number: they are different messages.
 				concat += "/16"
+			}
+			// Two parts with the same decoded text can still be parts of
+			// different messages: a numeric short code and an
+			// alphanumeric sender shown as the same digits, or the same
+			// text in UCS-2 and in GSM-7. The type of number and the
+			// encoding are part of the identity. They are added only when
+			// known, and the gateway still recognizes a retransmission of
+			// a part stored under an id from an earlier version (same
+			// sequence, text and timestamp, and the same sender type and
+			// a compatible encoding).
+			if message.SenderKind != "" {
+				concat += "/k=" + message.SenderKind
+			}
+			if message.ConcatAlphabet != "" {
+				concat += "/a=" + message.ConcatAlphabet
+				if message.ConcatAlphabet == "gsm7" {
+					concat += fmt.Sprintf(":%d:%d", message.ConcatLockingShift, message.ConcatSingleShift)
+				}
 			}
 			identityFields = append(identityFields, concat)
 		}
