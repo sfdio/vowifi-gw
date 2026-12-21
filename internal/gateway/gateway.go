@@ -697,7 +697,18 @@ func (s *Session) engineActiveLocked() bool {
 }
 
 // Stop ends the session and releases the reader (and the egress cores).
+// It is the user's explicit stop: an open unhealthy spell ends here, at
+// once and durably, without a recovery notice (the user's own action
+// answers an alert). Waiting for the next health evaluation instead would
+// let a Start before it carry the old spell into the new run and send its
+// stale recovery notice.
 func (s *Session) Stop() error {
+	err := s.stop()
+	s.endHealthSpellByUser()
+	return err
+}
+
+func (s *Session) stop() error {
 	s.op.Lock()
 	defer s.op.Unlock()
 	s.mu.Lock()
@@ -711,10 +722,12 @@ func (s *Session) Stop() error {
 	return err
 }
 
-// Close stops everything permanently.
+// Close stops everything permanently: the process is shutting down. This is
+// not a user's stop, so an open spell (and its owed recovery notice) is kept
+// for the next start of the daemon.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() { close(s.done) })
-	err := s.Stop()
+	err := s.stop()
 	if s.egress != nil {
 		s.egress.Close()
 	}

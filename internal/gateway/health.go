@@ -323,6 +323,21 @@ func (s *Session) evaluateHealth(now time.Time) {
 	}
 }
 
+// endHealthSpellByUser ends the open unhealthy spell because the user
+// stopped the SIM, and persists that. No recovery notice is owed for it;
+// notices owed for earlier spells stay owed.
+func (s *Session) endHealthSpellByUser() {
+	h := s.health
+	h.mu.Lock()
+	if h.episodeSince.IsZero() {
+		h.mu.Unlock()
+		return
+	}
+	h.episodeSince, h.alerted = time.Time{}, false
+	h.mu.Unlock()
+	s.saveHealthEpisode()
+}
+
 func strconvSince(key string) int64 {
 	var v int64
 	_, _ = fmt.Sscanf(key[strings.LastIndex(key, ":")+1:], "%d", &v)
