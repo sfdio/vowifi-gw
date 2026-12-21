@@ -285,3 +285,48 @@ func TestAudioWebSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWidebandSocketRateAndFallback(t *testing.T) {
+	srv, sim, _ := newServer(t, config.Web{})
+	for _, rate := range []string{"", "16001", "16000&rate=8000"} {
+		resp, _ := request(t, "GET", srv.URL+"/api/audio?rate="+rate, "", nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid rate %s accepted: %d", rate, resp.StatusCode)
+		}
+	}
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/audio?sim=sim1&rate=16000"
+	conn, _, _, err := ws.Dial(context.Background(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	for _, n := range []int{320, 640, 320} {
+		frame := make([]byte, n)
+		frame[n-1] = 73
+		sim.downlink <- frame
+		data, op, err := wsutil.ReadServerData(conn)
+		if err != nil || op != ws.OpBinary || len(data) != 640 || data[639] != 73 {
+			t.Fatalf("downlink from %d bytes: len=%d err=%v", n, len(data), err)
+		}
+	}
+	for _, size := range []int{320, 320} {
+		if err := wsutil.WriteClientBinary(conn, make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sim.mu.Lock()
+		n := len(sim.written)
+		ok := n == 1 && len(sim.written[0]) == 640
+		sim.mu.Unlock()
+		if ok {
+			break
+		}
+		if n > 0 || time.Now().After(deadline) {
+			t.Fatalf("expected one complete 640-byte frame, got %d frames", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

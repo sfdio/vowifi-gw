@@ -33,7 +33,7 @@ func main() {
 	check := flag.Bool("check", false, "validate the configuration and exit")
 	flag.Parse()
 	if *showVersion {
-		fmt.Printf("vowifid %s (pcsc=%v amr-nb=%v)\n", version, apdu.PCSCAvailable, mobilecore.AMRNBAvailable())
+		fmt.Printf("vowifid %s (pcsc=%v amr-nb=%v amr-wb=%v)\n", version, apdu.PCSCAvailable, mobilecore.AMRNBAvailable(), mobilecore.AMRWBEnabled())
 		return
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))

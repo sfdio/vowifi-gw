@@ -36,6 +36,7 @@ type Config struct {
 	CallPhoneContext string
 	IMSI             string
 	DisableAMR       bool
+	EnableAMRWB      bool
 
 	AKA sim.AKAProvider
 	// EAPDirectAuth is captured from this live SWu authentication generation;

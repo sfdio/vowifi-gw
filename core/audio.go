@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sfdio/vowifi-gw/core/internal/vowifi/imscore"
+	"github.com/sfdio/vowifi-gw/internal/pcm16"
 )
 
 var errAudioCallChanged = errors.New("audio call ended or changed")
@@ -60,14 +61,17 @@ func (e *Engine) syncAudio(call imscore.CallState) {
 
 // WritePCM accepts exactly one 20 ms little-endian signed16 mono 8 kHz frame.
 func (e *Engine) WritePCM(pcm []byte) error {
+	if len(pcm) != pcm16.Narrow {
+		return errors.New("PCM frame must contain 160 signed16 samples")
+	}
 	return e.WriteCallPCM(0, pcm)
 }
 
 // WriteCallPCM pins the socket and call together under mu. Epoch zero keeps
 // the original unbound PCM API for native hosts and legacy WebSocket clients.
 func (e *Engine) WriteCallPCM(epoch int64, pcm []byte) error {
-	if len(pcm) != 320 {
-		return errors.New("PCM frame must contain 160 signed16 samples")
+	if len(pcm) != pcm16.Narrow && len(pcm) != pcm16.Wide {
+		return errors.New("PCM frame must contain 160 or 320 signed16 samples")
 	}
 	e.mu.Lock()
 	if epoch != 0 && (epoch != e.audioEpoch || e.audioCallID == "") {
@@ -90,7 +94,7 @@ func (e *Engine) WriteCallPCM(epoch int64, pcm []byte) error {
 // The host calls this on a dedicated worker, never its audio callback.
 func (e *Engine) ReadPCM() []byte {
 	pcm, _ := e.ReadCallPCM(0)
-	return pcm
+	return pcm16.Convert(pcm, pcm16.Narrow)
 }
 
 // ReadCallPCM stops a bound client before it can read another call's media.
@@ -115,7 +119,8 @@ func (e *Engine) ReadCallPCM(epoch int64) ([]byte, error) {
 		return nil, nil
 	}
 	prefix := token + "\x00"
-	if n != len(prefix)+320 || string(buffer[:len(prefix)]) != prefix {
+	size := n - len(prefix)
+	if (size != pcm16.Narrow && size != pcm16.Wide) || string(buffer[:len(prefix)]) != prefix {
 		return nil, nil
 	}
 	return append([]byte(nil), buffer[len(prefix):n]...), nil

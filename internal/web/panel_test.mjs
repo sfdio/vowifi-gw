@@ -58,6 +58,12 @@ async function panel(call) {
     send(data) { this.sent.push(data); }
   }
   class AudioContext {
+    constructor({ sampleRate }) { this.sampleRate = sampleRate; }
+    createBuffer(channels, n, rate) {
+      this.buffer = { channels, n, rate, duration: n / rate, getChannelData: () => new Float32Array(n) };
+      return this.buffer;
+    }
+    createBufferSource() { return { connect() {}, start() {} }; }
     get currentTime() { return now / 1000; }
     async resume() {}
     async close() { this.closed = true; }
@@ -409,4 +415,33 @@ test("an unrelated successful SMS does not forget an earlier ambiguous key", asy
   }
   assert.notEqual(keys[1], keys[0]);
   assert.equal(keys[2], keys[0]);
+});
+
+test("a wideband socket keeps 20 ms mic and playback frames across re-INVITE", async () => {
+  const { env, sockets, mocks, advance } = await panel(activeCall);
+  mocks.status.amr_wb_enabled = true;
+  env.renderStatus(mocks.status);
+  await env.audioStart();
+  const socket = sockets[0];
+  assert.match(socket.url, /[?&]rate=16000&/);
+  const state = vm.runInContext("audio", env);
+  assert.equal(state.ctx.sampleRate, 16000);
+  for (const codec of ["PCMA", "AMR-WB", "AMR"]) {
+    env.renderStatus({ ...mocks.status, call: { ...activeCall, codec } });
+    const n = socket.sent.length;
+    env.capture(state, new Float32Array(160), state.ctx.currentTime);
+    advance(20);
+    assert.equal(socket.sent.length, n);
+    env.capture(state, new Float32Array(160).fill(1), state.ctx.currentTime);
+    advance(20);
+    assert.equal(socket.sent.length, n + 1);
+    const data = socket.sent.at(-1);
+    assert.equal(data.byteLength, 640);
+    assert.equal(new DataView(data).getInt16(638, true), 32767);
+    socket.onmessage({ data });
+    assert.equal(state.ctx.buffer.rate, 16000);
+    assert.equal(state.ctx.buffer.duration, 0.02);
+    assert.equal(socket.readyState, 1);
+  }
+  env.audioStop();
 });

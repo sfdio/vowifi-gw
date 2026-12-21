@@ -303,7 +303,7 @@ function renderStatus(s) {
   renderEgress(s);
   const c = s.call || {};
   kv($("callinfo"), [
-    ["状态", c.state || "idle"], ["方向", c.direction], ["对方", c.peer], ["编码", c.codec],
+    ["状态", c.state || "idle"], ["方向", c.direction], ["对方", c.peer], ["编码", c.codec === "AMR-WB" ? "AMR-WB · 高清 16 kHz" : c.codec],
     ["保持", c.hold], ["媒体就绪", !!c.media_ready], ["会话定时器", c.session_expires ? c.session_expires + "s" + (c.session_refresher ? "（本端刷新）" : "") : ""],
     ["RTP 收/发", (c.rtp_received || 0) + " / " + (c.rtp_transmitted || 0)], ["最近错误", c.last_error],
   ]);
@@ -315,6 +315,7 @@ function renderStatus(s) {
   }
   view.generation = s.generation;
   view.epoch = s.audio_epoch;
+  view.audioRate = s.amr_wb_enabled ? 16000 : 8000;
   view.messagingReady = !!s.messaging_ready;
   updateSendButtons(view.draft);
   $("audio").disabled = !live || !callID || !view.epoch;
@@ -521,9 +522,8 @@ $("smsSend").onclick = () => sendSMS(false);
 $("smsNew").onclick = () => sendSMS(true);
 $("sim").onchange = selectSIM;
 
-// ---- call audio: 8 kHz mono s16le, 320-byte (20 ms) frames over WebSocket ----
+// ---- call audio: 8/16 kHz mono s16le, 20 ms frames over WebSocket ----
 let audio = null;
-const frameBytes = 320;
 const frameMs = 20;
 const maxFrames = 5;
 
@@ -537,10 +537,10 @@ function capture(state, samples, at) {
     const x = Math.max(-1, Math.min(1, sample));
     state.frame.setInt16(state.offset, x < 0 ? x * 32768 : x * 32767, true);
     state.offset += 2;
-    if (state.offset === frameBytes) {
+    if (state.offset === state.frameBytes) {
       if (state.queue.length >= maxFrames) state.queue.shift();
       state.queue.push({ data: state.frame.buffer, at });
-      state.frame = new DataView(new ArrayBuffer(frameBytes));
+      state.frame = new DataView(new ArrayBuffer(state.frameBytes));
       state.offset = 0;
     }
   }
@@ -552,7 +552,7 @@ function sendFrame(state) {
   while (queue.length && ctx.currentTime - queue[0].at > 0.12) queue.shift();
   if (!queue.length) return;
   // Never replay a backlog as a burst after a slow socket or UI stall.
-  if (socket.bufferedAmount >= frameBytes * maxFrames) { queue.length = 0; return; }
+  if (socket.bufferedAmount >= state.frameBytes * maxFrames) { queue.length = 0; return; }
   const now = performance.now();
   if (now - state.lastSend < 15) return;
   state.lastSend = now;
@@ -560,7 +560,7 @@ function sendFrame(state) {
 }
 
 function playFrame(state, data) {
-  if (audio !== state || !(data instanceof ArrayBuffer) || data.byteLength !== frameBytes) return;
+  if (audio !== state || !(data instanceof ArrayBuffer) || data.byteLength !== state.frameBytes) return;
   const { ctx } = state;
   const now = ctx.currentTime;
   if (state.lastArrival !== null) {
@@ -571,7 +571,7 @@ function playFrame(state, data) {
   if (state.playAt > now + 0.2) return;
   if (state.playAt < now + 0.005) state.playAt = now + Math.min(0.12, 0.04 + 3 * state.jitter);
   const samples = new DataView(data);
-  const buffer = ctx.createBuffer(1, frameBytes / 2, 8000);
+  const buffer = ctx.createBuffer(1, state.frameBytes / 2, state.rate);
   const channel = buffer.getChannelData(0);
   for (let i = 0; i < channel.length; i++) channel[i] = samples.getInt16(i * 2, true) / 32768;
   const source = ctx.createBufferSource();
@@ -588,6 +588,7 @@ function releaseMic(stream) {
 async function startMic(state) {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("请使用 HTTPS 或 localhost");
   const { ctx } = state;
+  if (ctx.sampleRate !== state.rate) throw new Error("浏览器无法使用所需的麦克风采样率");
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
@@ -620,10 +621,14 @@ async function startMic(state) {
 
 async function audioStart() {
   if (!view?.callID || !view.epoch || $("audio").disabled || audio) return;
-  const ctx = new AudioContext({ sampleRate: 8000, latencyHint: "interactive" });
+  // A fixed browser rate keeps the mic and playback clock running through
+  // a re-INVITE. The gateway converts only when the carrier rate differs.
+  const rate = view.audioRate || 8000;
+  const frameBytes = rate * frameMs / 1000 * 2;
+  const ctx = new AudioContext({ sampleRate: rate, latencyHint: "interactive" });
   const proto = location.protocol === "https:" ? "wss://" : "ws://";
   const state = {
-    ctx, callID: view.callID, generation: view.generation, epoch: view.epoch,
+    ctx, rate, frameBytes, callID: view.callID, generation: view.generation, epoch: view.epoch,
     playAt: 0, lastArrival: null, jitter: 0, lastSend: -Infinity,
     frame: new DataView(new ArrayBuffer(frameBytes)), offset: 0, queue: [],
   };
@@ -631,7 +636,7 @@ async function audioStart() {
   $("audio").textContent = "🔇 断开音频";
   $("audiostate").textContent = "连接中…";
   try {
-    const socket = new WebSocket(proto + location.host + q("/api/audio?epoch=" + encodeURIComponent(state.epoch), view) + (token ? "&token=" + encodeURIComponent(token) : ""));
+    const socket = new WebSocket(proto + location.host + q("/api/audio?epoch=" + encodeURIComponent(state.epoch) + "&rate=" + rate, view) + (token ? "&token=" + encodeURIComponent(token) : ""));
     state.socket = socket;
     socket.binaryType = "arraybuffer";
     socket.onmessage = (event) => playFrame(state, event.data);

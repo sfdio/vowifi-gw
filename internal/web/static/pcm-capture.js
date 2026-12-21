@@ -1,4 +1,4 @@
-// The context resamples the microphone to 8 kHz. Timestamp each render
+// The context resamples the microphone to the active socket rate. Timestamp each render
 // quantum so that a busy UI thread can discard stale microphone samples.
 class PCMCapture extends AudioWorkletProcessor {
   process(inputs) {

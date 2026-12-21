@@ -224,6 +224,7 @@ func (e *Engine) Status() string {
 		checking := run.checking
 		if current && call.CallID != "" && call.CallID == e.audioCallID {
 			status["audio_epoch"] = e.audioEpoch
+			status["amr_wb_enabled"] = AMRWBEnabled()
 		}
 		e.mu.Unlock()
 		if !current {
@@ -559,7 +560,7 @@ func (e *Engine) connectCycle(run *runningSession, config engineConfig, effectiv
 	if userAgent == "" {
 		userAgent = readerIMSUserAgent(effective.Profile.ID, effective.DeviceModel)
 	}
-	service, err := imscore.StartSessionIMSCore(ctx, imscore.IMSConfig{Enabled: true, DeviceID: config.IMEI, PCSCF: candidates[0], Registrar: candidates[0], Domain: effective.IMSDomain, Realm: effective.IMSRealm, CallPhoneContext: effective.IMSPhoneContext, IMPI: privateID, IMPU: publicID, CarrierPresetID: effective.Profile.ID, IMSRegisterTemplate: template, IMSRegisterPolicySource: effective.Profile.Source, LocalAddr: localIP.String(), LocalPort: effective.IMSLocalPort, Transport: readerIMSTransport(effective), UserAgent: userAgent, SIPInstance: sipInstance(config.IMEI), TCPKeepaliveSeconds: effective.IMSTCPKeepaliveSeconds, OptionsPingIntervalSeconds: effective.IMSOptionsPingIntervalSeconds}, network, imscore.StartSessionInput{TraceID: fmt.Sprintf("ios-%d", config.Generation), LocalIP: localIP, Dataplane: tunnel, RegistrarCandidates: candidates, AKA: &imsAdapter{aka}, EAPDirectAuth: eapDirectAuth, IMSI: effective.IMSI, MCC: config.MCC, MNC: config.MNC, DisableAMR: !imscore.AMRNBAvailable(), RegisterExpirySeconds: template.Expires, DecodeIncomingRPDU: messaging.ParseRPMTData, DecodeIncomingSMS: decodeIncomingSMS, IncomingSMS: func(sender, content string, at time.Time) error {
+	service, err := imscore.StartSessionIMSCore(ctx, imscore.IMSConfig{Enabled: true, DeviceID: config.IMEI, PCSCF: candidates[0], Registrar: candidates[0], Domain: effective.IMSDomain, Realm: effective.IMSRealm, CallPhoneContext: effective.IMSPhoneContext, IMPI: privateID, IMPU: publicID, CarrierPresetID: effective.Profile.ID, IMSRegisterTemplate: template, IMSRegisterPolicySource: effective.Profile.Source, LocalAddr: localIP.String(), LocalPort: effective.IMSLocalPort, Transport: readerIMSTransport(effective), UserAgent: userAgent, SIPInstance: sipInstance(config.IMEI), TCPKeepaliveSeconds: effective.IMSTCPKeepaliveSeconds, OptionsPingIntervalSeconds: effective.IMSOptionsPingIntervalSeconds}, network, imscore.StartSessionInput{TraceID: fmt.Sprintf("ios-%d", config.Generation), LocalIP: localIP, Dataplane: tunnel, RegistrarCandidates: candidates, AKA: &imsAdapter{aka}, EAPDirectAuth: eapDirectAuth, IMSI: effective.IMSI, MCC: config.MCC, MNC: config.MNC, DisableAMR: !imscore.AMRNBAvailable(), EnableAMRWB: AMRWBEnabled(), RegisterExpirySeconds: template.Expires, DecodeIncomingRPDU: messaging.ParseRPMTData, DecodeIncomingSMS: decodeIncomingSMS, IncomingSMS: func(sender, content string, at time.Time) error {
 		return e.storeIncomingSMS(ctx, config.cardConfig, sender, content, at)
 	}, IncomingSMSMessage: func(message imscore.InboundSMS) error {
 		return e.storeIncomingSMSMessage(ctx, config.cardConfig, message)

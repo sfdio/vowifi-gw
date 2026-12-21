@@ -24,6 +24,7 @@ import (
 
 	"github.com/sfdio/vowifi-gw/internal/config"
 	"github.com/sfdio/vowifi-gw/internal/notify"
+	"github.com/sfdio/vowifi-gw/internal/pcm16"
 	"github.com/sfdio/vowifi-gw/internal/sms"
 	"github.com/sfdio/vowifi-gw/internal/store"
 )
@@ -32,7 +33,7 @@ import (
 var staticFiles embed.FS
 
 // PCMFrameBytes is one 20 ms frame of 8 kHz mono s16le.
-const PCMFrameBytes = 320
+const PCMFrameBytes = pcm16.Narrow
 
 // SIM is what the server needs from a gateway session.
 type SIM interface {
@@ -401,7 +402,8 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 }
 
 // handleAudio bridges call audio over a WebSocket: binary messages in both
-// directions are 8 kHz mono s16le PCM, 320 bytes (20 ms) per frame. Only one
+// directions are 20 ms mono s16le frames. The socket keeps its negotiated
+// rate across remote codec changes. The legacy default is 8 kHz. Only one
 // client may hold the audio bridge at a time.
 func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 	_, sim, err := s.sim(r)
@@ -415,6 +417,16 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 		if len(values) != 1 || err != nil || epoch <= 0 {
 			writeError(w, http.StatusBadRequest, errors.New("invalid audio epoch"))
 			return
+		}
+	}
+	frameBytes := PCMFrameBytes
+	if rates, ok := r.URL.Query()["rate"]; ok {
+		if len(rates) != 1 || (rates[0] != "8000" && rates[0] != "16000") {
+			writeError(w, http.StatusBadRequest, errors.New("audio rate must be 8000 or 16000"))
+			return
+		}
+		if rates[0] == "16000" {
+			frameBytes = pcm16.Wide
 		}
 	}
 	release, ok := sim.AcquireAudio()
@@ -440,7 +452,7 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 			if err != nil || ctx.Err() != nil {
 				return
 			}
-			if frame == nil {
+			if frame = pcm16.Convert(frame, frameBytes); frame == nil {
 				continue
 			}
 			out.mu.Lock()
@@ -476,13 +488,13 @@ func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		pending = append(pending, data...)
-		for len(pending) >= PCMFrameBytes {
+		for len(pending) >= frameBytes {
 			// Legacy clients may pre-connect without a call. Bound clients
 			// must disconnect as soon as their call becomes invalid.
-			if err := sim.WriteCallPCM(epoch, append([]byte(nil), pending[:PCMFrameBytes]...)); err != nil && epoch != 0 {
+			if err := sim.WriteCallPCM(epoch, append([]byte(nil), pending[:frameBytes]...)); err != nil && epoch != 0 {
 				return
 			}
-			pending = pending[PCMFrameBytes:]
+			pending = pending[frameBytes:]
 		}
 	}
 }

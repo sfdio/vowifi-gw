@@ -590,9 +590,10 @@ func (c *callRuntime) negotiatedLocalSDP(port int) []byte {
 	c.mu.Lock()
 	sessionID, version := c.nextSDPOriginLocked()
 	codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned := c.state.Codec, c.payloadType, c.dtmfPayload, c.dtmfReady, c.amrOctetAligned
+	wb := c.wbFormat
 	direction := answerDirection(c.remoteDirection)
 	c.mu.Unlock()
-	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, direction)
+	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, wb, direction)
 }
 
 type mediaNegotiationSnapshot struct {
@@ -601,6 +602,7 @@ type mediaNegotiationSnapshot struct {
 	mediaReady      bool
 	payloadType     byte
 	amrOctetAligned bool
+	wbFormat        wbFormat
 	dtmfReady       bool
 	dtmfPayload     byte
 	remoteDirection string
@@ -608,12 +610,12 @@ type mediaNegotiationSnapshot struct {
 }
 
 func (c *callRuntime) snapshotMediaLocked() mediaNegotiationSnapshot {
-	return mediaNegotiationSnapshot{c.remoteRTP, c.state.Codec, c.state.MediaReady, c.payloadType, c.amrOctetAligned, c.dtmfReady, c.dtmfPayload, c.remoteDirection, c.state.Hold}
+	return mediaNegotiationSnapshot{c.remoteRTP, c.state.Codec, c.state.MediaReady, c.payloadType, c.amrOctetAligned, c.wbFormat, c.dtmfReady, c.dtmfPayload, c.remoteDirection, c.state.Hold}
 }
 
 func (c *callRuntime) restoreMediaLocked(s mediaNegotiationSnapshot) {
 	c.remoteRTP, c.state.Codec, c.state.MediaReady = s.remoteRTP, s.codec, s.mediaReady
-	c.payloadType, c.amrOctetAligned = s.payloadType, s.amrOctetAligned
+	c.payloadType, c.amrOctetAligned, c.wbFormat = s.payloadType, s.amrOctetAligned, s.wbFormat
 	c.dtmfReady, c.dtmfPayload = s.dtmfReady, s.dtmfPayload
 	c.remoteDirection, c.state.Hold = s.remoteDirection, s.hold
 }
