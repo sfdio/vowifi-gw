@@ -152,8 +152,33 @@ func migrateConcat(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	if err := migrateSMSIncomplete(ctx, db); err != nil {
+		return err
+	}
 	_, err = db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS sms_parts_open_group ON sms_parts(sim, group_id, seq) WHERE assembled_id='';
 CREATE INDEX IF NOT EXISTS sms_parts_key ON sms_parts(sim, sender_key, ref_bits, ref, total);`)
+	return err
+}
+
+// migrateSMSIncomplete adds sms.incomplete: 1 on a reassembled message
+// stored with parts missing, which a late part may still complete in place;
+// 0 on everything else, which is never rewritten. The flag lives on the
+// message itself, so it survives the purge of the message's parts. Earlier
+// versions only kept this in sms_parts.complete: a row is marked incomplete
+// when it carries the marker and an unfinished group still points at it
+// (a row whose parts are gone could not be completed before either).
+func migrateSMSIncomplete(ctx context.Context, db *sql.DB) error {
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('sms') WHERE name='incomplete'`).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE sms ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	_, err := db.ExecContext(ctx, `UPDATE sms SET incomplete=1 WHERE direction='in' AND substr(content, 1, ?)=? AND EXISTS (SELECT 1 FROM sms_parts WHERE sms_parts.sim=sms.sim AND sms_parts.assembled_id=sms.message_id AND sms_parts.complete=0)`, len([]rune(IncompleteMarker)), IncompleteMarker)
 	return err
 }
 
@@ -417,8 +442,12 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	}
 	window := s.partWindow()
 	me := storedPart{seq: p.Seq, messageID: p.MessageID, sender: p.Sender, content: p.Content, at: p.At, alphabet: p.Alphabet, payload: p.Payload, lock: langOrNone(p, true), shift: langOrNone(p, false), receivedAt: now.UnixMilli()}
+	groups := groupParts(all)
+	if err := markFinishedMessages(ctx, tx, k.sim, groups); err != nil {
+		return res, err
+	}
 	var candidates []*partGroup
-	for _, g := range groupParts(all) {
+	for _, g := range groups {
 		if have, ok := g.bySeq[p.Seq]; ok {
 			if have.content == me.content && sameTime(have, me) {
 				return res, tx.Commit() // the same part under another id
@@ -492,8 +521,10 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		if err != nil {
 			return res, err
 		}
-		m.Revision = len(parts)
-		res.Messages = append(res.Messages, *m)
+		if m != nil {
+			m.Revision = len(parts)
+			res.Messages = append(res.Messages, *m)
+		}
 	default:
 		if err := insertPart(ctx, tx, k, p, now, target.id, "", false); err != nil {
 			return res, err
@@ -511,6 +542,30 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		return PartResult{}, err
 	}
 	return res, tx.Commit()
+}
+
+// markFinishedMessages marks complete every group whose message is stored
+// as finished on the sms row itself (sms.incomplete=0) or is gone. The parts
+// of a group can say "not complete" while the message says otherwise (a
+// database from an earlier version); the message decides, and such a group
+// is never rewritten.
+func markFinishedMessages(ctx context.Context, tx *sql.Tx, sim string, groups []*partGroup) error {
+	for _, g := range groups {
+		if g.complete || g.assembledID == "" {
+			continue
+		}
+		var incomplete bool
+		err := tx.QueryRowContext(ctx, `SELECT incomplete FROM sms WHERE sim=? AND direction='in' AND message_id=?`, sim, g.assembledID).Scan(&incomplete)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			g.complete = true
+		case err != nil:
+			return err
+		case !incomplete:
+			g.complete = true
+		}
+	}
+	return nil
 }
 
 // samePartStored reports whether a part with p's id is stored with the same
@@ -787,28 +842,63 @@ func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []sto
 			ids = append(ids, part.messageID)
 		}
 		sort.Strings(ids)
-		digest := sha256.Sum256([]byte(strings.Join(ids, ",")))
-		id := "concat-" + hex.EncodeToString(digest[:16])
-		m := &SMS{SIM: k.sim, MessageID: id, Direction: "in", Peer: parts[0].sender, Content: body.String(), At: at}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO sms (sim, message_id, direction, peer, content, at, state) VALUES (?,?,?,?,?,?,?) ON CONFLICT (sim, direction, message_id) DO NOTHING`,
-			m.SIM, m.MessageID, m.Direction, m.Peer, m.Content, m.At, ""); err != nil {
-			return nil, err
+		base := strings.Join(ids, ",")
+		m := &SMS{SIM: k.sim, Direction: "in", Peer: parts[0].sender, Content: body.String(), At: at}
+		// The id is derived from the part ids, so a later group made of the
+		// same parts (a retransmission after the earlier parts were purged)
+		// derives the same id. An existing row is another message and is
+		// never taken over: such a group gets the next free derived id.
+		for n := 0; ; n++ {
+			seed := base
+			if n > 0 {
+				seed = fmt.Sprintf("%s\x00%d", base, n)
+			}
+			digest := sha256.Sum256([]byte(seed))
+			m.MessageID = "concat-" + hex.EncodeToString(digest[:16])
+			r, err := tx.ExecContext(ctx, `INSERT INTO sms (sim, message_id, direction, peer, content, at, state, incomplete) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (sim, direction, message_id) DO NOTHING`,
+				m.SIM, m.MessageID, m.Direction, m.Peer, m.Content, m.At, "", incomplete)
+			if err != nil {
+				return nil, err
+			}
+			if added, err := r.RowsAffected(); err != nil {
+				return nil, err
+			} else if added == 1 {
+				m.ID, _ = r.LastInsertId()
+				break
+			}
+			if n >= 1000 {
+				return nil, fmt.Errorf("store: no free id for reassembled SMS %s", base)
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET assembled_id=?, complete=? WHERE sim=? AND group_id=? AND assembled_id=''`, m.MessageID, !incomplete, k.sim, groupID); err != nil {
 			return nil, err
 		}
 		return m, nil
 	}
+	// Rewrite in place only a message still stored incomplete. Callers
+	// check the row first (markFinishedMessages); the condition keeps a
+	// finished message unchanged whatever the parts say.
+	m := &SMS{SIM: k.sim, MessageID: assembledID, Direction: "in", Peer: parts[0].sender, Content: body.String(), At: at}
+	r, err := tx.ExecContext(ctx, `UPDATE sms SET content=?, at=?, peer=?, incomplete=? WHERE sim=? AND direction='in' AND message_id=? AND incomplete=1`, m.Content, m.At, m.Peer, incomplete, m.SIM, m.MessageID)
+	if err != nil {
+		return nil, err
+	}
+	changed, err := r.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if changed != 1 {
+		// Finished meanwhile (or gone): the part is kept as a part of that
+		// message and nothing is rewritten or notified.
+		_, err := tx.ExecContext(ctx, `UPDATE sms_parts SET complete=1 WHERE sim=? AND group_id=?`, k.sim, groupID)
+		return nil, err
+	}
 	if !incomplete {
 		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET complete=1 WHERE sim=? AND group_id=?`, k.sim, groupID); err != nil {
 			return nil, err
 		}
 	}
-	m := &SMS{SIM: k.sim, MessageID: assembledID, Direction: "in", Peer: parts[0].sender, Content: body.String(), At: at}
-	if _, err := tx.ExecContext(ctx, `UPDATE sms SET content=?, at=?, peer=? WHERE sim=? AND direction='in' AND message_id=?`, m.Content, m.At, m.Peer, m.SIM, m.MessageID); err != nil {
-		return nil, err
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM sms WHERE sim=? AND direction='in' AND message_id=?`, m.SIM, m.MessageID).Scan(&m.ID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM sms WHERE sim=? AND direction='in' AND message_id=?`, m.SIM, m.MessageID).Scan(&m.ID); err != nil {
 		return nil, err
 	}
 	return m, nil

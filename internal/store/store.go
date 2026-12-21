@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS sms (
   content TEXT NOT NULL,
   at TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT '',
+  incomplete INTEGER NOT NULL DEFAULT 0,
   UNIQUE (sim, direction, message_id)
 );
 CREATE TABLE IF NOT EXISTS calls (
