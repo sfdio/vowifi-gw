@@ -482,36 +482,45 @@ func (s *Store) completeCandidate(ctx context.Context, tx *sql.Tx, k partKey, po
 	return s.assemble(ctx, tx, k, c.parts, group, "")
 }
 
-// settleSIM runs settleKey for every key of sim with open parts.
-func (s *Store) settleSIM(ctx context.Context, tx *sql.Tx, sim string, now time.Time) ([]SMS, map[int64]bool, error) {
+// settleSIM runs settleKey for every key of sim with open parts. next is
+// the earliest end of a hold still running (zero: none).
+func (s *Store) settleSIM(ctx context.Context, tx *sql.Tx, sim string, now time.Time) (out []SMS, pending map[int64]bool, next time.Time, err error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT sender_key, ref_bits, ref, total FROM sms_parts WHERE sim=? AND assembled_id='' AND standalone=0 AND total>1`, sim)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, next, err
 	}
 	var keys []partKey
 	for rows.Next() {
 		k := partKey{sim: sim}
 		if err := rows.Scan(&k.senderKey, &k.refBits, &k.ref, &k.n); err != nil {
 			rows.Close()
-			return nil, nil, err
+			return nil, nil, next, err
 		}
 		keys = append(keys, k)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, next, err
 	}
-	var out []SMS
-	pending := map[int64]bool{}
+	pending = map[int64]bool{}
 	for _, k := range keys {
 		r, err := s.settleKey(ctx, tx, k, now)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, next, err
 		}
 		out = append(out, r.messages...)
 		for row := range r.pending {
 			pending[row] = true
 		}
+		next = earliest(next, r.settleAt)
 	}
-	return out, pending, nil
+	return out, pending, next, nil
+}
+
+// earliest is the earlier of two times, ignoring zero ones.
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
 }

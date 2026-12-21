@@ -1015,34 +1015,67 @@ func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []sto
 // the parts of finished messages whose last part was received before the
 // duplicate-detection window (whole messages, never single parts).
 // hook runs in the same transaction for each of them (see SaveSMSPart).
+// SweepSMSParts does the same and also says when to sweep next.
 func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, timeout time.Duration, hook OutboxHook) ([]SMS, error) {
+	r, err := s.SweepSMSParts(ctx, sim, now, timeout, hook)
+	return r.Messages, err
+}
+
+// SweepResult is the outcome of SweepSMSParts.
+type SweepResult struct {
+	// Messages are the rows stored (see ExpireSMSParts).
+	Messages []SMS
+	// Next is the earliest time a later sweep may store something without
+	// a new part arriving: the end of a hold, or the timeout of the oldest
+	// open part. Zero when no part is open.
+	Next time.Time
+}
+
+// SweepSMSParts is ExpireSMSParts that also returns when to sweep next, so
+// a caller (also after a restart, with parts already on disk) can wake up
+// on time instead of waiting for a new part or a periodic tick.
+func (s *Store) SweepSMSParts(ctx context.Context, sim string, now time.Time, timeout time.Duration, hook OutboxHook) (SweepResult, error) {
+	var res SweepResult
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	// First complete what the open parts determine by now (held messages
 	// whose hold has passed).
-	out, pending, err := s.settleSIM(ctx, tx, sim, now)
+	out, pending, next, err := s.settleSIM(ctx, tx, sim, now)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
-	expired, err := s.expireOpenParts(ctx, tx, sim, now, now.Add(-timeout).UnixMilli(), pending)
+	cutoff := now.Add(-timeout).UnixMilli()
+	expired, held, err := s.expireOpenParts(ctx, tx, sim, now, cutoff, pending)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	out = append(out, expired...)
+	next = earliest(next, held)
+	// The oldest open part not yet due times out next.
+	var oldest sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MIN(received_at) FROM sms_parts WHERE sim=? AND assembled_id='' AND received_at>?`, sim, cutoff).Scan(&oldest); err != nil {
+		return res, err
+	}
+	if oldest.Valid {
+		next = earliest(next, time.UnixMilli(oldest.Int64).Add(timeout))
+	}
 	// Finished groups are dropped whole, once their last part is older than
 	// the duplicate-detection window. Dropping part by part would leave a
 	// stored message looking like it has gaps, which a retransmission
 	// could then "fill".
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_parts WHERE sim=? AND assembled_id<>'' AND group_id IN (SELECT group_id FROM sms_parts WHERE sim=? AND assembled_id<>'' GROUP BY group_id HAVING MAX(received_at) < ?)`, sim, sim, now.Add(-assembledPartRetention).UnixMilli()); err != nil {
-		return nil, err
+		return res, err
 	}
 	if err := runHook(ctx, tx, hook, out); err != nil {
-		return nil, err
+		return res, err
 	}
-	return out, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	return SweepResult{Messages: out, Next: next}, nil
 }
 
 // OpenSMSParts counts parts waiting for the rest of their message.

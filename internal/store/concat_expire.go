@@ -264,24 +264,24 @@ func resolveExpired(comp []storedPart, window, spread time.Duration) [][]storedP
 // that received a part within the hold before now (a part not itself due):
 // with the hold still running, a competing part can still arrive and
 // decide between the parts, so their timeout waits for the hold to pass
-// (at most the hold later).
-func (s *Store) expireOpenParts(ctx context.Context, tx *sql.Tx, sim string, now time.Time, cutoff int64, pending map[int64]bool) ([]SMS, error) {
+// (at most the hold later). next is the earliest end of such a hold.
+func (s *Store) expireOpenParts(ctx context.Context, tx *sql.Tx, sim string, now time.Time, cutoff int64, pending map[int64]bool) (msgs []SMS, next time.Time, err error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT sender_key, ref_bits, ref, total FROM sms_parts WHERE sim=? AND assembled_id='' AND received_at<=?`, sim, cutoff)
 	if err != nil {
-		return nil, err
+		return nil, next, err
 	}
 	var keys []partKey
 	for rows.Next() {
 		k := partKey{sim: sim}
 		if err := rows.Scan(&k.senderKey, &k.refBits, &k.ref, &k.n); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, next, err
 		}
 		keys = append(keys, k)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, next, err
 	}
 	type output struct {
 		k     partKey
@@ -293,7 +293,7 @@ func (s *Store) expireOpenParts(ctx context.Context, tx *sql.Tx, sim string, now
 	for _, k := range keys {
 		pool, err := loadParts(ctx, tx, `sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=? AND assembled_id=''`, k.sim, k.senderKey, k.refBits, k.ref, k.n)
 		if err != nil {
-			return nil, err
+			return nil, next, err
 		}
 		if k.n > 1 {
 			var recent int64
@@ -303,6 +303,7 @@ func (s *Store) expireOpenParts(ctx context.Context, tx *sql.Tx, sim string, now
 				}
 			}
 			if recent > 0 && now.Sub(time.UnixMilli(recent)) < hold {
+				next = earliest(next, time.UnixMilli(recent).Add(hold))
 				continue
 			}
 		}
@@ -350,22 +351,21 @@ func (s *Store) expireOpenParts(ctx context.Context, tx *sql.Tx, sim string, now
 		}
 	}
 	sort.SliceStable(outs, func(i, j int) bool { return outs[i].parts[0].rowID < outs[j].parts[0].rowID })
-	var msgs []SMS
 	for _, o := range outs {
 		sort.Slice(o.parts, func(i, j int) bool { return o.parts[i].seq < o.parts[j].seq })
 		group := o.group
 		if group == "" {
 			if group, err = freeGroupID(ctx, tx, sim, "expired", o.parts); err != nil {
-				return nil, err
+				return nil, next, err
 			}
 		}
 		m, err := s.assemble(ctx, tx, o.k, o.parts, group, "")
 		if err != nil {
-			return nil, fmt.Errorf("store: expire SMS parts: %w", err)
+			return nil, next, fmt.Errorf("store: expire SMS parts: %w", err)
 		}
 		msgs = append(msgs, *m)
 	}
-	return msgs, nil
+	return msgs, next, nil
 }
 
 // freeGroupID derives an unused group id from the part ids.

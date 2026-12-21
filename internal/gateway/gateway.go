@@ -364,8 +364,12 @@ func (s *Session) now() time.Time {
 }
 
 // concatSweeper stores multipart messages whose missing parts never came
-// (after concatTimeout) with store.IncompleteMarker. It runs once at start so
-// parts left over from before a restart are handled too.
+// (after concatTimeout) with store.IncompleteMarker, and completes held
+// messages whose hold has passed. It runs once at start so parts left over
+// from before a restart are handled too, and after every sweep it sets a
+// timer for the earliest deadline the store reports (a hold that ends, a
+// part that times out), so held parts already on disk at a restart are
+// completed on time and not only at the next tick or new part.
 func (s *Session) concatSweeper() {
 	interval := s.concatTimeout / 4
 	if interval > time.Minute {
@@ -376,12 +380,25 @@ func (s *Session) concatSweeper() {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	wake := time.NewTimer(time.Hour)
+	wake.Stop()
+	defer wake.Stop()
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		expired, err := s.store.ExpireSMSParts(ctx, s.ID, s.now(), s.concatTimeout, s.outboxHook)
+		swept, err := s.store.SweepSMSParts(ctx, s.ID, s.now(), s.concatTimeout, s.outboxHook)
 		cancel()
-		if err != nil {
+		expired := swept.Messages
+		switch {
+		case err != nil:
 			s.log.Warn("expiring SMS parts failed", "error", err)
+		case swept.Next.IsZero():
+			wake.Stop()
+		default:
+			wait := swept.Next.Sub(s.now())
+			if wait < 0 {
+				wait = 0
+			}
+			wake.Reset(wait + 50*time.Millisecond)
 		}
 		for _, m := range expired {
 			if strings.HasPrefix(m.Content, store.IncompleteMarker) {
@@ -397,6 +414,7 @@ func (s *Session) concatSweeper() {
 		case <-s.done:
 			return
 		case <-ticker.C:
+		case <-wake.C:
 		case <-s.concatKick:
 		}
 	}
