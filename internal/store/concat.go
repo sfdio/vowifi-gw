@@ -1027,7 +1027,7 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 	if err != nil {
 		return nil, err
 	}
-	expired, err := s.expireOpenParts(ctx, tx, sim, now.Add(-timeout).UnixMilli(), pending)
+	expired, err := s.expireOpenParts(ctx, tx, sim, now, now.Add(-timeout).UnixMilli(), pending)
 	if err != nil {
 		return nil, err
 	}

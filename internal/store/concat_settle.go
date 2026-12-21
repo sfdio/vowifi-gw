@@ -298,16 +298,23 @@ func decideSettle(cands []*candidate, quiet bool) ([]*candidate, map[int64]bool)
 		comps = append(comps, members)
 	}
 	var chosen []*candidate
+	// ready reports whether the candidates cs (one plan: completed
+	// together or not at all) may be completed now. When the plan waits for
+	// the hold, every part of it is marked pending, not only those of the
+	// first candidate that waits.
 	ready := func(cs []*candidate) bool {
+		wait := false
 		for _, c := range cs {
-			if !c.tight && !quiet {
+			wait = wait || (!c.tight && !quiet)
+		}
+		if wait {
+			for _, c := range cs {
 				for r := range c.rows {
 					pending[r] = true
 				}
-				return false
 			}
 		}
-		return true
+		return !wait
 	}
 	for _, k := range comps {
 		if len(k) == 1 {

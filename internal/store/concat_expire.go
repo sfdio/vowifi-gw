@@ -259,9 +259,13 @@ func resolveExpired(comp []storedPart, window, spread time.Duration) [][]storedP
 }
 
 // expireOpenParts stores the open parts of sim whose time is up (first part
-// of their component received at or before cutoff) as incomplete messages,
-// leaving alone every component with a part in pending.
-func (s *Store) expireOpenParts(ctx context.Context, tx *sql.Tx, sim string, cutoff int64, pending map[int64]bool) ([]SMS, error) {
+// of their component received at or before cutoff) as incomplete messages.
+// It leaves alone every component with a part in pending, and every key
+// that received a part within the hold before now (a part not itself due):
+// with the hold still running, a competing part can still arrive and
+// decide between the parts, so their timeout waits for the hold to pass
+// (at most the hold later).
+func (s *Store) expireOpenParts(ctx context.Context, tx *sql.Tx, sim string, now time.Time, cutoff int64, pending map[int64]bool) ([]SMS, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT sender_key, ref_bits, ref, total FROM sms_parts WHERE sim=? AND assembled_id='' AND received_at<=?`, sim, cutoff)
 	if err != nil {
 		return nil, err
@@ -285,11 +289,22 @@ func (s *Store) expireOpenParts(ctx context.Context, tx *sql.Tx, sim string, cut
 		group string
 	}
 	var outs []output
-	window, spread := s.partWindow(), s.partSpread()
+	window, spread, hold := s.partWindow(), s.partSpread(), s.holdTime()
 	for _, k := range keys {
 		pool, err := loadParts(ctx, tx, `sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=? AND assembled_id=''`, k.sim, k.senderKey, k.refBits, k.ref, k.n)
 		if err != nil {
 			return nil, err
+		}
+		if k.n > 1 {
+			var recent int64
+			for _, p := range pool {
+				if p.receivedAt > cutoff {
+					recent = max(recent, p.receivedAt)
+				}
+			}
+			if recent > 0 && now.Sub(time.UnixMilli(recent)) < hold {
+				continue
+			}
 		}
 		groupSize := map[string]int{}
 		for _, p := range pool {

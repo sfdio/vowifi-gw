@@ -135,3 +135,56 @@ func TestExpireUncontestedPartsStayTogether(t *testing.T) {
 		}
 	}
 }
+
+// A plan of several messages that waits for the hold marks every part of
+// the plan pending, not only the parts of its first message that waits.
+func TestHeldPlanMarksAllItsParts(t *testing.T) {
+	base := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
+	mk := func(row int64, seq, sec int) storedPart {
+		return storedPart{rowID: row, seq: seq, content: fmt.Sprint(row), at: base.Add(time.Duration(sec) * time.Second).Format(time.RFC3339), alphabet: "", lock: -1, shift: -1}
+	}
+	// A1 A2 within the part spread, B1 B2 exactly the part spread apart.
+	pool := []storedPart{mk(1, 1, 0), mk(2, 2, 1), mk(3, 1, 240), mk(4, 2, 300)}
+	chosen, pending := decideSettle(candidatesOf(pool, 2, DefaultSCTSWindow, DefaultPartSpread), false)
+	if len(chosen) != 0 {
+		t.Fatalf("completed %d messages during the hold", len(chosen))
+	}
+	for row := int64(1); row <= 4; row++ {
+		if !pending[row] {
+			t.Errorf("row %d of the held plan is not pending", row)
+		}
+	}
+}
+
+// The timeout of old parts waits while the hold of a part received since
+// is running: a part arriving during the hold decides between them.
+func TestExpiryWaitsForRunningHold(t *testing.T) {
+	s := open(t)
+	s.SetConcatSettle(0, 30*time.Second)
+	ctx := context.Background()
+	base := time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)
+	t0 := base.Add(10 * time.Minute)
+	seg := func(label string, sec int) SMSPart {
+		p := part(8, 73, 2, int(label[1]-'0'), label)
+		p.MessageID, p.At = label, base.Add(time.Duration(sec)*time.Second).Format(time.RFC3339)
+		return p
+	}
+	save(t, s, seg("A1", 0), t0)
+	save(t, s, seg("B1", 2), t0.Add(time.Second))
+	save(t, s, seg("X2", 1), t0.Add(24*time.Hour-10*time.Second))
+	if out, err := s.ExpireSMSParts(ctx, "sim1", t0.Add(24*time.Hour+2*time.Second), 24*time.Hour, nil); err != nil || len(out) != 0 {
+		t.Fatalf("expired during the hold: %+v %v", out, err)
+	}
+	save(t, s, seg("Y2", 3), t0.Add(24*time.Hour+5*time.Second))
+	out, err := s.ExpireSMSParts(ctx, "sim1", t0.Add(24*time.Hour+40*time.Second), 24*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, m := range out {
+		got[m.Content] = true
+	}
+	if len(out) != 2 || !got["A1X2"] || !got["B1Y2"] {
+		t.Fatalf("after the hold: %+v", out)
+	}
+}
