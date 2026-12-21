@@ -19,7 +19,8 @@ import (
 //     the new key; delivered parts keep their message and stay until their
 //     retention ends.
 //
-// It also adds sms.incomplete to databases from before it existed.
+// Independently of user_version, it adds sms.incomplete to databases that
+// lack it.
 func migrateConcat(ctx context.Context, db *sql.DB) error {
 	var version int
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
@@ -41,7 +42,21 @@ func migrateConcat(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
-	_, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS sms_parts_received ON sms_parts(received_at);
+	// sms.incomplete is checked by its column, not by user_version: a
+	// database already at this version can still lack it (for example one
+	// restored from a backup of an older table).
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := addSMSIncomplete(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS sms_parts_received ON sms_parts(received_at);
 CREATE INDEX IF NOT EXISTS sms_parts_assembled ON sms_parts(sim, assembled_id);
 CREATE INDEX IF NOT EXISTS sms_parts_segment ON sms_parts(sim, sender_key, ref_bits, ref, total, seq);`)
 	return err
@@ -91,9 +106,6 @@ func upgradeParts(ctx context.Context, tx *sql.Tx) error {
 		if err := rekeyParts(ctx, tx); err != nil {
 			return err
 		}
-	}
-	if err := addSMSIncomplete(ctx, tx); err != nil {
-		return err
 	}
 	for _, col := range []string{"group_id", "standalone", "complete"} {
 		if have[col] {
