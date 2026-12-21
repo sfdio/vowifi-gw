@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS sms_parts (
   lang_shift INTEGER NOT NULL DEFAULT -1,
   group_id TEXT NOT NULL DEFAULT '',
   standalone INTEGER NOT NULL DEFAULT 0,
+  complete INTEGER NOT NULL DEFAULT 0,
   UNIQUE (sim, message_id)
 );
 CREATE INDEX IF NOT EXISTS sms_parts_received ON sms_parts(received_at);
@@ -121,6 +122,7 @@ func migrateConcat(ctx context.Context, db *sql.DB) error {
 		{"lang_shift", `ALTER TABLE sms_parts ADD COLUMN lang_shift INTEGER NOT NULL DEFAULT -1`},
 		{"group_id", `ALTER TABLE sms_parts ADD COLUMN group_id TEXT NOT NULL DEFAULT ''`},
 		{"standalone", `ALTER TABLE sms_parts ADD COLUMN standalone INTEGER NOT NULL DEFAULT 0`},
+		{"complete", `ALTER TABLE sms_parts ADD COLUMN complete INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if !have[col.name] {
 			if _, err := db.ExecContext(ctx, col.ddl); err != nil {
@@ -138,6 +140,15 @@ func migrateConcat(ctx context.Context, db *sql.DB) error {
 		// of one key share a group unless a sequence number repeats, in
 		// which case the repeat starts another group.
 		if err := regroupLegacyParts(ctx, db); err != nil {
+			return err
+		}
+	}
+	if !have["complete"] {
+		// Before the flag existed, a finished group was complete when its
+		// message was stored without the incomplete marker. Earlier
+		// versions also dropped finished parts one by one, so the parts
+		// alone cannot tell.
+		if _, err := db.ExecContext(ctx, `UPDATE sms_parts SET complete=1 WHERE assembled_id<>'' AND EXISTS (SELECT 1 FROM sms WHERE sms.sim=sms_parts.sim AND sms.direction='in' AND sms.message_id=sms_parts.assembled_id AND substr(sms.content, 1, ?)<>?)`, len([]rune(IncompleteMarker)), IncompleteMarker); err != nil {
 			return err
 		}
 	}
@@ -401,6 +412,17 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 			}
 			continue
 		}
+		if g.complete {
+			// A message stored complete is never rewritten. Its parts
+			// are kept and dropped as a whole, but a database from an
+			// earlier version can hold a complete message with some
+			// parts already dropped: a part that fits the gap is a
+			// retransmission of a part that was delivered.
+			if g.compatible(me) && g.together(me, window) {
+				return res, tx.Commit()
+			}
+			continue
+		}
 		if g.standalone || len(g.parts) >= k.n || !g.compatible(me) || !g.together(me, window) {
 			continue
 		}
@@ -482,6 +504,7 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 type partGroup struct {
 	id, assembledID string
 	standalone      bool
+	complete        bool // stored as a complete message: never rewritten
 	parts           []storedPart
 	bySeq           map[int]storedPart
 	firstRow        int64
@@ -499,6 +522,7 @@ func groupParts(all []storedPart) []*partGroup {
 			out = append(out, g)
 		}
 		g.standalone = g.standalone || p.standalone
+		g.complete = g.complete || p.complete
 		if p.rowID < g.firstRow {
 			g.firstRow = p.rowID
 		}
@@ -622,11 +646,11 @@ type storedPart struct {
 	lock, shift           int
 	receivedAt            int64
 	groupID, assembledID  string
-	standalone            bool
+	standalone, complete  bool
 }
 
 func loadParts(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]storedPart, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, seq, message_id, sender, content, at, alphabet, payload, lang_lock, lang_shift, received_at, group_id, assembled_id, standalone FROM sms_parts WHERE `+where+` ORDER BY id`, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT id, seq, message_id, sender, content, at, alphabet, payload, lang_lock, lang_shift, received_at, group_id, assembled_id, standalone, complete FROM sms_parts WHERE `+where+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -634,7 +658,7 @@ func loadParts(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]st
 	var parts []storedPart
 	for rows.Next() {
 		var p storedPart
-		if err := rows.Scan(&p.rowID, &p.seq, &p.messageID, &p.sender, &p.content, &p.at, &p.alphabet, &p.payload, &p.lock, &p.shift, &p.receivedAt, &p.groupID, &p.assembledID, &p.standalone); err != nil {
+		if err := rows.Scan(&p.rowID, &p.seq, &p.messageID, &p.sender, &p.content, &p.at, &p.alphabet, &p.payload, &p.lock, &p.shift, &p.receivedAt, &p.groupID, &p.assembledID, &p.standalone, &p.complete); err != nil {
 			return nil, err
 		}
 		parts = append(parts, p)
@@ -731,10 +755,15 @@ func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []sto
 			m.SIM, m.MessageID, m.Direction, m.Peer, m.Content, m.At, ""); err != nil {
 			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET assembled_id=? WHERE sim=? AND group_id=? AND assembled_id=''`, m.MessageID, k.sim, groupID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET assembled_id=?, complete=? WHERE sim=? AND group_id=? AND assembled_id=''`, m.MessageID, !incomplete, k.sim, groupID); err != nil {
 			return nil, err
 		}
 		return m, nil
+	}
+	if !incomplete {
+		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET complete=1 WHERE sim=? AND group_id=?`, k.sim, groupID); err != nil {
+			return nil, err
+		}
 	}
 	m := &SMS{SIM: k.sim, MessageID: assembledID, Direction: "in", Peer: parts[0].sender, Content: body.String(), At: at}
 	if _, err := tx.ExecContext(ctx, `UPDATE sms SET content=?, at=?, peer=? WHERE sim=? AND direction='in' AND message_id=?`, m.Content, m.At, m.Peer, m.SIM, m.MessageID); err != nil {
@@ -749,7 +778,8 @@ func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []sto
 // ExpireSMSParts stores every open message of sim whose first part arrived
 // before now-timeout as an SMS marked IncompleteMarker (gaps shown as
 // MissingPartMarker) and returns those rows for notification. It also drops
-// parts of finished messages older than the duplicate-detection window.
+// the parts of finished messages whose last part was received before the
+// duplicate-detection window (whole messages, never single parts).
 // hook runs in the same transaction for each of them (see SaveSMSPart).
 func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, timeout time.Duration, hook OutboxHook) ([]SMS, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -795,7 +825,11 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 		}
 		out = append(out, *m)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_parts WHERE sim=? AND assembled_id<>'' AND received_at < ?`, sim, now.Add(-assembledPartRetention).UnixMilli()); err != nil {
+	// Finished groups are dropped whole, once their last part is older than
+	// the duplicate-detection window. Dropping part by part would leave a
+	// stored message looking like it has gaps, which a retransmission
+	// could then "fill".
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_parts WHERE sim=? AND assembled_id<>'' AND group_id IN (SELECT group_id FROM sms_parts WHERE sim=? AND assembled_id<>'' GROUP BY group_id HAVING MAX(received_at) < ?)`, sim, sim, now.Add(-assembledPartRetention).UnixMilli()); err != nil {
 		return nil, err
 	}
 	if err := runHook(ctx, tx, hook, out); err != nil {

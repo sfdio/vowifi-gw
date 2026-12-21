@@ -450,3 +450,95 @@ func TestConcatDefaultSCTSWindowSeparatesReusedReference(t *testing.T) {
 		t.Fatalf("default window %v", got)
 	}
 }
+
+// Parts of a finished message are dropped together, by the last part's
+// reception, and a database from an earlier version that already lost some
+// parts of a complete message never has that message rewritten.
+func TestConcatRetentionKeepsCompleteMessagesWhole(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0)
+	parts := []SMSPart{part(8, 61, 3, 1, "A"), part(8, 61, 3, 2, "B"), part(8, 61, 3, 3, "C")}
+	for i, p := range parts {
+		save(t, s, p, now.Add(time.Duration(i)*time.Hour))
+	}
+	countParts := func() int {
+		var n int
+		if err := s.DB().QueryRow(`SELECT COUNT(*) FROM sms_parts WHERE sim='sim1'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// Past the window for parts 1 and 2 but not for part 3: all kept.
+	if _, err := s.ExpireSMSParts(ctx, "sim1", now.Add(assembledPartRetention+90*time.Minute), time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := countParts(); n != 3 {
+		t.Fatalf("%d parts left, want the whole message (3)", n)
+	}
+	// Simulate the per-part cleanup of earlier versions.
+	if _, err := s.DB().Exec(`DELETE FROM sms_parts WHERE seq<3`); err != nil {
+		t.Fatal(err)
+	}
+	p1 := parts[0]
+	p1.MessageID = "retransmitted-under-new-id"
+	if m, ins := save(t, s, p1, now.Add(2*time.Hour)); m != nil || ins {
+		t.Fatalf("retransmission of a delivered part: %+v inserted=%v", m, ins)
+	}
+	rows, err := s.ListSMS(ctx, "sim1", 10)
+	if err != nil || len(rows) != 1 || rows[0].Content != "ABC" {
+		t.Fatalf("archived message %+v %v", rows, err)
+	}
+	// Past the window for the last part: the whole message's parts go.
+	if _, err := s.ExpireSMSParts(ctx, "sim1", now.Add(assembledPartRetention+3*time.Hour), time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := countParts(); n != 0 {
+		t.Fatalf("%d parts left after the window", n)
+	}
+}
+
+// Rows from before the complete flag: a finished group is complete when its
+// message was stored without the incomplete marker.
+func TestConcatMigrationMarksCompleteGroups(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		schema,
+		`CREATE TABLE sms_parts (id INTEGER PRIMARY KEY AUTOINCREMENT, sim TEXT NOT NULL, sender TEXT NOT NULL, ref_bits INTEGER NOT NULL, ref INTEGER NOT NULL, total INTEGER NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, content TEXT NOT NULL, at TEXT NOT NULL, received_at INTEGER NOT NULL, assembled_id TEXT NOT NULL DEFAULT '', sender_key TEXT NOT NULL DEFAULT '', alphabet TEXT NOT NULL DEFAULT '', payload BLOB, lang_lock INTEGER NOT NULL DEFAULT -1, lang_shift INTEGER NOT NULL DEFAULT -1, group_id TEXT NOT NULL DEFAULT '', standalone INTEGER NOT NULL DEFAULT 0, UNIQUE (sim, message_id))`,
+		`INSERT INTO sms (sim, message_id, direction, peer, content, at, state) VALUES ('sim1','done','in','+15550100001','AB','2026-01-02T03:04:01Z',''), ('sim1','gap','in','+15550100001','[incomplete] C[…]','2026-01-02T03:04:01Z','')`,
+		`INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, assembled_id, group_id) VALUES
+		 ('sim1','+15550100001','+15550100001',8,1,2,2,'d2','B','2026-01-02T03:04:02Z',1,'done','d1'),
+		 ('sim1','+15550100001','+15550100001',8,2,2,1,'g1','C','2026-01-02T03:04:01Z',1,'gap','g1')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got := map[string]bool{}
+	rows, err := s.DB().Query(`SELECT message_id, complete FROM sms_parts`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		var c bool
+		if err := rows.Scan(&id, &c); err != nil {
+			t.Fatal(err)
+		}
+		got[id] = c
+	}
+	rows.Close()
+	if !got["d2"] || got["g1"] {
+		t.Fatalf("complete flags after migration: %v", got)
+	}
+}
