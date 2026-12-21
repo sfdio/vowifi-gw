@@ -44,10 +44,12 @@ notify:
 #   # disabled: true
 
 # sms:
-#   concat_timeout: 24h   # multipart SMS missing parts after this are stored with "[incomplete]"
-#   concat_scts_window: 5m  # parts whose service-centre timestamps differ more never join (1s..1h)
-#   concat_part_spread: 1m  # parts closer than this complete at once; wider ones wait concat_hold (0 = hold every multipart SMS)
-#   concat_hold: 30s        # how long such a message waits for competing parts (1s..10m)
+#   # Multipart SMS follow the Android (AOSP) reassembly model (README "长短信").
+#   # Parts still missing after this are stored as one "[incomplete] …" message
+#   # (Android drops them after 7 days; 168h matches its age). At least 1m.
+#   concat_timeout: 24h
+#   # concat_scts_window / concat_part_spread / concat_hold are deprecated and
+#   # ignored (a warning is logged at startup); remove them.
 
 # ---- Managed egress (optional) ----
 # vowifid runs sing-box (and optionally Xray-core) as separate child

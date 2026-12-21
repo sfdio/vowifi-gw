@@ -307,101 +307,114 @@ health:
 
 ## 长短信（级联短信）
 
-核心把每个分段（UDH IEI 0x00 8 位参考号 / 0x08 16 位参考号）单独交给网关并在网关持久化后才回 RP-ACK。
-网关在 SQLite 的 `sms_parts` 表里按 (SIM, 规范化后的发送方, 参考号位数, 参考号, 总段数, 分组, 序号) 保存分段：
+核心把每个分段（UDH IEI 0x00 8 位参考号 / 0x08 16 位参考号）单独交给网关，网关把分段持久化后核心才回 RP-ACK。
+重组采用 **Android（AOSP）的模型**：行为移植自 AOSP `frameworks/opt/telephony` 的
+[`InboundSmsHandler`、`InboundSmsTracker`、`SmsBroadcastUndelivered`](https://android.googlesource.com/platform/frameworks/opt/telephony/+/refs/heads/main/src/java/com/android/internal/telephony/)
+（Copyright (C) 2013 The Android Open Source Project，Apache License 2.0）。Go 代码是按其行为重新编写的，没有逐行翻译 Java 代码；
+署名见 [NOTICE](NOTICE) 和 `internal/store/concat.go` 文件头。
+
+### 模型
+
+- **原始分段表**：每个分段先写入 SQLite 的 `sms_parts` 表（对应 Android 的 raw 表），键为
+  (SIM, 发送方, 参考号, 总段数, 序号)。在 Android 的键之外，网关还区分几项**同一条短信各分段一定相同、又能低成本明确判断**的信息：
+  - 参考号位数（8 位与 16 位是两个参考号空间，数值相同也不会互相拼接或替换）；
+  - 规范化发送方含号码类型（见下）；
+  - 编码：字母表与 GSM-7 语言表。已知编码不同的分段**永不**拼在一起、也不互相替换；编码未知（旧核心未上报）的分段与任何编码兼容。
+- **完全重复 → 丢弃**：同键、同序号、同短信中心时间戳（SCTS，Android 的 `date`）、同正文的分段，无论之前那份还在等待还是已经送达，都按重传丢弃。
+  （SCTS 缺失 / 为零 / 无法解析时，要求时间戳文本相同且接收时间相差不超过 1 小时。）核心给的 message_id 相同且身份相符也视为重传（见下文“分段 id”）。
+- **同键同序号、内容不同 → 替换**：等待中的旧分段被删除，由新分段取代（Android 的行为）。网关为此记一条 WARN 日志
+  （`replaced=<旧分段 id>`），被替换分段的文字**不会**送达。
+- **齐全 → 拼接、送达一次**：当某键的 1..总段数 全部到齐，按序号拼接，写入 `sms` 表并与通知 outbox 在**同一个事务**里提交（提交后核心才 ACK），
+  只通知一次；这些分段随即“关闭”（对应 Android 的 `deleted=1`），保留用于识别迟到的重传。
+- **超时 → 以不完整短信送达（与 Android 不同）**：Android 把 7 天仍不齐的分段直接删除；网关不能悄悄丢文字，所以某键最早的等待分段
+  超过 `sms.concat_timeout`（默认 24h，设成 `168h` 即与 Android 的 7 天一致）后，该键所有等待分段合成**一条** `[incomplete] …` 短信保存并通知，
+  缺的段用 `[…]` 占位。同一键下若混有两种已知编码，各自成一条；编码未知的分段在只有一种已知编码时并入它，否则单独成一条，不去猜。
+- **超时之后才到的分段是一条新短信**：它重新等待，到它自己的超时再以 `[incomplete] …` 单独送达；已保存的短信**不会**被补写或改写。
+- **已保存的短信不可变**：`sms` 表里的记录一旦写入就不再修改（重组只做 INSERT；同一批分段在清理后重来，推导出的 id 已被占用时换用下一个空闲 id 另存）。
+- **整组保留**：已送达短信的分段保留 7 天，按**整条短信最后一个分段**的接收时间整组清理，不会只删其中几段。
+- **重启安全**：分段和截止时间都在数据库里。定时清理在启动时立即运行一次，之后按数据库报告的最早截止时间（最早等待分段的超时）设定唤醒，
+  所以重启前已在库里的分段会按时以不完整短信送达，不必等新分段或下一次周期清理（周期为 `concat_timeout/4`，最多 1 分钟）。
+
+其余保持不变：
 
 - **发送方规范化（保守）**：同一条短信的各分段带的是同一个 TP-OA，所以只去掉不影响身份的格式：
   `+15550100001`、`tel:+1-555-010-0001`、`sip:+15550100001@…;user=phone` 视为同一发送方；
   但带 `+` 的国际号码与不带 `+` 的同样数字（TON 未知 / 国内格式）、纯数字的字母发送方与同数字的短号码、
   大小写或空格不同的字母发送方都视为**不同**发送方。核心随分段上报号码类型（`sender_kind`：alphanumeric / international / national …）。
 - **先拼原始数据再解码**：核心随每个分段交出未解码的用户数据（GSM-7 为去掉填充位后的 septet，UCS-2 / 8 位为原始字节）
-  和语言表 ID，网关把同一编码的连续分段拼起来再解码。这样跨分段的 GSM-7 转义字符（如 `€`）
-  和被拆开的 UTF-16 代理对（emoji、生僻字）都能正确还原；单个分段因此不再被判为乱码而拒收。
-  缺原始数据的分段退回按各段文本拼接；编码（或 GSM-7 语言表）不同的分段不会拼进同一条短信。
-- **归属判断（宁可不拼，不猜）**：新分段只会并入满足全部条件的分组（尚未拼完的分组，或超时后已按不完整保存的分组）：
-  同 SIM、同发送方、同参考号位数 / 参考号 / 总段数；该分组**缺**这个序号；编码兼容；
-  与分组内每个分段的短信中心时间戳（SCTS）相差不超过 `sms.concat_scts_window`（默认 **5 分钟**，可设 1s–1h）；
-  任一方时间戳缺失、为零或无法解析时，改按网关收到的时间比较（1 小时）。
-  同一条短信的各分段由发送方连续提交，SCTS 通常只差几秒；相隔几十分钟、复用同一参考号的两条短信因此不会互为候选，
-  无论 A1、A2、B1、B2 以什么顺序到达都不会拼成 A1B2 / B1A2（两条短信的 SCTS 相差超过该窗口时）。
-  窗口之内也可能有两条复用参考号的短信，由下面的规则处理（含可保证的范围与限制）。
-  - **何时拼成一条（`sms.concat_part_spread`，默认 1 分钟；`sms.concat_hold`，默认 30 秒）**：网关把同一键下尚未拼完的分段
-    放在一起考虑，列出每一种“每个序号各取一段、两两满足上述条件”的组合（候选）。共用分段的候选互相竞争。
-    - 没有竞争、且各段 SCTS 最大差值**小于** `concat_part_spread` → 最后一段到达时立即拼好并通知（绝大多数短信）。
-    - 没有竞争、但各段相差较大（仍在 `concat_scts_window` 内）→ **暂缓**：同一键在 `concat_hold` 内没有再收到分段才拼好
-      （由定时清理在暂缓结束时完成，仍按完整短信保存和通知；每次清理都返回最早的截止时间——暂缓结束或最早分段超时——并据此重新设定唤醒，
-      所以重启时已在数据库中暂缓的分段也会按时完成，而不必等新分段到达或下一次周期清理）。期间到达的竞争分段会参与重新判断。
-    - 有竞争、且所有竞争分段都已到齐 → 取“每条短信内部最大 SCTS 差值最小”的那一种分法（A1A2 + B1B2 优于 A1B2 + B1A2）；
-      若有两种分法同样好，**不猜**，等到超时各段分别按不完整保存。
-    - 有竞争、分段未到齐 → 只有在 `concat_part_spread` 之内、且与之竞争的都在其外的候选才立即拼好；其余等待。
-    - 同一条短信被重新提交（各候选同序号内容相同）→ 拼差值最小的那一份。
-    - 超时仍未拼成：分段到达时所入的“暂定分组”取决于到达顺序，**不**决定超时后的结果。超时处理把同一键下所有未拼完的分段放在一起，
-      把“可能属于同一条短信”（序号不同、编码兼容、SCTS 在窗口内）的分段连成若干连通块，块内最早收到的分段超时、且块内没有分段处于暂缓期时，整块一起处理：
-      - 块内任意两段都可能同属一条 → 没有竞争，合为一条不完整短信；
-      - 否则列出块内所有“两两可同属一条”的最大分段集合，它们互相竞争：SCTS 差值小于 `concat_part_spread`、且与之竞争的集合都不满足这一点的，
-        合为一条；同一条短信的重发副本（同序号内容相同）取差值最小的一份；其余分段重新按上述规则判断；
-      - 仍无法判定的分段逐段单独按不完整保存。各序号齐全却未被拼成的分组同样逐段保存，不会作为“完整短信”保存一个猜测。
-      - 每条结果按分段的行 ID 绑定到自己的短信记录（一段只属于一条短信）；迟到分段补全时还会校验该短信关联的分段正好是参与拼接的分段。
-        旧版本留下的“多个分组指向同一条短信”的记录不会再被迟到分段原地改写，迟到分段单独保存。
-  - 超时后才到的分段若能补进已按不完整保存的短信（且只匹配这一条），原地补全；同时还能匹配其他分组时，单独按不完整保存并立即通知。
-  - **保证与限制**（`TestConcatGapTable*` 对两条 2 段短信、段间相差 1 秒、两条短信首段相差 1s/30s/2m/4m/6m/30m 的全部 24 种到达顺序逐一验证）：
-    - 默认设置下，两条复用参考号的短信首段 SCTS 相差超过 `concat_part_spread`（且竞争分段在 `concat_hold` 内先后到达）时，
-      不会拼成 A1B2 / B1A2：2m、4m、6m、30m 均为 24/24 正确拼成两条。
-    - 相差小于 `concat_part_spread` 时，如果最先到达的两段恰好是两条短信的互补段（如 A1、B2），它们与一条正常短信**无法区分**，
-      会被立即拼成一条（1s、30s 下 24 种顺序中有 8 种）。把 `concat_part_spread` 设为 `0` 后，每条长短信都暂缓 `concat_hold` 再拼，
-      上述各间隔均为 24/24 正确；代价是每条长短信晚 `concat_hold` 送达。也可设成较小值（如 `10s`）折中：差值不小于它的正常短信只是晚到，不会丢。
-    - 两条短信 SCTS 相同（A1 与 B1 同秒、A2 与 B2 同秒）时，各种分法同样好，无法区分。分段齐全时，**只有**开启全量等待
-      （`concat_part_spread: 0`）时才保证不串接（只按不完整逐段保存）；缺段、直到超时都凑不齐的情况两种设置下都不串接（见下表）。
-      默认设置下，若最先到达的两段恰好是 A1、B2，
-      它们在 `concat_part_spread` 之内、当时又没有竞争分段，会被**立即**拼成一条（24 种顺序中 8 种串接、8 种正确、8 种只存残缺内容）。
-    - 竞争分段间隔超过 `concat_hold` 到达时，先到的一组可能已按其自身拼好。
-    - 超时前若同一键刚收到尚未超时的分段、其 `concat_hold` 尚未结束，或某组正在暂缓等待，超时处理会顺延到暂缓结束（最多晚 `concat_hold`），
-      暂缓中的整套分法（所有相关分段）都不会被提前按残缺保存。
-    - 这是排列意义上的结论，不代表真实网络中的串接率。
-  - **实测**（每格为全部 24 种到达顺序；每条短信内各段 SCTS 相差 1 秒，四个分段依次间隔 1 秒到达；“全量等待”= `concat_part_spread: 0`，`concat_hold` 30s；
-    由 `TestConcatGapTable*`、`TestExpireMissingLastPartsNeverMixes` 及复审探针测得）：
-
-    | 场景 | 首段时间差 | 默认设置 | 全量等待 |
-    | --- | --- | --- | --- |
-    | 两条两段短信 | 同秒（第二段也同秒） | 串接 8，正确 8，只存残缺 8 | 只存残缺 24 |
-    | 两条两段短信 | 1s、30s | 串接 8，正确 16 | 正确 24 |
-    | 两条两段短信 | 2m、4m、6m、30m | 正确 24 | 正确 24 |
-    | 两条三段短信，都缺第 3 段（超时后） | 0s、1s、30s | 逐段残缺 24，串接 0 | 逐段残缺 24，串接 0 |
-    | 两条三段短信，都缺第 3 段（超时后） | 2m、4m | 每条各自成一条残缺 24，串接 0 | 逐段残缺 24，串接 0 |
-    | 两条三段短信，都缺第 3 段（超时后） | 6m（超出 SCTS 窗口） | 每条各自成一条残缺 24 | 每条各自成一条残缺 24 |
-
-    缺段且有竞争时，只有“段间差值在 `concat_part_spread` 之内、竞争者都不在”的分段才合为一条；全量等待下没有分段满足这一点，因此逐段保存（不丢、不串，但分成多条）。
-  - 同序号、同内容、同时间戳、**且编码兼容**（编码与 GSM-7 语言表相同，或任一方未知）的分段视为重发并忽略；
-    同内容但编码不同（如 UCS-2 与 GSM-7）或时间戳不同的分段可能是另一条短信，单独成组，不再丢弃。
-- 乱序到达会按序号拼接，重传的分段按 message_id 去重；全部到齐后才写入 `sms` 表并只通知一次。
-  分段的 message_id 包含参考号位数、号码类型（`sender_kind`，已知时）和编码（含 GSM-7 语言表），
-  所以参考号数值相同的 8 位与 16 位分段、数字短号码 `88` 与显示为 `88` 的字母发送方、同文字的 UCS-2 与 GSM-7 分段
-  都不会互相误判为重传。两层去重（按 message_id、按“同序号同内容同时间戳”）与分组使用同一套条件：
-  同一规范化发送方（含号码类型）、参考号位数相同（任一方未上报则不限）、编码兼容。即使 id 相同（旧版本核心生成的 id），
-  只要这些条件不符，网关也换用包含身份信息的派生 id 分别保存。
-  **兼容性变化**：本版本起分段 id 的格式改变（8 位参考号的分段 id 也变了）。升级前已保存的分段在升级后重传时，
-  按“同序号、同内容、同时间戳、发送方类型相同、编码相同或未知”的规则仍识别为重传。
-- 超过 `sms.concat_timeout`（默认 24h）仍缺段的短信会以 `[incomplete] ` 开头保存并通知，缺的段用 `[…]` 占位。
-  之后迟到的缺失分段（按上面的归属规则只匹配到这一条时）会补进这条短信并原地更新，再推送一次更新后的全文
-  （通知 id 为 `sms:<sim>:<message_id>:r<分段数>`），而不是另起一组、过一天再报一条残缺短信。
-- 序号为 0、序号大于总段数、总段数为 0 的分段不再拒收（拒收会让网络无限重发，并可能卡住之后的所有短信），按普通短信保存。
-- 分段在重启后仍保留；已拼好的分段保留 7 天用于识别迟到的重传。保留期按**整条短信最后一个分段**的接收时间计算，
-  到期后整组一起清理，不会只删掉其中几段。已完整保存的短信记录为“已完成”，之后任何分段都不会再改写它
-  （不会被降级成 `[incomplete] …`）：仍能对上该短信的分段按重传忽略；整组清理之后才到的重传无从比对，按新分段处理，
-  超时后另存为一条不完整短信，原有完整短信不受影响。旧数据库启动时自动迁移（`sms` 表里没有 `[incomplete] ` 前缀的已拼短信视为已完成）。
-- “是否仍可补全”记在 `sms` 表的短信记录自身（`incomplete` 列），分段清理后依然有效。只有 `incomplete=1` 的记录会被迟到分段原地更新，
-  更新语句带此条件并校验受影响行数；分段记录与短信记录不一致时以短信记录为准。拼好的短信 id 由分段 id 推导：
-  整组清理后同一批首段重传、超时，推导出的 id 与旧记录相同时，**不会**沿用或关联旧记录，而是换用下一个空闲 id 另存
-  （因此可能多出一条 `[incomplete] …` 通知，但旧的完整短信不会被改写）。旧数据库升级时自动加列：
-  带 `[incomplete] ` 前缀且仍有未完成分组指向的记录标为可补全，其余（包括正文碰巧以该前缀开头的普通短信）一律视为已完成。
+  和语言表 ID，网关把同一编码的连续分段拼起来再**一次**解码。这样跨分段的 GSM-7 转义字符（如 `€`）、
+  被拆开的 UTF-16 代理对（emoji、生僻字）和 GB18030 等多字节序列都能正确还原。缺原始数据的分段退回按各段文本拼接。
+- **分段 id**：分段的 message_id 包含参考号位数、号码类型（已知时）和编码。旧版本核心生成的 id 可能缺这些信息，
+  同一 id 下身份（参考号位数——任一方未上报则不限——、发送方键、编码兼容性）不符的分段改用包含身份信息的派生 id 分别保存。
+- 序号为 0、序号大于总段数、总段数为 0 的分段不拒收（拒收会让网络无限重发，并可能卡住之后的所有短信），按普通短信保存。
+- `sms` 表的 `incomplete` 列标记超时送达的不完整短信（仅供参考，不再用于改写）。
 
 ```yaml
 sms:
-  concat_timeout: 24h      # 至少 1m
-  concat_scts_window: 5m   # 同一条短信各分段 SCTS 的最大差值，1s–1h；调大会让复用参考号的短信更容易被判为有歧义
-  concat_part_spread: 1m   # 各段 SCTS 差值小于它即时拼好，否则暂缓 concat_hold；0 = 每条长短信都暂缓；0–concat_scts_window
-  concat_hold: 30s         # 暂缓时长（从同一键最后收到分段算起），1s–10m，须小于 concat_timeout
+  concat_timeout: 24h      # 至少 1m；设成 168h 与 Android 的 7 天一致
 ```
+
+### 升级与兼容性
+
+- **数据库迁移（自动，单个事务）**：旧版本的 `sms_parts` 启动时就地升级：补齐缺少的列；更早版本的发送方键按当前规则重算；
+  删除上一版分组模型的列与索引（`group_id`、`standalone`、`complete`、`sms_parts_open_group` 等），并在 `PRAGMA user_version` 记录版本 1。
+  等待中的分段继续等待（按新键）；已送达的分段保留到保留期结束，仍用于识别重传。上一版可能留下“同键同序号的多个等待分段”，
+  它们都不会丢：拼接时取最后收到的那一份，其余的到超时各自以不完整短信送达。
+- **已弃用的配置项**：`sms.concat_scts_window`、`sms.concat_part_spread`、`sms.concat_hold` 不再有任何作用。为了让现有配置还能加载，
+  它们仍被接受（任意值），启动时每项记一条 WARN 日志；请从配置中删除。
+- **行为变化**：
+  - 不再有暂缓（hold）：每条长短信在最后一段到达时立即送达。
+  - 不再按 SCTS 窗口 / 段间差值判断归属：同键分段一律按上面的模型处理（见“已知限制”）。
+  - 超时后到达的分段不再补写已保存的不完整短信，也不再产生 `sms:<sim>:<message_id>:r<分段数>` 形式的更新通知；
+    升级前已排队的此类通知仍能正常取回正文。
+  - Go API：`store.PartResult.SettleAt`、`store.SMS.Revision`、`Store.SetSCTSWindow`、`Store.SetConcatSettle` 及相关常量已删除；
+    `store.PartResult` 新增 `Replaced`（被替换分段的 id）。
+
+### 已知限制
+
+以下情形与 Android 相同，属于接受的限制：同一发送方在同一参考号、同一总段数下**交错**发来两条短信（参考号被复用）时，
+模型没有区分它们的依据——同序号的后到分段替换先到的，不同序号的分段会被拼在一起。上一版用 SCTS 时间窗、段间差值和暂缓
+来区分这类情况，复杂且仍有无法判定的情形，现已移除。实测（两条 2 段短信 A、B，四段全部 24 种到达顺序，首段 SCTS 相差 1s 到 30m 结果相同）：
+正确拼成 A1A2 + B1B2 的 8 种，串接（A1B2 / B1A2）12 种，其余 4 种只得到其中一条、另一条的分段被替换；
+两条 3 段短信都缺第 3 段时，24 种顺序都会有分段被替换、12 种出现串接。不同发送方、不同 SIM、不同参考号位数 / 参考号 / 总段数、
+已知编码不同的短信不受影响。真实网络中同一发送方在短时间内复用同一参考号的情况很少见，因为发送端通常按条递增参考号。
+
+上一版评审中写下、期望比该模型更严格（或测试已移除功能）的测试**没有删除**，而是移到构建标签 `strictconcat` 后面，
+原样保留（只把对已删除设置 / 字段的引用改成注释或常量），用 `go test -tags strictconcat ./internal/store/ ./internal/gateway/` 运行，
+**预期失败**，每个失败即对应下表中的一项限制。CI 只检查它们能编译（`go vet -tags strictconcat`）。
+
+| 测试（`internal/store/concat_strict_test.go`，除注明外） | 场景 | 为什么在 AOSP 模型下不成立 |
+| --- | --- | --- |
+| `TestConcatReferenceReuseWhileOpenDoesNotMerge` | A1 等待中，B 复用参考号（B1、B2）；C2 等待中，两小时后 D1 复用参考号 | B1 替换 A1（A1 不送达）；D1 与 C2 拼成一条 |
+| `TestConcatTimeoutStoresIncompleteAndSurvivesRestart` | 超时保存 `[incomplete] P1P2P3[…]` 后 P4 才到 | 迟到分段不再补写已保存的短信，单独成一条（前半段的超时 / 重启行为由 `TestAOSPTimeoutStoresIncomplete`、`TestAOSPRestart` 覆盖） |
+| `TestConcatDefaultSCTSWindowSeparatesReusedReference` | A1 等待中，6 分钟后的 B2、B1 | 没有 SCTS 窗口：B2 与 A1 立即拼成一条 |
+| `TestConcatRetentionKeepsCompleteMessagesWhole` | 旧版本已逐段删掉部分分段的已完成短信，其第 1 段以新 id 重传 | 已无对应分段可比对，重传作为新分段等待（原短信不被改写；整组保留由 `TestEdgeRetentionPreservesArchivedSMS` 覆盖） |
+| `TestConcatInterleavedSameReferenceNeverCrossAssembles` | A1 B1 A2 B2 交错 | B1 替换 A1，B1+A2 拼成一条 |
+| `TestConcatIdenticalFirstPartsOfTwoMessagesAreBothKept` | 两条首段文字相同、SCTS 不同的短信交错 | 第二个首段替换第一个，只送达一条完整短信 |
+| `TestConcatLateFillAmbiguousIsStoredStandalone` | 超时后迟到的分段可补进两条不完整短信 | 迟到分段等自己的超时才送达，不再立即单独保存 |
+| `TestSplitPartsLinkToTheirOwnMessage` | A1、B2、C1 同键，超时 | C1 替换 A1，C1+B2 合成一条不完整短信 |
+| `TestLatePartLeavesSharedMessageAlone` | 同上，再模拟旧版本的共享关联并送来迟到分段 | 同上；且被替换的 A1 已不存在 |
+| `TestExpireMissingLastPartsNeverMixes` | 两条 3 段短信都缺第 3 段，全部 24 种顺序 | 同序号替换、不同序号拼接 |
+| `TestExpiryWaitsForRunningHold` | 暂缓期间到达的分段参与判断 | 没有暂缓；B1 替换 A1，X2 立即与之拼接 |
+| `TestConcatGapTableDefaults` | 两条 2 段短信，首段间隔 1s–30m，24 种顺序 | 见上文实测 |
+| `TestConcatGapTableHoldEveryMessage` | 同上，原为“全量暂缓”设置 | 设置已删除，同上 |
+| `TestConcatLooseMessageCompletesAfterHold` | 段间 SCTS 相差 90 秒的短信先暂缓 | 没有暂缓，最后一段到达即送达 |
+| `TestConcatUndecidablePairsSplitAtTimeout` | 两条无法区分的短信，原期望逐段不完整保存 | 各段到齐即拼接送达 |
+| `TestSweepReportsNextDeadline` | 清理报告暂缓结束时间 | 没有暂缓；只报告最早等待分段的超时（由 `TestAOSPTimeoutStoresIncomplete` 覆盖） |
+| `TestLifecycleMissingThirdSegments` | A1 B2 A2 B1（3 段，缺第 3 段） | 替换后剩下 B1+A2 |
+| `TestLifecycleLatePartAfterAmbiguousSplit` | 超时拆分后迟到的 B1 补全 B2 | 不再拆分、也不再补写 |
+| `TestLifecycleHoldOverlapsTimeout` | 暂缓与超时重叠 | 没有暂缓；B1 替换 A1，A2 立即与之拼接 |
+| `TestEdgeAllFourPartArrivalOrders` | 两条 2 段短信相差 30 分钟，24 种顺序，期望零串接 | 见上文实测 |
+| `TestIncompleteFlagMigration` | 旧库迁移后迟到分段补全不完整短信 | 不再补写（`incomplete` 列迁移仍由 `TestAOSPMigratesGroupedModel` 等覆盖） |
+| `TestAdditionalLateCompletionAfterFullPurge` | 超时后 B、C 迟到补全为 ABC | 迟到分段单独成一条；原记录不变的要求依然成立 |
+| `TestFollowupInterleavedReference` | 两条短信相差 30 分钟、A2 在 B1 之后到达 | B1 替换 A1，B1+A2 拼成一条 |
+| `TestStoreSMSHeldMultipartCompletesAfterHold`（`internal/gateway/concat_strict_test.go`） | 网关在暂缓结束时唤醒清理 | 没有暂缓，立即送达 |
+
+另有两个只测试已删除内部实现的测试被删除：`TestHeldPlanMarksAllItsParts`（暂缓方案的内部函数 `decideSettle`）和
+`TestConcatMigrationMarksCompleteGroups`（上一版 `complete` 列的迁移，该列已删除）。`TestExpireUncontestedPartsStayTogether`
+去掉了“全量暂缓”那一轮（设置已不存在），`TestLifecycleHeldMessageAfterRestart` 去掉了对 `SettleAt` 的引用，
+`internal/config` 中原属于 `TestNotifyRetryAndPrivacyConfig` 的 SCTS / 暂缓配置断言改为新的 `TestSMSConcatConfig`（检查弃用项仍可加载）。
+其余并发 / 存储 / 通知相关测试未改动。
 
 ## 通知
 
@@ -423,7 +436,7 @@ notify:
 `id` 形如 `sms:<sim>:<message_id>` / `call:<sim>:<call_id>`，接收端可用来去重；隐藏正文时带 `"body_hidden":true`。
 
 **至少一次投递与去重**：每个 Webhook 请求带请求头 `Idempotency-Key` 和 `X-Vowifi-Event-Id`，值与 JSON 的 `id` 相同，
-同一事件在重试和重启后都不变（长短信被迟到分段补全时，`id` 末尾带 `:r<分段数>`，是一条新事件）。
+同一事件在重试和重启后都不变（旧版本在长短信被迟到分段补全时会发出 `id` 末尾带 `:r<分段数>` 的新事件；现在迟到分段单独成一条短信，不再产生这种 id）。
 HTTP 成功后若把记录标为“已发送”失败（数据库忙 / 锁定 / 写入出错），网关**不会立即重发**：该记录在本进程内被挂起，
 按 100ms 起翻倍（上限 30 秒）重试本地写回，直到写入成功；进程退出前再试一次。
 只有在写回成功前进程崩溃或重启时才会再次推送，因此接收端应按 `Idempotency-Key`（或 `id`）去重。
@@ -516,6 +529,7 @@ CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...
 CGO_ENABLED=1 go vet ./... && CGO_ENABLED=1 go test ./...   # 含 AMR-NB 编解码往返测试
 CGO_ENABLED=1 go test -race ./core/internal/vowifi/imscore/ ./internal/...
 CGO_ENABLED=1 go vet -tags pcsc ./... && CGO_ENABLED=1 go test -tags pcsc ./internal/...   # 需 libpcsclite-dev
+go test -tags strictconcat ./internal/store/ ./internal/gateway/   # 长短信“已知限制”的测试，预期失败（见上文）
 (cd core/third_party/swu-go && go vet ./... && go test ./...)   # 内置的 swu-go 是独立模块
 # 出口的真实二进制集成测试（PATH 里没有 sing-box / xray 时自动跳过）
 VOWIFID_SINGBOX=/usr/local/bin/sing-box VOWIFID_XRAY=/usr/local/bin/xray go test -run Real -v ./internal/egress/
@@ -525,7 +539,7 @@ go test ./internal/egress/ -run Golden -update
 
 CGO_ENABLED=1 需要 gcc 和 g++（AMR-NB 是 C/C++ 源码）。
 
-GitHub Actions（`.github/workflows/ci.yml`）在每次推送到 main 和每个 PR 上运行：gofmt 检查；`go vet`（CGO_ENABLED=0 / 1）；
+GitHub Actions（`.github/workflows/ci.yml`）在每次推送到 main 和每个 PR 上运行：gofmt 检查；`go vet`（CGO_ENABLED=0 / 1，另检查 `-tags strictconcat` 的测试能编译）；
 `go build` + `go test` 在 ubuntu-latest（amd64）和 ubuntu-24.04-arm（arm64）上各跑 CGO_ENABLED=0 和 1；
 安装 libpcsclite-dev 后 `-tags pcsc` 的 vet / build / test（两种架构）；`-race` 跑 `internal/...` 和 imscore；
 内置 swu-go 模块单独 vet / test。Go 版本取自 go.mod，模块与构建缓存由 setup-go 按 go.sum 缓存。不需要任何密钥。
@@ -539,6 +553,7 @@ GitHub Actions（`.github/workflows/ci.yml`）在每次推送到 main 和每个 
 | [iebb/NekokoLPA2](https://github.com/iebb/NekokoLPA2) | MIT | `mobilecore/` 整体导入为 `core/`（提交 ef0673a5）：IKEv2/EAP-AKA、ESP、IMS 注册、SMS、通话与 RTP |
 | swu-go（随 NekokoLPA2 附带，作者 iniwex5） | MIT | `core/third_party/swu-go`：SWu IKEv2/IPsec |
 | opencore-amr | Apache-2.0 | `core/third_party/opencore-amr`：AMR-NB 编解码（Linux cgo 构建时经 `core/internal/amrnb` 从源码编译） |
+| [AOSP frameworks/opt/telephony](https://android.googlesource.com/platform/frameworks/opt/telephony/) | Apache-2.0 | 长短信重组模型（`InboundSmsHandler` / `InboundSmsTracker` / `SmsBroadcastUndelivered` 的行为，移植到 `internal/store/concat.go`，Go 代码重新编写） |
 | 运营商配置数据（随 NekokoLPA2 附带） | MIT | `core/internal/vowifi/carrier/data` |
 | emiago/sipgo、gVisor、modernc.org/sqlite、ebfe/scard、gobwas/ws 等 | 见 go.mod | 作为依赖引用 |
 
@@ -556,5 +571,5 @@ GitHub Actions（`.github/workflows/ci.yml`）在每次推送到 main 和每个 
 ## 许可
 
 MIT（见 `LICENSE`）。第三方组件见 `NOTICE`：NekokoLPA2 mobilecore（MIT）、swu-go（MIT）、
-opencore-amr（Apache-2.0）、运营商配置数据（MIT）及各 Go 依赖的原许可。
+opencore-amr（Apache-2.0）、AOSP 长短信重组模型（Apache-2.0）、运营商配置数据（MIT）及各 Go 依赖的原许可。
 未复制任何 GPL 或受限许可项目的代码。sing-box（GPL）/ Xray-core（MPL）只作为用户自行安装的外部程序运行，未链接进本程序。
