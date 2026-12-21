@@ -20,6 +20,10 @@ type Store struct {
 	// sctsWindow (nanoseconds; 0: DefaultSCTSWindow) is how far apart the
 	// service-centre timestamps of two parts of one multipart SMS may be.
 	sctsWindow atomic.Int64
+	// partSpreadSet (nanoseconds + 1; 0: DefaultPartSpread) and settleHold
+	// (nanoseconds; 0: DefaultSettleHold), see SetConcatSettle.
+	partSpreadSet atomic.Int64
+	settleHold    atomic.Int64
 }
 
 // SMS is one stored message.

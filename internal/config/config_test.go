@@ -193,6 +193,22 @@ notify:
 			t.Fatalf("concat_scts_window %s accepted", w)
 		}
 	}
+	if cfg.SMS.ConcatPartSpread == nil || *cfg.SMS.ConcatPartSpread != DefaultConcatPartSpread || cfg.SMS.ConcatHold != DefaultConcatHold {
+		t.Fatalf("part spread %v hold %v", cfg.SMS.ConcatPartSpread, cfg.SMS.ConcatHold)
+	}
+	zero, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_part_spread: 0s, concat_hold: 5s}\n"))
+	if err != nil || zero.SMS.ConcatPartSpread == nil || *zero.SMS.ConcatPartSpread != 0 || zero.SMS.ConcatHold != 5*time.Second {
+		t.Fatalf("explicit part spread 0: %+v %v", zero.SMS, err)
+	}
+	narrow, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_scts_window: 30s}\n"))
+	if err != nil || *narrow.SMS.ConcatPartSpread != 30*time.Second {
+		t.Fatalf("part spread follows a narrow window: %+v %v", narrow.SMS, err)
+	}
+	for _, bad := range []string{"concat_part_spread: 10m", "concat_part_spread: -1s", "concat_hold: 500ms", "concat_hold: 11m"} {
+		if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {" + bad + "}\n")); err == nil {
+			t.Fatalf("%s accepted", bad)
+		}
+	}
 }
 
 func TestRecoveryConfig(t *testing.T) {

@@ -82,6 +82,9 @@ type Session struct {
 
 	concatTimeout time.Duration
 	clock         func() time.Time
+	// concatKick wakes the sweeper when a held multipart SMS may be
+	// completed (store.PartResult.SettleAt).
+	concatKick chan struct{}
 
 	// unattended recovery (supervisor.go)
 	recovery       config.Recovery
@@ -147,6 +150,7 @@ func NewSession(cfg config.SIM, deps Deps) *Session {
 		s.deviceCheck = func(t config.Transport) error { return DeviceAvailable(t, openTransport) }
 	}
 	s.kick = make(chan struct{}, 1)
+	s.concatKick = make(chan struct{}, 1)
 	store.SetConcatDecoder(mobilecore.DecodeConcatUserData)
 	if s.concatTimeout <= 0 {
 		s.concatTimeout = config.DefaultConcatTimeout
@@ -288,6 +292,20 @@ func (s *Session) StoreSMS(eventJSON string) error {
 			for _, m := range res.Messages {
 				s.log.Info("SMS stored", "message_id", m.MessageID, "revision", m.Revision)
 			}
+			if !res.SettleAt.IsZero() {
+				// A message held for competing parts: sweep when its hold
+				// ends (the sweeper's own tick is up to a minute later).
+				wait := res.SettleAt.Sub(s.now())
+				if wait < 0 {
+					wait = 0
+				}
+				time.AfterFunc(wait+50*time.Millisecond, func() {
+					select {
+					case s.concatKick <- struct{}{}:
+					default:
+					}
+				})
+			}
 			s.notify.Kick()
 			return nil
 		}
@@ -366,7 +384,11 @@ func (s *Session) concatSweeper() {
 			s.log.Warn("expiring SMS parts failed", "error", err)
 		}
 		for _, m := range expired {
-			s.log.Warn("multipart SMS stored incomplete after timeout", "message_id", m.MessageID)
+			if strings.HasPrefix(m.Content, store.IncompleteMarker) {
+				s.log.Warn("multipart SMS stored incomplete after timeout", "message_id", m.MessageID)
+			} else {
+				s.log.Info("SMS stored", "message_id", m.MessageID, "held", true)
+			}
 		}
 		if len(expired) > 0 {
 			s.notify.Kick()
@@ -375,6 +397,7 @@ func (s *Session) concatSweeper() {
 		case <-s.done:
 			return
 		case <-ticker.C:
+		case <-s.concatKick:
 		}
 	}
 }

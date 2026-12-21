@@ -374,27 +374,35 @@ type PartResult struct {
 	// stored incomplete after the timeout that a late part completed or
 	// extended (Revision > 0).
 	Messages []SMS
+	// SettleAt, when set, is when a message held back (its parts' SCTS
+	// spread exceeds the part spread, see SetConcatSettle) may be completed
+	// if no competing part arrives first: ExpireSMSParts at or after this
+	// time completes it.
+	SettleAt time.Time
 }
 
 // SaveSMSPart durably stores one part in one transaction with any message
 // it completes.
 //
-// Parts are matched to a message conservatively. A part joins a group
-// (open, or stored incomplete after the timeout) only when that group has
-// the same SIM, normalized sender (SenderKey), reference bits, reference
-// and total, is missing this sequence number, uses a compatible encoding,
-// and was submitted together with it: service-centre timestamps within the
-// SCTS window (DefaultSCTSWindow, SetSCTSWindow) of every part, or, when
-// either timestamp is unknown, the parts were received within
-// maxReceiveSpread. Exactly one such group: the
-// part joins it. None: it opens a new group. Several, and they are not
-// copies of one another: the part is ambiguous (two messages with the same
-// reference interleaved) and is stored on its own, incomplete, instead of
-// being guessed into one of them. Several messages with one key can be open
-// at the same time.
+// Parts are matched to a message conservatively. Parts can only belong
+// together with the same SIM, normalized sender (SenderKey), reference
+// bits, reference and total, different sequence numbers, a compatible
+// encoding, and service-centre timestamps within the SCTS window
+// (DefaultSCTSWindow, SetSCTSWindow) of each other, or, when either
+// timestamp is unknown, reception within maxReceiveSpread.
+//
+// A part that fits a message stored incomplete after the timeout completes
+// it in place when that is its only fit; when it also fits another group it
+// is stored on its own, incomplete. Otherwise the part waits with the other
+// open parts of its key, and settleKey decides which of them form a message:
+// at once for a message whose parts are within the part spread and that
+// nothing competes with (the usual case), after the hold for a wider one
+// (SetConcatSettle), by the narrowest way to use every competing part when
+// two messages reused the reference, and never by guessing between two
+// equally good ways (those wait for the timeout and are stored incomplete).
 //
 // A retransmission (same message_id, or same sequence number with identical
-// text and timestamp) is ignored.
+// text and timestamp and a compatible encoding) is ignored.
 //
 // hook (may be nil) runs inside the same transaction for every message in
 // the result, so the message and its notification outbox rows commit
@@ -464,17 +472,26 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		candidates = append(candidates, g)
 	}
 
+	late := false
+	for _, g := range candidates {
+		late = late || g.assembledID != ""
+	}
 	var target *partGroup
 	switch {
+	case !late:
+		// Only open groups fit: the part joins one of them provisionally
+		// (or opens its own), and settle decides which open parts form a
+		// message, looking at all of them together.
+		target = s.provisionalGroup(candidates, me)
 	case len(candidates) == 1:
 		target = candidates[0]
-	case len(candidates) > 1 && equivalent(candidates):
+	case equivalent(candidates):
 		// Copies of the same message (resubmitted with a new timestamp):
 		// whichever is completed, the text is the same. Fill the oldest.
 		target = candidates[0]
-	case len(candidates) > 1:
-		// Two messages reusing one reference are interleaved and this part
-		// fits both: store it on its own rather than guess.
+	default:
+		// The part fits a message stored incomplete after the timeout
+		// and another group: store it on its own rather than guess.
 		if err := insertPart(ctx, tx, k, p, now, p.MessageID, "", true); err != nil {
 			return res, err
 		}
@@ -522,14 +539,14 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		if err := insertPart(ctx, tx, k, p, now, target.id, "", false); err != nil {
 			return res, err
 		}
-		parts := sortedWith(target.parts, me)
-		if len(parts) == k.n {
-			m, err := s.assemble(ctx, tx, k, parts, target.id, "")
-			if err != nil {
-				return res, err
-			}
-			res.Messages = append(res.Messages, *m)
+	}
+	if k.n > 1 {
+		settled, err := s.settleKey(ctx, tx, k, now)
+		if err != nil {
+			return res, err
 		}
+		res.Messages = append(res.Messages, settled.messages...)
+		res.SettleAt = settled.settleAt
 	}
 	if err := runHook(ctx, tx, hook, res.Messages); err != nil {
 		return PartResult{}, err
@@ -944,7 +961,8 @@ func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []sto
 	return m, nil
 }
 
-// ExpireSMSParts stores every open message of sim whose first part arrived
+// ExpireSMSParts first completes the messages held back for competing parts
+// whose hold has passed (see SetConcatSettle). It then stores every open message of sim whose first part arrived
 // before now-timeout as an SMS marked IncompleteMarker (gaps shown as
 // MissingPartMarker) and returns those rows for notification. It also drops
 // the parts of finished messages whose last part was received before the
@@ -956,6 +974,12 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// First complete what the open parts determine by now (held messages
+	// whose hold has passed).
+	out, pending, err := s.settleSIM(ctx, tx, sim, now)
+	if err != nil {
+		return nil, err
+	}
 	cutoff := now.Add(-timeout).UnixMilli()
 	rows, err := tx.QueryContext(ctx, `SELECT group_id, sender_key, ref_bits, ref, total FROM sms_parts WHERE sim=? AND assembled_id='' GROUP BY group_id HAVING MIN(received_at) <= ? ORDER BY MIN(id)`, sim, cutoff)
 	if err != nil {
@@ -978,7 +1002,6 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	var out []SMS
 	for _, e := range groups {
 		parts, err := loadParts(ctx, tx, `sim=? AND group_id=? AND assembled_id=''`, sim, e.group)
 		if err != nil {
@@ -987,7 +1010,35 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 		if len(parts) == 0 {
 			continue
 		}
+		waiting := false
+		for _, p := range parts {
+			waiting = waiting || pending[p.rowID]
+		}
+		if waiting {
+			continue // completed once its hold has passed
+		}
 		sort.Slice(parts, func(i, j int) bool { return parts[i].seq < parts[j].seq })
+		if len(parts) == e.k.n {
+			// Every sequence number is here, yet settle did not complete
+			// them as one message: they compete with other parts and
+			// nothing decides between them. Never store a guess as a
+			// complete message: each part is stored on its own.
+			for i, p := range parts {
+				group := e.group
+				if i > 0 {
+					group = splitGroupID(p)
+					if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET group_id=? WHERE id=?`, group, p.rowID); err != nil {
+						return nil, err
+					}
+				}
+				m, err := s.assemble(ctx, tx, e.k, []storedPart{p}, group, "")
+				if err != nil {
+					return nil, fmt.Errorf("store: expire SMS parts: %w", err)
+				}
+				out = append(out, *m)
+			}
+			continue
+		}
 		m, err := s.assemble(ctx, tx, e.k, parts, e.group, "")
 		if err != nil {
 			return nil, fmt.Errorf("store: expire SMS parts: %w", err)

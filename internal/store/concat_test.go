@@ -108,14 +108,15 @@ func TestConcatReferenceReuseWhileOpenDoesNotMerge(t *testing.T) {
 	if err != nil || !res.Inserted || len(res.Messages) != 0 {
 		t.Fatalf("B1: %+v %v", res, err)
 	}
-	// B2 could complete A (SCTS 6 minutes apart) as well as B: it is
-	// ambiguous and stored on its own instead of being guessed.
+	// B2 could complete A (SCTS 6 minutes apart, within the window) as
+	// well as B (same second, within the part spread). Only B is within
+	// the part spread: B is completed, A is not touched.
 	res, err = s.SaveSMSPart(context.Background(), b2, now, nil)
-	if err != nil || !res.Inserted || len(res.Messages) != 1 || res.Messages[0].Content != IncompleteMarker+MissingPartMarker+"B-two" {
+	if err != nil || !res.Inserted || len(res.Messages) != 1 || res.Messages[0].Content != "B-one B-two" {
 		t.Fatalf("B2: %+v %v", res, err)
 	}
 	out, err := s.ExpireSMSParts(context.Background(), "sim1", now.Add(48*time.Hour), time.Hour, nil)
-	if err != nil || len(out) != 2 || out[0].Content != IncompleteMarker+"A-one "+MissingPartMarker || out[1].Content != IncompleteMarker+"B-one "+MissingPartMarker {
+	if err != nil || len(out) != 1 || out[0].Content != IncompleteMarker+"A-one "+MissingPartMarker {
 		t.Fatalf("expired %+v %v", out, err)
 	}
 
