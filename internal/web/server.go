@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -291,8 +292,10 @@ func decodeBody(r *http.Request, into any) error {
 	return decoder.Decode(into)
 }
 
+var submissionKey = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,128}$`)
+
 func (s *Server) handleSendSMS(w http.ResponseWriter, r *http.Request) {
-	_, sim, err := s.sim(r)
+	id, sim, err := s.sim(r)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err)
 		return
@@ -305,10 +308,46 @@ func (s *Server) handleSendSMS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("to and text are required"))
 		return
 	}
-	out, err := sim.SendSMS(r.Context(), strings.TrimSpace(body.To), body.Text)
+	to := strings.TrimSpace(body.To)
+	key := r.Header.Get("Idempotency-Key")
+	if keys := r.Header.Values("Idempotency-Key"); len(keys) > 0 {
+		if len(keys) != 1 || !submissionKey.MatchString(key) {
+			writeError(w, http.StatusBadRequest, errors.New("invalid Idempotency-Key"))
+			return
+		}
+		if s.store == nil {
+			writeError(w, http.StatusServiceUnavailable, errors.New("SMS store unavailable"))
+			return
+		}
+		cached, err := s.store.ReserveSMS(r.Context(), id, key, to, body.Text)
+		switch {
+		case errors.Is(err, store.ErrSubmissionConflict), errors.Is(err, store.ErrSubmissionPending):
+			writeError(w, http.StatusConflict, err)
+			return
+		case err != nil:
+			writeError(w, http.StatusServiceUnavailable, errors.New("could not reserve SMS submission"))
+			return
+		case cached != nil:
+			w.Header().Set("Idempotency-Replayed", "true")
+			writeJSON(w, http.StatusOK, cached)
+			return
+		}
+	}
+	// IMS may have accepted the SMS even if the browser has disconnected.
+	// Give the gateway time to persist its outgoing row and the receipt.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	defer cancel()
+	out, err := sim.SendSMS(ctx, to, body.Text)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
+	}
+	if key != "" {
+		if err := s.store.CompleteSMS(ctx, id, key, out); err != nil {
+			// The original claim still prevents resubmission. Return the real
+			// receipt instead of suggesting that the client should try again.
+			s.log.Warn("could not save SMS submission receipt", "sim", id, "error", err)
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }

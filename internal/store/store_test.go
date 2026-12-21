@@ -51,6 +51,8 @@ func TestCallLogUpsert(t *testing.T) {
 		{SIM: "sim1", CallID: "c1", Direction: "incoming", State: "active", AnsweredAt: "2026-01-02T03:04:10Z"},
 		{SIM: "sim1", CallID: "c1", Direction: "incoming", State: "active", AnsweredAt: "2026-01-02T03:09:00Z"},
 		{SIM: "sim1", CallID: "c1", Direction: "incoming", State: "ended", EndedAt: "2026-01-02T03:05:00Z"},
+		// A late worker must not revive an ended call.
+		{SIM: "sim1", CallID: "c1", Direction: "incoming", State: "active"},
 	}
 	for _, c := range steps {
 		if err := s.UpsertCall(ctx, c); err != nil {
@@ -64,5 +66,30 @@ func TestCallLogUpsert(t *testing.T) {
 	c := calls[0]
 	if c.State != "ended" || c.Peer != "+15550100002" || c.AnsweredAt != "2026-01-02T03:04:10Z" || c.EndedAt != "2026-01-02T03:05:00Z" || c.StartedAt != "2026-01-02T03:04:05Z" {
 		t.Fatalf("call=%+v", c)
+	}
+}
+
+func TestHistoryPerSIMAndGlobalOrder(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	const at = "2026-01-02T03:04:05Z"
+	for i, sim := range []string{"A", "B", "A", "B"} {
+		id := []string{"first", "second", "third", "fourth"}[i]
+		if _, err := s.SaveSMS(ctx, SMS{SIM: sim, MessageID: id, Direction: "in", At: at}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertCall(ctx, Call{SIM: sim, CallID: id, StartedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for sim, want := range map[string]string{"": "fourth", "A": "third", "B": "fourth"} {
+		msgs, err := s.ListSMS(ctx, sim, 1)
+		if err != nil || len(msgs) != 1 || msgs[0].MessageID != want {
+			t.Fatalf("SIM %q: SMS = %+v, err = %v", sim, msgs, err)
+		}
+		calls, err := s.ListCalls(ctx, sim, 1)
+		if err != nil || len(calls) != 1 || calls[0].CallID != want {
+			t.Fatalf("SIM %q: calls = %+v, err = %v", sim, calls, err)
+		}
 	}
 }

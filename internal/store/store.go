@@ -74,6 +74,16 @@ CREATE TABLE IF NOT EXISTS calls (
 );
 CREATE INDEX IF NOT EXISTS sms_at ON sms(at);
 CREATE INDEX IF NOT EXISTS calls_started ON calls(started_at);
+CREATE INDEX IF NOT EXISTS sms_sim_at_id ON sms(sim, at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS calls_sim_started_id ON calls(sim, started_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS sms_submissions (
+  sim TEXT NOT NULL,
+  request_key TEXT NOT NULL,
+  fingerprint BLOB NOT NULL,
+  created_at INTEGER NOT NULL,
+  response TEXT,
+  PRIMARY KEY (sim, request_key)
+) WITHOUT ROWID;
 `
 
 // Open opens (and migrates) the database at path.
@@ -184,7 +194,13 @@ func (s *Store) ListSMS(ctx context.Context, sim string, limit int) ([]SMS, erro
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, sim, message_id, direction, peer, content, at, state FROM sms WHERE (?='' OR sim=?) ORDER BY at DESC, id DESC LIMIT ?`, sim, sim, limit)
+	const fields = `SELECT id, sim, message_id, direction, peer, content, at, state FROM sms`
+	const order = ` ORDER BY at DESC, id DESC LIMIT ?`
+	query, args := fields+order, []any{limit}
+	if sim != "" {
+		query, args = fields+` WHERE sim=?`+order, []any{sim, limit}
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +227,7 @@ func (s *Store) UpsertCall(ctx context.Context, c Call) error {
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO calls (sim, call_id, direction, peer, state, started_at, answered_at, ended_at, error) VALUES (?,?,?,?,?,?,?,?,?)
 ON CONFLICT (sim, call_id) DO UPDATE SET
-  state=excluded.state,
+  state=CASE WHEN calls.state IN ('ended','failed') THEN calls.state ELSE excluded.state END,
   peer=CASE WHEN excluded.peer<>'' THEN excluded.peer ELSE calls.peer END,
   answered_at=CASE WHEN calls.answered_at='' THEN excluded.answered_at ELSE calls.answered_at END,
   ended_at=CASE WHEN calls.ended_at='' THEN excluded.ended_at ELSE calls.ended_at END,
@@ -225,7 +241,13 @@ func (s *Store) ListCalls(ctx context.Context, sim string, limit int) ([]Call, e
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, sim, call_id, direction, peer, state, started_at, answered_at, ended_at, error FROM calls WHERE (?='' OR sim=?) ORDER BY started_at DESC, id DESC LIMIT ?`, sim, sim, limit)
+	const fields = `SELECT id, sim, call_id, direction, peer, state, started_at, answered_at, ended_at, error FROM calls`
+	const order = ` ORDER BY started_at DESC, id DESC LIMIT ?`
+	query, args := fields+order, []any{limit}
+	if sim != "" {
+		query, args = fields+` WHERE sim=?`+order, []any{sim, limit}
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
