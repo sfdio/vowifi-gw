@@ -47,6 +47,19 @@ package store
 // (8 or 16 bit), the sender's type of number (SenderKey) and the encoding
 // (alphabet and GSM-7 language tables; segments with different known
 // encodings never join, an unknown encoding joins any).
+//
+// A segment of unknown encoding is never assigned to an encoding by
+// guessing:
+//
+//   - once segments of two or more known encodings waited beside it, it is
+//     marked ambiguous (persisted) and keeps its own timeout, whatever
+//     expires, completes or restarts later (markAmbiguous,
+//     expiryPartitions), so the result does not depend on sweep timing;
+//   - it completes a message early only when that is the one message the
+//     waiting segments can complete (completeSet, completeGroups);
+//   - it replaces a waiting segment of its sequence number only when those
+//     have at most one known encoding, and an ambiguous segment is
+//     replaced by none (replaceable).
 
 import (
 	"context"
@@ -104,6 +117,7 @@ CREATE TABLE IF NOT EXISTS sms_parts (
   payload BLOB,
   lang_lock INTEGER NOT NULL DEFAULT -1,
   lang_shift INTEGER NOT NULL DEFAULT -1,
+  ambiguous INTEGER NOT NULL DEFAULT 0,
   UNIQUE (sim, message_id)
 );
 `
@@ -311,6 +325,9 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	if err != nil {
 		return res, err
 	}
+	if err := settled.expire(ctx, tx); err != nil {
+		return res, err
+	}
 	res.Messages, res.Expired = settled.messages, settled.expired
 
 	me := storedPart{seq: p.Seq, messageID: p.MessageID, sender: p.Sender, content: p.Content, at: p.At, alphabet: p.Alphabet, payload: p.Payload, lock: langOrNone(p, true), shift: langOrNone(p, false), receivedAt: now.UnixMilli(), key: k}
@@ -334,13 +351,17 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 			return res.commit(ctx, tx, hook)
 		}
 	}
-	// Same key and sequence still waiting: replaced by this part.
-	var open []storedPart
+	// Same key and sequence still waiting: replaced by this part, unless
+	// that would guess (replaceable).
+	var waitingNow []storedPart
 	for _, o := range all {
-		if o.assembledID != "" {
-			continue
+		if o.assembledID == "" {
+			waitingNow = append(waitingNow, o)
 		}
-		if o.seq == me.seq && compatibleParts(o, me) {
+	}
+	var open []storedPart
+	for _, o := range waitingNow {
+		if replaceable(waitingNow, o, me) {
 			// Android discards the earlier segment. The gateway never drops
 			// text: the displaced segment is stored on its own as an
 			// incomplete message, and the new one takes its place.
@@ -354,7 +375,14 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		}
 		open = append(open, o)
 	}
-	if me.rowID, err = insertPart(ctx, tx, k, p, now); err != nil {
+	var marked []int64
+	open, me, marked = markAmbiguous(open, me)
+	for _, id := range marked {
+		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET ambiguous=1 WHERE id=? AND assembled_id=''`, id); err != nil {
+			return res, err
+		}
+	}
+	if me.rowID, err = insertPart(ctx, tx, k, p, now, me.ambiguous); err != nil {
 		return res, err
 	}
 	res.Inserted = true
@@ -412,56 +440,194 @@ func latestPerSeq(parts []storedPart) []storedPart {
 	return out
 }
 
-// ofEncoding returns the parts that can join a message of encoding f: the
-// parts of encoding f and those of unknown encoding. f == "" selects all.
-func ofEncoding(parts []storedPart, f string) []storedPart {
-	if f == "" {
-		return parts
+// replaceable reports whether the new part me replaces the waiting part o
+// (Android: same key and sequence number, other content; exact duplicates
+// were dropped before). Only when it does not guess:
+//
+//   - o must be of me's encoding, or either of them of unknown encoding;
+//   - an ambiguous part (see storedPart.ambiguous) is never replaced: it
+//     cannot be told which message it belongs to, so it waits for its own
+//     deadline;
+//   - a part of unknown encoding replaces only when the waiting parts at
+//     its sequence number have at most one known encoding. Against two or
+//     more it replaces none of them (it would have to pick one) and waits
+//     beside them, marked ambiguous (markAmbiguous).
+func replaceable(waiting []storedPart, o, me storedPart) bool {
+	if o.seq != me.seq || !compatibleParts(o, me) || o.ambiguous {
+		return false
 	}
-	var out []storedPart
+	if me.encoding() != "" {
+		return true
+	}
+	known := map[string]bool{}
+	for _, w := range waiting {
+		if e := w.encoding(); w.seq == me.seq && e != "" {
+			known[e] = true
+		}
+	}
+	return len(known) <= 1
+}
+
+// markAmbiguous marks the parts of unknown encoding among open (the
+// waiting parts of a key) and the new part me as ambiguous when, with me,
+// parts of two or more known encodings are waiting, or when an
+// unknown-encoding part already waiting is marked: a part joining that
+// group shares its uncertainty. It returns the parts with their marks and
+// the row ids of waiting parts newly marked (to be stored). A mark is never
+// removed while the part waits: whatever expires, completes or restarts
+// later, the part keeps its own deadline (expiryPartitions).
+func markAmbiguous(open []storedPart, me storedPart) ([]storedPart, storedPart, []int64) {
+	me.rowID = 0
+	all := append(append([]storedPart(nil), open...), me)
+	ids := toMarkAmbiguous(all)
+	if len(ids) == 0 {
+		return open, me, nil
+	}
+	mark := map[int64]bool{}
+	var marked []int64
+	for _, id := range ids {
+		mark[id] = true
+		if id != 0 {
+			marked = append(marked, id)
+		}
+	}
+	out := make([]storedPart, len(open))
+	for i, o := range open {
+		o.ambiguous = o.ambiguous || mark[o.rowID]
+		out[i] = o
+	}
+	me.ambiguous = me.ambiguous || mark[0]
+	return out, me, marked
+}
+
+// toMarkAmbiguous returns the row ids of the unmarked unknown-encoding
+// parts among the waiting parts of one key that markAmbiguous marks: all
+// of them when parts of two or more known encodings are among parts, or
+// one unknown-encoding part is already marked; none otherwise.
+func toMarkAmbiguous(parts []storedPart) []int64 {
+	ambiguous := len(knownEncodings(parts)) >= 2
 	for _, o := range parts {
-		if e := o.encoding(); e == "" || e == f {
-			out = append(out, o)
+		ambiguous = ambiguous || o.ambiguous
+	}
+	if !ambiguous {
+		return nil
+	}
+	var ids []int64
+	for _, o := range parts {
+		if o.encoding() == "" && !o.ambiguous {
+			ids = append(ids, o.rowID)
+		}
+	}
+	return ids
+}
+
+// selectFor picks the parts of a message of encoding f from parts: one per
+// sequence number (latestPerSeq), sorted, out of the parts of encoding f
+// and those of unknown encoding. An ambiguous part only fills a sequence
+// number for which f has no part of its own: it did not replace that part
+// on arrival (replaceable), so it does not displace it here. f == ""
+// (no known encoding among parts) selects from all of them.
+func selectFor(parts []storedPart, f string) []storedPart {
+	if f == "" {
+		return latestPerSeq(parts)
+	}
+	own := map[int]bool{}
+	for _, o := range parts {
+		if o.encoding() == f {
+			own[o.seq] = true
+		}
+	}
+	var in []storedPart
+	for _, o := range parts {
+		switch e := o.encoding(); {
+		case e == f:
+			in = append(in, o)
+		case e == "" && !(o.ambiguous && own[o.seq]):
+			in = append(in, o)
+		}
+	}
+	return latestPerSeq(in)
+}
+
+// completions lists, for every known encoding among parts (sorted; the
+// unknown encoding alone when none is known), the message of n parts that
+// encoding could complete now (selectFor).
+func completions(parts []storedPart, n int) [][]storedPart {
+	var out [][]storedPart
+	for _, f := range knownEncodings(parts) {
+		if sel := selectFor(parts, f); len(sel) == n {
+			out = append(out, sel)
 		}
 	}
 	return out
 }
 
-// completeSet returns one waiting part for every sequence number 1..n that
-// can join me (sorted by sequence), or nil while one is missing. Parts of
-// another known encoding never join. A part whose encoding is unknown joins
-// any; when me's is unknown, each known encoding among the waiting parts is
-// tried in turn (sorted). Between parts with one sequence number,
-// latestPerSeq decides.
-func completeSet(open []storedPart, me storedPart, n int) []storedPart {
-	families := []string{me.encoding()}
-	if families[0] == "" {
-		families = knownEncodings(open)
+// usesUnknown reports whether a selection contains a part of unknown
+// encoding (and so assigns it to an encoding).
+func usesUnknown(sel []storedPart, ambiguousOnly bool) bool {
+	for _, p := range sel {
+		if p.encoding() == "" && (!ambiguousOnly || p.ambiguous) {
+			return true
+		}
 	}
-	for _, f := range families {
-		if parts := latestPerSeq(ofEncoding(open, f)); len(parts) == n {
-			return parts
+	return false
+}
+
+func hasPart(sel []storedPart, rowID int64) bool {
+	for _, p := range sel {
+		if p.rowID == rowID {
+			return true
+		}
+	}
+	return false
+}
+
+// completeSet returns the message the new part me completes among the
+// waiting parts open (me included), sorted by sequence number, or nil. A
+// message made of parts of me's known encoding only completes. A message
+// that assigns a part of unknown encoding to an encoding completes only
+// when it is the one message the waiting parts can complete: with two or
+// more possible completions none is chosen (no guessing), and the parts
+// wait for their deadlines. Between parts with one sequence number,
+// latestPerSeq decides (selectFor).
+func completeSet(open []storedPart, me storedPart, n int) []storedPart {
+	all := completions(open, n)
+	for _, sel := range all {
+		if !hasPart(sel, me.rowID) {
+			continue
+		}
+		if !usesUnknown(sel, false) || len(all) == 1 {
+			return sel
 		}
 	}
 	return nil
 }
 
 // completeGroups takes from the waiting parts of one key every message
-// that is already complete, with the receive path's rule (completeSet:
-// each known encoding in turn, latestPerSeq) applied until no complete
-// message is left. Only an earlier version leaves complete messages
+// that is already complete, with the receive path's rule (completeSet)
+// applied until none is left: a message of known-encoding parts only, or
+// the single possible completion when it assigns unknown-encoding parts;
+// two or more possible completions complete nothing. On a sweep it also
+// leaves alone a completion that would assign an ambiguous part: such a
+// part completes only on arrival of a part (completeSet), never because a
+// competing message expired in between, so the result does not depend on
+// when sweeps run. Only an earlier version leaves complete messages
 // waiting (its hold before delivery); Android's SmsBroadcastUndelivered
 // likewise delivers complete messages found in the raw table at startup.
 // It returns the messages and the parts left waiting.
 func completeGroups(parts []storedPart, n int) (groups [][]storedPart, rest []storedPart) {
 	rest = parts
 	for {
+		all := completions(rest, n)
 		var found []storedPart
-		for _, f := range knownEncodings(rest) {
-			if sel := latestPerSeq(ofEncoding(rest, f)); len(sel) == n {
+		for _, sel := range all {
+			if !usesUnknown(sel, false) {
 				found = sel
 				break
 			}
+		}
+		if found == nil && len(all) == 1 && !usesUnknown(all[0], true) {
+			found = all[0]
 		}
 		if found == nil {
 			return groups, rest
@@ -613,9 +779,9 @@ func langOrNone(p SMSPart, locking bool) int {
 }
 
 // insertPart stores p as a waiting part and returns its row id.
-func insertPart(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, now time.Time) (int64, error) {
-	r, err := tx.ExecContext(ctx, `INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, alphabet, payload, lang_lock, lang_shift) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		p.SIM, p.Sender, k.senderKey, p.RefBits, p.Ref, p.Total, p.Seq, p.MessageID, p.Content, p.At, now.UnixMilli(), p.Alphabet, p.Payload, langOrNone(p, true), langOrNone(p, false))
+func insertPart(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, now time.Time, ambiguous bool) (int64, error) {
+	r, err := tx.ExecContext(ctx, `INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, alphabet, payload, lang_lock, lang_shift, ambiguous) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		p.SIM, p.Sender, k.senderKey, p.RefBits, p.Ref, p.Total, p.Seq, p.MessageID, p.Content, p.At, now.UnixMilli(), p.Alphabet, p.Payload, langOrNone(p, true), langOrNone(p, false), ambiguous)
 	if err != nil {
 		return 0, err
 	}
@@ -632,6 +798,12 @@ type storedPart struct {
 	lock, shift           int
 	receivedAt            int64
 	assembledID           string
+	// ambiguous is set (persistently, column sms_parts.ambiguous) on a
+	// waiting part of unknown encoding once parts of two or more known
+	// encodings waited under its key at the same time as it, or once it
+	// joined unknown-encoding parts already so marked (see markAmbiguous).
+	// It is never cleared while the part waits.
+	ambiguous bool
 }
 
 // encoding is the part's alphabet with its GSM-7 language tables, "" when
@@ -644,7 +816,7 @@ func (p storedPart) encoding() string {
 }
 
 func loadParts(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]storedPart, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, sim, sender_key, ref_bits, ref, total, seq, message_id, sender, content, at, alphabet, payload, lang_lock, lang_shift, received_at, assembled_id FROM sms_parts WHERE `+where+` ORDER BY id`, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT id, sim, sender_key, ref_bits, ref, total, seq, message_id, sender, content, at, alphabet, payload, lang_lock, lang_shift, received_at, assembled_id, ambiguous FROM sms_parts WHERE `+where+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -652,7 +824,7 @@ func loadParts(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]st
 	var parts []storedPart
 	for rows.Next() {
 		var p storedPart
-		if err := rows.Scan(&p.rowID, &p.key.sim, &p.key.senderKey, &p.key.refBits, &p.key.ref, &p.key.n, &p.seq, &p.messageID, &p.sender, &p.content, &p.at, &p.alphabet, &p.payload, &p.lock, &p.shift, &p.receivedAt, &p.assembledID); err != nil {
+		if err := rows.Scan(&p.rowID, &p.key.sim, &p.key.senderKey, &p.key.refBits, &p.key.ref, &p.key.n, &p.seq, &p.messageID, &p.sender, &p.content, &p.at, &p.alphabet, &p.payload, &p.lock, &p.shift, &p.receivedAt, &p.assembledID, &p.ambiguous); err != nil {
 			return nil, err
 		}
 		parts = append(parts, p)
@@ -843,15 +1015,22 @@ func (s *Store) SweepSMSParts(ctx context.Context, sim string, now time.Time, ti
 		byKey[p.key] = append(byKey[p.key], p)
 	}
 	var next time.Time
+	var all settledKey
 	for _, k := range keys {
 		settled, n, err := settleKey(ctx, tx, k, byKey[k], now, timeout)
 		if err != nil {
 			return res, err
 		}
-		res.Messages = append(res.Messages, settled.messages...)
-		res.Expired = append(res.Expired, settled.expired...)
+		all.messages = append(all.messages, settled.messages...)
+		all.due = append(all.due, settled.due...)
 		next = earliest(next, n)
 	}
+	// Deadlines that passed since the last sweep are handled in deadline
+	// order, across keys, as on-time sweeps would have handled them.
+	if err := all.expire(ctx, tx); err != nil {
+		return res, err
+	}
+	res.Messages, res.Expired = all.messages, all.expired
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_parts WHERE sim=? AND assembled_id IN (SELECT assembled_id FROM sms_parts WHERE sim=? AND assembled_id<>'' GROUP BY assembled_id HAVING MAX(received_at) < ?)`, sim, sim, now.Add(-assembledPartRetention).UnixMilli()); err != nil {
 		return res, err
 	}
@@ -865,15 +1044,48 @@ func (s *Store) SweepSMSParts(ctx context.Context, sim string, now time.Time, ti
 type settledKey struct {
 	messages []SMS
 	expired  []string
+	// due are the expiry partitions whose deadline has passed, not yet
+	// stored (expire).
+	due []dueParts
+}
+
+type dueParts struct {
+	deadline int64
+	key      partKey
+	parts    []storedPart
+}
+
+// expire stores the due partitions as incomplete messages in deadline
+// order (ties keep their order: key, then partition), appending them to
+// messages and expired.
+func (s *settledKey) expire(ctx context.Context, tx *sql.Tx) error {
+	sort.SliceStable(s.due, func(i, j int) bool { return s.due[i].deadline < s.due[j].deadline })
+	for _, d := range s.due {
+		for _, msg := range splitExpired(d.parts) {
+			m, err := assemble(ctx, tx, d.key, msg)
+			if err != nil {
+				return err
+			}
+			s.messages = append(s.messages, *m)
+			s.expired = append(s.expired, m.MessageID)
+		}
+	}
+	s.due = nil
+	return nil
 }
 
 // settleKey stores what the waiting parts of key k (all of them, as
 // loaded in tx) make at now: first the complete messages among them
-// (completeGroups), then, when timeout > 0, the expiry partitions whose
-// oldest part was received at or before now-timeout (splitExpired). It
-// returns the earliest deadline of the partitions left waiting (zero when
-// none, or when timeout <= 0). Both SweepSMSParts and SaveSMSPart settle
-// through it, so a key is settled the same way whichever runs first.
+// (completeGroups); then, when timeout > 0, it returns in due the expiry
+// partitions whose oldest part was received at or before now-timeout, for
+// the caller to store in deadline order (settledKey.expire). It returns
+// the earliest deadline of the partitions left waiting (zero when none, or
+// when timeout <= 0). Both SweepSMSParts and SaveSMSPart settle through
+// it, so a key is settled the same way whichever runs first.
+//
+// The partitions do not change when one of them expires (ambiguous parts
+// keep their own, see expiryPartitions), so one late sweep stores the same
+// messages, and leaves the same deadline, as sweeps run at every deadline.
 func settleKey(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart, now time.Time, timeout time.Duration) (settledKey, time.Time, error) {
 	var out settledKey
 	groups, rest := completeGroups(parts, k.n)
@@ -898,14 +1110,7 @@ func settleKey(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart, n
 			next = earliest(next, time.UnixMilli(first).Add(timeout))
 			continue
 		}
-		for _, msg := range splitExpired(part) {
-			m, err := assemble(ctx, tx, k, msg)
-			if err != nil {
-				return out, time.Time{}, err
-			}
-			out.messages = append(out.messages, *m)
-			out.expired = append(out.expired, m.MessageID)
-		}
+		out.due = append(out.due, dueParts{deadline: first + timeout.Milliseconds(), key: k, parts: part})
 	}
 	return out, next, nil
 }
@@ -918,21 +1123,28 @@ func settleKey(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart, n
 //   - every known encoding (alphabet and GSM-7 language tables) is its own
 //     partition;
 //   - parts of unknown encoding join the partition of the only known
-//     encoding when there is exactly one (they could be part of that
-//     message, and before this rule they were stored with it), else they
-//     form a partition of their own, with their own deadline (they cannot
-//     be assigned to one of several encodings without guessing). An
-//     unknown-encoding part can still complete a message of any encoding
-//     before its deadline (completeSet).
+//     encoding when there is exactly one and none of them is ambiguous
+//     (they could be part of that message, and before this rule they were
+//     stored with it). Otherwise they form a partition of their own, with
+//     their own deadline: they cannot be assigned to one of several
+//     encodings without guessing. Once ambiguous (markAmbiguous) they stay
+//     on their own even after the other encodings expire, complete or the
+//     gateway restarts, so the result does not depend on when sweeps run.
+//     An unknown-encoding part can still complete a message before its
+//     deadline when that is the only possible completion (completeSet).
 //
 // Partitions are returned in a fixed order: known encodings sorted, then
 // the unknown-encoding partition.
 func expiryPartitions(parts []storedPart) [][]storedPart {
 	known := knownEncodings(parts)
+	join := len(known) == 1
+	for _, p := range parts {
+		join = join && !p.ambiguous
+	}
 	families := map[string][]storedPart{}
 	for _, p := range parts {
 		e := p.encoding()
-		if e == "" && len(known) == 1 {
+		if e == "" && join {
 			e = known[0]
 		}
 		families[e] = append(families[e], p)

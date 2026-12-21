@@ -19,8 +19,10 @@ import (
 //     the new key; delivered parts keep their message and stay until their
 //     retention ends.
 //
-// Independently of user_version, it adds sms.incomplete to databases that
-// lack it.
+// Independently of user_version, it adds sms.incomplete and
+// sms_parts.ambiguous to databases that lack them, and marks waiting parts
+// of unknown encoding ambiguous where their key has waiting parts of two or
+// more known encodings (markWaitingAmbiguous).
 func migrateConcat(ctx context.Context, db *sql.DB) error {
 	var version int
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
@@ -51,6 +53,12 @@ func migrateConcat(ctx context.Context, db *sql.DB) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if err := addSMSIncomplete(ctx, tx); err != nil {
+		return err
+	}
+	if err := addPartsAmbiguous(ctx, tx); err != nil {
+		return err
+	}
+	if err := markWaitingAmbiguous(ctx, tx); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -157,4 +165,46 @@ func addSMSIncomplete(ctx context.Context, tx *sql.Tx) error {
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE sms SET incomplete=1 WHERE direction='in' AND substr(content, 1, ?)=? AND EXISTS (SELECT 1 FROM sms_parts WHERE sms_parts.sim=sms.sim AND sms_parts.assembled_id=sms.message_id)`, len([]rune(IncompleteMarker)), IncompleteMarker)
 	return err
+}
+
+// addPartsAmbiguous adds sms_parts.ambiguous (see storedPart.ambiguous).
+// Rows from before it start unmarked; markWaitingAmbiguous then marks what
+// the waiting parts show.
+func addPartsAmbiguous(ctx context.Context, tx *sql.Tx) error {
+	have, err := tableColumns(ctx, tx, "sms_parts")
+	if err != nil || have["ambiguous"] {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `ALTER TABLE sms_parts ADD COLUMN ambiguous INTEGER NOT NULL DEFAULT 0`)
+	return err
+}
+
+// markWaitingAmbiguous applies, at startup, the rule of markAmbiguous to
+// the waiting parts of every key: where parts of two or more known
+// encodings wait, or an unknown-encoding part is already marked, every
+// waiting unknown-encoding part is marked. An earlier version kept no
+// mark, so for its rows only what is still waiting can be seen: a part
+// whose competing encoding already expired or completed under that version
+// stays unmarked. Running it again changes nothing.
+func markWaitingAmbiguous(ctx context.Context, tx *sql.Tx) error {
+	waiting, err := loadParts(ctx, tx, `assembled_id=''`)
+	if err != nil {
+		return err
+	}
+	byKey := map[partKey][]storedPart{}
+	var keys []partKey
+	for _, p := range waiting {
+		if _, ok := byKey[p.key]; !ok {
+			keys = append(keys, p.key)
+		}
+		byKey[p.key] = append(byKey[p.key], p)
+	}
+	for _, k := range keys {
+		for _, id := range toMarkAmbiguous(byKey[k]) {
+			if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET ambiguous=1 WHERE id=?`, id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
