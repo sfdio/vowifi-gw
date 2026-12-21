@@ -476,6 +476,11 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	for _, g := range candidates {
 		late = late || g.assembledID != ""
 	}
+	// A message stored incomplete that is linked from parts of more than
+	// one group (a database written by an earlier version that split an
+	// ambiguous group) is never completed in place: that could rewrite
+	// another message's text. The part is stored on its own instead.
+	shared := late && !soleOwners(groups, candidates)
 	var target *partGroup
 	switch {
 	case !late:
@@ -483,16 +488,17 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		// (or opens its own), and settle decides which open parts form a
 		// message, looking at all of them together.
 		target = s.provisionalGroup(candidates, me)
-	case len(candidates) == 1:
+	case !shared && len(candidates) == 1:
 		target = candidates[0]
-	case equivalent(candidates):
+	case !shared && equivalent(candidates):
 		// Copies of the same message (resubmitted with a new timestamp):
 		// whichever is completed, the text is the same. Fill the oldest.
 		target = candidates[0]
 	default:
 		// The part fits a message stored incomplete after the timeout
-		// and another group: store it on its own rather than guess.
-		if err := insertPart(ctx, tx, k, p, now, p.MessageID, "", true); err != nil {
+		// and another group (or that message is shared, above): store it
+		// on its own rather than guess.
+		if me.rowID, err = insertPart(ctx, tx, k, p, now, p.MessageID, "", true); err != nil {
 			return res, err
 		}
 		m, err := s.assemble(ctx, tx, k, []storedPart{me}, p.MessageID, "")
@@ -510,7 +516,7 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	res.Inserted = true
 	switch {
 	case target == nil:
-		if err := insertPart(ctx, tx, k, p, now, p.MessageID, "", false); err != nil {
+		if me.rowID, err = insertPart(ctx, tx, k, p, now, p.MessageID, "", false); err != nil {
 			return res, err
 		}
 		if k.n == 1 {
@@ -523,7 +529,7 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	case target.assembledID != "":
 		// A part that arrives after its message was stored incomplete
 		// (timeout sweep) completes or extends that message in place.
-		if err := insertPart(ctx, tx, k, p, now, target.id, target.assembledID, false); err != nil {
+		if me.rowID, err = insertPart(ctx, tx, k, p, now, target.id, target.assembledID, false); err != nil {
 			return res, err
 		}
 		parts := sortedWith(target.parts, me)
@@ -536,7 +542,7 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 			res.Messages = append(res.Messages, *m)
 		}
 	default:
-		if err := insertPart(ctx, tx, k, p, now, target.id, "", false); err != nil {
+		if _, err := insertPart(ctx, tx, k, p, now, target.id, "", false); err != nil {
 			return res, err
 		}
 	}
@@ -750,6 +756,23 @@ func equivalent(groups []*partGroup) bool {
 	return true
 }
 
+// soleOwners reports whether every late candidate (a message stored
+// incomplete) is the only group of the key whose parts link to its message.
+func soleOwners(groups, candidates []*partGroup) bool {
+	owners := map[string]int{}
+	for _, g := range groups {
+		if g.assembledID != "" {
+			owners[g.assembledID]++
+		}
+	}
+	for _, g := range candidates {
+		if g.assembledID != "" && owners[g.assembledID] != 1 {
+			return false
+		}
+	}
+	return true
+}
+
 func sortedWith(parts []storedPart, p storedPart) []storedPart {
 	out := append(append([]storedPart(nil), parts...), p)
 	sort.Slice(out, func(i, j int) bool { return out[i].seq < out[j].seq })
@@ -782,10 +805,14 @@ func langOrNone(p SMSPart, locking bool) int {
 	return p.SingleShift
 }
 
-func insertPart(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, now time.Time, groupID, assembledID string, standalone bool) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, assembled_id, alphabet, payload, lang_lock, lang_shift, group_id, standalone) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+// insertPart stores p and returns its row id.
+func insertPart(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, now time.Time, groupID, assembledID string, standalone bool) (int64, error) {
+	r, err := tx.ExecContext(ctx, `INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, assembled_id, alphabet, payload, lang_lock, lang_shift, group_id, standalone) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.SIM, p.Sender, k.senderKey, p.RefBits, p.Ref, p.Total, p.Seq, p.MessageID, p.Content, p.At, now.UnixMilli(), assembledID, p.Alphabet, p.Payload, langOrNone(p, true), langOrNone(p, false), groupID, standalone)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return r.LastInsertId()
 }
 
 type storedPart struct {
@@ -927,8 +954,19 @@ func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []sto
 				return nil, fmt.Errorf("store: no free id for reassembled SMS %s", base)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET assembled_id=?, complete=? WHERE sim=? AND group_id=? AND assembled_id=''`, m.MessageID, !incomplete, k.sim, groupID); err != nil {
-			return nil, err
+		// Bind exactly these parts, by row id, to the new message. A part
+		// already bound to another message is a bug: fail rather than link
+		// one part from two messages.
+		for _, part := range parts {
+			r, err := tx.ExecContext(ctx, `UPDATE sms_parts SET group_id=?, assembled_id=?, complete=? WHERE id=? AND sim=? AND assembled_id=''`, groupID, m.MessageID, !incomplete, part.rowID, k.sim)
+			if err != nil {
+				return nil, err
+			}
+			if n, err := r.RowsAffected(); err != nil {
+				return nil, err
+			} else if n != 1 {
+				return nil, fmt.Errorf("store: SMS part row %d is not open, cannot bind it to %s", part.rowID, m.MessageID)
+			}
 		}
 		return m, nil
 	}
@@ -954,6 +992,15 @@ func (s *Store) assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []sto
 		if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET complete=1 WHERE sim=? AND group_id=?`, k.sim, groupID); err != nil {
 			return nil, err
 		}
+	}
+	// The rewritten text is built from parts; exactly those parts must be
+	// linked to the message.
+	var linked int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sms_parts WHERE sim=? AND assembled_id=?`, k.sim, assembledID).Scan(&linked); err != nil {
+		return nil, err
+	}
+	if linked != len(parts) {
+		return nil, fmt.Errorf("store: SMS %s is linked from %d parts, rewritten from %d", assembledID, linked, len(parts))
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM sms WHERE sim=? AND direction='in' AND message_id=?`, m.SIM, m.MessageID).Scan(&m.ID); err != nil {
 		return nil, err
@@ -1027,9 +1074,6 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 				group := e.group
 				if i > 0 {
 					group = splitGroupID(p)
-					if _, err := tx.ExecContext(ctx, `UPDATE sms_parts SET group_id=? WHERE id=?`, group, p.rowID); err != nil {
-						return nil, err
-					}
 				}
 				m, err := s.assemble(ctx, tx, e.k, []storedPart{p}, group, "")
 				if err != nil {
