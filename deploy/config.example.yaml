@@ -87,7 +87,8 @@ sims:
     # egress:                    # managed, health-checked, fails closed (never direct)
     #   proxy: hk-sub            # a name from proxies
     #   node: auto               # subscription node name, or auto = first healthy
-    #   country: HK              # display only
+    #   country: HK              # informational unless country_url is set
+    #   country_url: https://geo.example.com/country  # optional, replace with a trusted endpoint returning e.g. HK
     epdg: ""                     # override ePDG host (empty = carrier profile)
     epdg_port: 0
     imei: ""                     # 14-16 digits; empty = generated per run

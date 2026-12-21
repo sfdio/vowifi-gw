@@ -36,6 +36,8 @@ type CheckResult struct {
 	LatencyMS int64         `json:"latency_ms,omitempty"` // fastest successful probe
 	Error     string        `json:"error,omitempty"`
 	Probes    []ProbeResult `json:"probes,omitempty"`
+
+	ObservedCountry string `json:"observed_country,omitempty"`
 }
 
 // CheckOptions configures a health check.

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,7 +35,7 @@ type Status struct {
 	NodeSelect   string            `json:"node_select"`          // configured: auto or a node name
 	Node         string            `json:"node,omitempty"`       // node in use
 	Protocol     string            `json:"protocol,omitempty"`   // of the node in use
-	Country      string            `json:"country,omitempty"`    // display only
+	Country      string            `json:"country,omitempty"`    // configured country
 	SOCKSAddr    string            `json:"socks_addr,omitempty"` // what the core is given
 	LocalPort    int               `json:"local_port,omitempty"` // sing-box inbound port
 	State        string            `json:"state"`
@@ -42,6 +43,8 @@ type Status struct {
 	LastCheck    *CheckResult      `json:"last_check,omitempty"`
 	Restarts     int               `json:"restarts"`
 	Subscription *SubscriptionInfo `json:"subscription,omitempty"`
+
+	CountryCheck bool `json:"country_check,omitempty"`
 }
 
 // Egress owns one SIM's egress: node selection, the proxy-core children and
@@ -147,7 +150,9 @@ func (e *Egress) Ensure(ctx context.Context) (string, error) {
 	e.mu.Unlock()
 	if current != nil && e.launchedLocked() {
 		for _, n := range candidates {
-			if n.Name == current.Name {
+			// A refreshed subscription can keep the label and change the
+			// actual endpoint, credentials or transport.
+			if reflect.DeepEqual(n, current) {
 				if res := e.checkLocked(ctx); res.OK {
 					return addr, nil
 				}
@@ -376,7 +381,7 @@ func (e *Egress) checkLocked(ctx context.Context) CheckResult {
 	case !e.launchedLocked():
 		res = CheckResult{At: time.Now().UTC(), Error: "proxy core is not running"}
 	default:
-		res = e.checkFn(ctx, addr, e.checkOptions())
+		res = e.probe(ctx, addr)
 	}
 	e.mu.Lock()
 	e.last = &res
@@ -417,6 +422,7 @@ func (e *Egress) Status() Status {
 		Proxy: e.proxy.Name, Kind: e.proxy.Kind(), Mode: e.mode, NodeSelect: e.sel.Node, Country: e.sel.Country,
 		SOCKSAddr: e.addr, LocalPort: e.localPort, State: e.state, Error: e.lastErr, Restarts: e.restarts,
 	}
+	st.CountryCheck = e.sel.CountryURL != ""
 	if e.node != nil {
 		st.Node, st.Protocol = e.node.Name, e.node.Protocol
 	}

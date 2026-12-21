@@ -291,3 +291,23 @@ func TestWebTLSDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestEgressCountryURL(t *testing.T) {
+	const prefix = "proxies: [{name: p, url: 'socks5://127.0.0.1:1080'}]\nsims:\n  - transport: {type: pcsc}\n    egress: {proxy: p, "
+	for _, fields := range []string{
+		"country_url: 'https://geo.example.test'",
+		"country: US, country_url: 'http://geo.example.test'",
+		"country: US, country_url: 'https://name:pw@geo.example.test'",
+		"country: US, country_url: 'https:///geo'",
+	} {
+		if _, err := Parse([]byte(prefix + fields + "}")); err == nil {
+			t.Errorf("accepted %s", fields)
+		}
+	}
+	for _, fields := range []string{"country: us", "country: us, country_url: 'https://geo.example.test'"} {
+		c, err := Parse([]byte(prefix + fields + "}"))
+		if err != nil || c.SIMs[0].Egress.Country != "US" {
+			t.Fatalf("%s: %v", fields, err)
+		}
+	}
+}

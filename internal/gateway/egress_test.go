@@ -212,3 +212,24 @@ func TestTestEgressWithoutEgress(t *testing.T) {
 		t.Fatal("no egress configured but test succeeded")
 	}
 }
+
+func TestLiveProbeDoesNotReplaceRoute(t *testing.T) {
+	eg := &fakeEgress{healthy: true, addr: "127.0.0.1:40001", changed: make(chan struct{}, 1)}
+	s, engine := newEgressSession(t, eg)
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, healthy := range []bool{false, false, true} {
+		eg.set(healthy)
+		raw, err := s.TestEgress(context.Background())
+		var st egress.Status
+		if err != nil || json.Unmarshal(raw, &st) != nil || st.LastCheck == nil || st.LastCheck.OK != healthy {
+			t.Fatalf("probe: %s, %v", raw, err)
+		}
+	}
+	eg.mu.Lock()
+	defer eg.mu.Unlock()
+	if eg.ensures != 1 || eg.released != 0 || engine.startCount() != 1 {
+		t.Fatalf("manual check changed route: ensures=%d released=%d", eg.ensures, eg.released)
+	}
+}

@@ -311,6 +311,25 @@ func TestSubscriptionCacheAndRefresh(t *testing.T) {
 	}
 }
 
+func TestSameNameUpdatedNode(t *testing.T) {
+	first := startFakeSOCKS(t, modeHealthy, "", "")
+	second := startFakeSOCKS(t, modeHealthy, "", "")
+	srv, _ := subscriptionServer(t, "socks5://"+first+"#same")
+	e, _ := newTestEgress(t, "  - {name: sub, url: '"+srv.URL+"/sub'}", "{proxy: sub}", "")
+	if got, err := e.Ensure(ctx(t)); err != nil || got != first {
+		t.Fatalf("initial address %q: %v", got, err)
+	}
+	entry := e.lib.entries["sub"]
+	replacement, err := ParseLink("socks5://" + second + "#same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.nodes = []*Node{replacement}
+	if got, err := e.Ensure(ctx(t)); err != nil || got != second {
+		t.Fatalf("refreshed address %q: %v", got, err)
+	}
+}
+
 func TestValidate(t *testing.T) {
 	bad := []struct{ proxies, sel, want string }{
 		{"  - {name: x, url: 'vless://bad@vless.example.com:443'}", "{proxy: x}", "uuid"},

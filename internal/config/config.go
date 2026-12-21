@@ -77,7 +77,10 @@ func (p Proxy) Kind() string {
 type SIMEgress struct {
 	Proxy   string `yaml:"proxy"`   // name of a proxies entry
 	Node    string `yaml:"node"`    // node name inside a subscription, or "auto" (default)
-	Country string `yaml:"country"` // ISO 3166 alpha-2, display only
+	Country string `yaml:"country"` // ISO 3166 alpha-2, informational without CountryURL
+
+	// Optional HTTPS endpoint returning the exit's two-letter country code.
+	CountryURL string `yaml:"country_url"`
 }
 
 // DefaultConcatTimeout bounds how long parts of a multipart SMS wait.
@@ -474,6 +477,12 @@ func (c *Config) Validate() error {
 			e.Country = strings.ToUpper(strings.TrimSpace(e.Country))
 			if e.Country != "" && !countryPattern.MatchString(e.Country) {
 				return fmt.Errorf("sim %s: egress.country must be a two-letter ISO code", s.ID)
+			}
+			if e.CountryURL != "" {
+				u, err := url.Parse(e.CountryURL)
+				if e.Country == "" || err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+					return fmt.Errorf("sim %s: egress.country_url requires country and an HTTPS URL without userinfo or fragment", s.ID)
+				}
 			}
 			e.Node = strings.TrimSpace(e.Node)
 			if e.Node == "" {

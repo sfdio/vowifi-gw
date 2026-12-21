@@ -688,8 +688,8 @@ func (s *Session) reconcileEgress(immediate bool) {
 	}
 }
 
-// TestEgress runs an egress health check now: it brings the egress up when
-// needed and reports its state. For a legacy plain proxy it probes that.
+// TestEgress never replaces a running session's SOCKS endpoint. Only the
+// supervisor may tear down a live route after the configured failures.
 func (s *Session) TestEgress(ctx context.Context) (json.RawMessage, error) {
 	if s.egress == nil {
 		if s.cfg.Proxy == "" {
@@ -699,18 +699,40 @@ func (s *Session) TestEgress(ctx context.Context) (json.RawMessage, error) {
 		raw, _ := json.Marshal(map[string]any{"proxy": s.cfg.Proxy, "state": map[bool]string{true: egress.StateUp, false: egress.StateDown}[res.OK], "last_check": res})
 		return raw, nil
 	}
-	ensureCtx, cancel := context.WithTimeout(ctx, ensureTimeout)
-	_, err := s.egress.Ensure(ensureCtx)
-	cancel()
-	if err == nil {
-		// A healthy egress may unblock a SIM held stopped.
-		select {
-		case <-s.done:
-		default:
-			go s.reconcileEgress(true)
-		}
+	s.op.Lock()
+	defer s.op.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	raw, _ := json.Marshal(s.egress.Status())
+	select {
+	case <-s.done:
+		return nil, errors.New("session closed")
+	default:
+	}
+	s.mu.Lock()
+	running, blocked := s.running, s.want && s.blocked
+	s.mu.Unlock()
+	if running {
+		result := s.egress.Check(ctx)
+		status := s.egress.Status()
+		status.LastCheck = &result
+		raw, err := json.Marshal(status)
+		return raw, err
+	}
+	ensureCtx, cancel := context.WithTimeout(ctx, ensureTimeout)
+	defer cancel()
+	_, err := s.egress.Ensure(ensureCtx)
+	status := s.egress.Status()
+	if err != nil {
+		// An old successful probe is not evidence for this failed selection.
+		status.State, status.Error = egress.StateError, err.Error()
+		if status.LastCheck != nil && status.LastCheck.OK {
+			status.LastCheck = nil
+		}
+	} else if blocked {
+		go s.reconcileEgress(true)
+	}
+	raw, _ := json.Marshal(status)
 	return raw, nil
 }
 
