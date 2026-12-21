@@ -742,10 +742,14 @@ func (s *Session) engineActiveLocked() bool {
 // once and durably, without a recovery notice (the user's own action
 // answers an alert). Waiting for the next health evaluation instead would
 // let a Start before it carry the old spell into the new run and send its
-// stale recovery notice.
+// stale recovery notice. If that cannot be saved (after a few retries),
+// Stop still stops the SIM but returns the error; the ended spell is saved
+// later, at the latest by Close.
 func (s *Session) Stop() error {
 	err := s.stop()
-	s.endHealthSpellByUser()
+	if saveErr := s.endHealthSpellByUser(); saveErr != nil {
+		err = errors.Join(err, fmt.Errorf("SIM stopped, but the end of its unhealthy spell was not saved: %w", saveErr))
+	}
 	return err
 }
 
@@ -766,11 +770,19 @@ func (s *Session) stop() error {
 // Close stops everything permanently: the process is shutting down. This is
 // not a user's stop, so an open spell (and its owed recovery notice) is kept
 // for the next start of the daemon.
+//
+// A health state whose save failed (such as a user's stop whose end of the
+// spell was not saved) is saved once more here, as it is in memory, so a
+// restart neither brings back a spell the user ended nor forgets one that
+// is still open.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() { close(s.done) })
 	err := s.stop()
 	if s.egress != nil {
 		s.egress.Close()
+	}
+	if saveErr := s.flushHealthEpisode(); saveErr != nil {
+		err = errors.Join(err, fmt.Errorf("health alert state not saved at shutdown: %w", saveErr))
 	}
 	return err
 }

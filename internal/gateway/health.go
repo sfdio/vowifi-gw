@@ -24,6 +24,9 @@ const (
 type healthMonitor struct {
 	mu  sync.Mutex
 	cfg config.Health
+	// saveMu serializes saves of the episode, so an older state read by
+	// one save is never written after a newer one.
+	saveMu sync.Mutex
 
 	state  string
 	reason string
@@ -317,25 +320,49 @@ func (s *Session) evaluateHealth(now time.Time) {
 			h.mu.Unlock()
 		}
 	}
-	s.saveHealthEpisode()
+	_ = s.saveHealthEpisode() // logged; retried on the next evaluation
 	if selfCheck {
 		go s.runSelfCheck()
 	}
 }
 
+// stopSaveAttempts and stopSaveBackoff bound how often a user's stop
+// retries persisting the end of the spell before it reports the failure.
+const (
+	stopSaveAttempts = 3
+	stopSaveBackoff  = 25 * time.Millisecond
+)
+
 // endHealthSpellByUser ends the open unhealthy spell because the user
-// stopped the SIM, and persists that. No recovery notice is owed for it;
-// notices owed for earlier spells stay owed.
-func (s *Session) endHealthSpellByUser() {
+// stopped the SIM, and persists that, retrying a few times. No recovery
+// notice is owed for it; notices owed for earlier spells stay owed. When
+// the end could not be saved it returns the error; the ended state stays
+// in memory, marked unsaved, and is saved by the next health evaluation or
+// at the latest by Close, so a restart does not bring the spell back.
+func (s *Session) endHealthSpellByUser() error {
 	h := s.health
 	h.mu.Lock()
-	if h.episodeSince.IsZero() {
+	if h.episodeSince.IsZero() && !h.saveFailed {
 		h.mu.Unlock()
-		return
+		return nil
 	}
 	h.episodeSince, h.alerted = time.Time{}, false
 	h.mu.Unlock()
-	s.saveHealthEpisode()
+	return s.saveHealthEpisodeRetrying(stopSaveAttempts)
+}
+
+// saveHealthEpisodeRetrying calls saveHealthEpisode up to attempts times.
+func (s *Session) saveHealthEpisodeRetrying(attempts int) error {
+	var err error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			time.Sleep(time.Duration(i) * stopSaveBackoff)
+		}
+		if err = s.saveHealthEpisode(); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func strconvSince(key string) int64 {
@@ -346,16 +373,18 @@ func strconvSince(key string) int64 {
 
 // saveHealthEpisode persists the episode when it changed (or the last save
 // failed).
-func (s *Session) saveHealthEpisode() {
+func (s *Session) saveHealthEpisode() error {
 	if s.store == nil {
-		return
+		return nil
 	}
 	h := s.health
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
 	h.mu.Lock()
 	e := h.episodeLocked()
 	if e.Equal(h.lastSaved) && !h.saveFailed {
 		h.mu.Unlock()
-		return
+		return nil
 	}
 	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -366,9 +395,24 @@ func (s *Session) saveHealthEpisode() {
 	if err != nil {
 		h.saveFailed = true
 		s.log.Warn("health alert state not saved; retrying", "error", err)
-		return
+		return err
 	}
 	h.saveFailed, h.lastSaved = false, e
+	return nil
+}
+
+// flushHealthEpisode saves the episode as it is in memory if the last
+// save failed (a clean shutdown: an open spell stays open, a spell the
+// user ended stays ended).
+func (s *Session) flushHealthEpisode() error {
+	h := s.health
+	h.mu.Lock()
+	failed := h.saveFailed
+	h.mu.Unlock()
+	if !failed {
+		return nil
+	}
+	return s.saveHealthEpisodeRetrying(stopSaveAttempts)
 }
 
 // runSelfCheck asks the core to verify the IMS path now. The outcome shows
