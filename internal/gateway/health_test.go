@@ -81,7 +81,7 @@ func TestHealthAlertsOncePerEpisodeWithRecoveryNotice(t *testing.T) {
 	engine.status = readyStatus
 	engine.mu.Unlock()
 	s.evaluateHealth(t0.Add(31 * time.Minute))
-	s.evaluateHealth(t0.Add(32 * time.Minute))
+	s.evaluateHealth(t0.Add(31*time.Minute + 30*time.Second)) // within the 1m self-check interval
 	v := view()
 	if v["state"] != healthHealthy || v["ims_registered"] != true || v["ike_sa_up"] != true || v["pcscf_reachable"] != true || v["last_register_at"] != "2026-01-02T03:00:00Z" {
 		t.Fatalf("ready: %+v", v)
