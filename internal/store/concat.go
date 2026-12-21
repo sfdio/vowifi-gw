@@ -390,12 +390,25 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sms_parts WHERE sim=? AND message_id=?`, p.SIM, p.MessageID).Scan(&exists); err != nil {
+	switch dup, err := samePartStored(ctx, tx, k, p); {
+	case err != nil:
 		return res, err
-	}
-	if exists > 0 {
+	case dup:
 		return res, tx.Commit() // retransmission
+	}
+	if taken, err := idTaken(ctx, tx, p.SIM, p.MessageID); err != nil {
+		return res, err
+	} else if taken {
+		// The id is held by a part with the other reference width (an
+		// id that left the width out): store this one under an id that
+		// includes its identity.
+		p.MessageID = partIdentityID(k, p)
+		if dup, err := idTaken(ctx, tx, p.SIM, p.MessageID); err != nil || dup {
+			if err == nil {
+				err = tx.Commit()
+			}
+			return res, err
+		}
 	}
 
 	all, err := loadParts(ctx, tx, `sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=?`, k.sim, k.senderKey, k.refBits, k.ref, k.n)
@@ -498,6 +511,32 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		return PartResult{}, err
 	}
 	return res, tx.Commit()
+}
+
+// samePartStored reports whether a part with p's id is stored with the same
+// reference width: a retransmission. The core's id covers the SIM, sender,
+// text, timestamp, reference, total and sequence, but (before the 16-bit
+// form) not the reference width: a part under the same id with the other
+// width is a different message. Width 0 (not reported) matches either.
+func samePartStored(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sms_parts WHERE sim=? AND message_id=? AND (ref_bits=? OR ref_bits=0 OR ?=0)`,
+		p.SIM, p.MessageID, k.refBits, k.refBits).Scan(&n)
+	return n > 0, err
+}
+
+func idTaken(ctx context.Context, tx *sql.Tx, sim, id string) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sms_parts WHERE sim=? AND message_id=?`, sim, id).Scan(&n)
+	return n > 0, err
+}
+
+// partIdentityID is the storage id of a part whose own id collides with a
+// stored part of another identity. It is stable, so a retransmission of
+// the part maps to it again.
+func partIdentityID(k partKey, p SMSPart) string {
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%d", p.MessageID, k.senderKey, k.refBits, k.ref, k.n, p.Seq)))
+	return p.MessageID + "#" + hex.EncodeToString(digest[:8])
 }
 
 // partGroup is the stored parts of one (possibly finished) message.

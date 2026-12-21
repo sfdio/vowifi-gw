@@ -542,3 +542,41 @@ func TestConcatMigrationMarksCompleteGroups(t *testing.T) {
 		t.Fatalf("complete flags after migration: %v", got)
 	}
 }
+
+// Parts that differ only in reference width can arrive under one id (from a
+// core that left the width out of it): both are kept, each in its own
+// message, and a retransmission of either is still a duplicate.
+func TestConcatSameIDOtherReferenceWidth(t *testing.T) {
+	s := open(t)
+	now := time.Unix(1_800_000_000, 0)
+	a8, a16 := part(8, 42, 2, 1, "A"), part(16, 42, 2, 1, "A")
+	a16.MessageID = a8.MessageID
+	x, y := part(8, 42, 2, 2, "X"), part(16, 42, 2, 2, "Y")
+	for _, p := range []SMSPart{a8, a16} {
+		if _, ins := save(t, s, p, now); !ins {
+			t.Fatalf("width %d not stored", p.RefBits)
+		}
+	}
+	for _, p := range []SMSPart{a8, a16} {
+		if _, ins := save(t, s, p, now); ins {
+			t.Fatalf("retransmission of width %d stored again", p.RefBits)
+		}
+	}
+	got := map[string]bool{}
+	for _, p := range []SMSPart{x, y} {
+		if m, _ := save(t, s, p, now); m != nil {
+			got[m.Content] = true
+		}
+	}
+	if !got["AX"] || !got["AY"] {
+		t.Fatalf("messages %v, want AX and AY", got)
+	}
+	// Width not reported (0) on either side keeps the id-only reading.
+	z := part(0, 43, 2, 1, "Z")
+	save(t, s, z, now)
+	z8 := z
+	z8.RefBits = 8
+	if _, ins := save(t, s, z8, now); ins {
+		t.Fatal("part with unreported width stored twice")
+	}
+}

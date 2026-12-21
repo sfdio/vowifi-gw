@@ -887,7 +887,15 @@ func (e *Engine) storeIncomingSMSMessage(ctx context.Context, card cardConfig, m
 			message.ConcatReference, message.ConcatTotal, message.ConcatSequence, message.ConcatReferenceBits = 0, 0, 0, 0
 			message.ConcatAlphabet, message.ConcatPayload = "", nil
 		} else {
-			identityFields = append(identityFields, fmt.Sprintf("%d/%d/%d", message.ConcatReference, message.ConcatTotal, message.ConcatSequence))
+			concat := fmt.Sprintf("%d/%d/%d", message.ConcatReference, message.ConcatTotal, message.ConcatSequence)
+			if message.ConcatReferenceBits == 16 {
+				// An 8-bit and a 16-bit header can carry the same
+				// number: they are different messages. 8-bit ids keep
+				// their earlier form, so a retransmission of a part
+				// stored by an earlier version is still recognized.
+				concat += "/16"
+			}
+			identityFields = append(identityFields, concat)
 		}
 	}
 	// Include the SIM and service-centre timestamp, so retransmission after a
