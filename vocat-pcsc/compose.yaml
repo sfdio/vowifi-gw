@@ -1,0 +1,45 @@
+name: vocat-pcsc-lab
+services:
+  vocat:
+    image: local/vocat-pcsc:hd-research
+    build:
+      context: ./source
+      dockerfile: Dockerfile.pcsc-hd
+    restart: "no"
+    cap_add: [NET_ADMIN, NET_RAW]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - "127.0.0.1:17575:7575"
+    environment:
+      VOCAT_CONTAINER: docker
+      VOCAT_MCP_ENABLED: "false"
+      VOCAT_AMRWB: "${VOCAT_AMRWB:-1}"
+      VOCAT_NEKOKO: "${VOCAT_NEKOKO:-1}"
+    volumes:
+      - lab-data:/opt/vocat/data
+      - type: bind
+        source: /run/pcscd
+        target: /run/pcscd
+        read_only: true
+        bind:
+          create_host_path: false
+  sing-box:
+    profiles: [egress]
+    image: local/vocat-pcsc-singbox:1.14.10
+    build:
+      context: ./egress
+    network_mode: service:vocat
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    volumes:
+      - type: bind
+        source: ./private/sing-box.json
+        target: /etc/sing-box/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+    command: ["run", "-c", "/etc/sing-box/config.json"]
+volumes:
+  lab-data:

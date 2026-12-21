@@ -1,0 +1,1834 @@
+diff --git a/Dockerfile.pcsc-hd b/Dockerfile.pcsc-hd
+new file mode 100644
+index 0000000000000000000000000000000000000000..bae4a9bfb880625eb946a03069bb318192482eba
+--- /dev/null
++++ b/Dockerfile.pcsc-hd
+@@ -0,0 +1,29 @@
++# syntax=docker/dockerfile:1
++# Build locally only in an authorized VoCat research environment.
++FROM node:22-bookworm-slim AS web-hd
++WORKDIR /web
++COPY web/package.json web/package-lock.json ./
++RUN npm ci
++COPY web/ ./
++RUN node --test test/hdCapture.test.mjs && npm run build
++
++FROM golang:1.25-bookworm AS builder-hd
++RUN apt-get update && apt-get install -y --no-install-recommends libvo-amrwbenc0 libopencore-amrwb0 && rm -rf /var/lib/apt/lists/*
++WORKDIR /src
++COPY go.mod go.sum ./
++RUN go mod download
++COPY . .
++COPY --from=web-hd /web/dist ./web/dist
++ENV CGO_ENABLED=1
++RUN VOCAT_REQUIRE_AMRWB=1 go test -count=1 ./internal/vowifi/ims ./internal/vowifi ./internal/pcsc ./internal/server
++RUN go build -trimpath -o /out/vocat ./cmd/vocat
++
++FROM debian:bookworm-slim AS pcsc-hd
++RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates iproute2 nftables libvo-amrwbenc0 libopencore-amrwb0 tzdata && rm -rf /var/lib/apt/lists/*
++COPY --from=builder-hd /out/vocat /opt/vocat/bin/vocat
++COPY LICENSE NOTICE MODIFICATIONS /usr/share/doc/vocat/
++COPY LICENSES/ /usr/share/doc/vocat/LICENSES/
++ENV VOCAT_CONTAINER=docker VOCAT_ADDR=0.0.0.0:7575 VOCAT_DATABASE_PATH=/opt/vocat/data/vocat.db \
++    PCSCLITE_CSOCK_NAME=/run/pcscd/pcscd.comm VOCAT_AMRWB=1 VOCAT_NEKOKO=1
++# Use the NAS's single pcscd instance. Do not start a second USB driver.
++ENTRYPOINT ["/opt/vocat/bin/vocat"]
+diff --git a/MODIFICATIONS b/MODIFICATIONS
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0aa2486e4a7d2d4edc16d2da9fa77191e722f55
+--- /dev/null
++++ b/MODIFICATIONS
+@@ -0,0 +1,20 @@
++Research modifications against MengMengCode/VoCat
++Base commit 2d0633bcaf1fc141148fbc714e8ceb38ef61e214
++The upstream Vocat Research & Evaluation License and all upstream notices apply.
++This independent modification is not endorsed by or affiliated with VoCat.
++
++- Add an optional 16 kHz manual incoming media path and browser controls.
++- Handle delayed offers on in-dialog INVITE, match the answer in the ACK,
++  retain existing media on negotiation rejection and support hold/resume.
++- Supplement missing ePDG data and preferred AMR-WB mode from the pinned
++  iOS carrier registry. Identity, access policy and authorization checks
++  are unchanged. No outbound voice calling has been enabled.
++- Add an experimental PC/SC NAS build using the host pcscd socket.
++  sing-box is an optional independent process, not linked into VoCat.
++
++The media adapter is based on original work from sfdio/vowifi-gw,
++commit d9b073617b2a86dcbe079e9184946830584e9738 (MIT).
++VisualOn vo-amrwbenc and OpenCORE AMR-WB are system libraries, Apache-2.0.
++The overlay generator consumes MIT data from iniwex5 via NekokoLPA2's
++mobilecore carrier registry, ef0673a5e3e939d941b8e068cc33636787e9c809.
++See LICENSES/vowifi-gw-MIT.txt and LICENSES/ios-carrier-profiles-MIT.txt.
+diff --git a/internal/server/call_media_api.go b/internal/server/call_media_api.go
+index 57860431b8daf9ec32c9b6014522b46bf0eaab68..bfdc34b296288549e58959b07afe16468d28bab9 100644
+--- a/internal/server/call_media_api.go
++++ b/internal/server/call_media_api.go
+@@ -15,9 +15,14 @@ import (
+ 
+ const maxCallMediaMessage = 16 << 10
+ 
++type rateAwareCallMedia interface {
++	ReadPCMRate(context.Context, bool) ([]int16, error)
++	WritePCMRate([]int16, bool) error
++}
++
+ // handleCallMedia upgrades an authenticated same-origin request to a binary
+ // PCM bridge. Each WebSocket message contains little-endian signed 16-bit,
+-// 8 kHz, mono samples. RTP and codec details remain inside the IMS provider.
++// 8 kHz (default) or 16 kHz mono samples. RTP and codec details remain inside the IMS provider.
+ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config store.Device) bool {
+ 	if !requireMethod(w, r, http.MethodGet) {
+ 		return true
+@@ -41,6 +46,22 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config
+ 		writeError(w, http.StatusConflict, "call_media_unavailable", err.Error())
+ 		return true
+ 	}
++	readPCM, writePCM := media.ReadPCM, media.WritePCM
++	if rates, present := r.URL.Query()["rate"]; present {
++		if len(rates) != 1 || (rates[0] != "8000" && rates[0] != "16000") {
++			writeError(w, http.StatusBadRequest, "invalid_audio_rate", "rate must be 8000 or 16000")
++			return true
++		}
++		if rates[0] == "16000" {
++			hd, ok := media.(rateAwareCallMedia)
++			if !ok {
++				writeError(w, http.StatusConflict, "wideband_unavailable", "media bridge does not support 16 kHz PCM")
++				return true
++			}
++			readPCM = func(ctx context.Context) ([]int16, error) { return hd.ReadPCMRate(ctx, true) }
++			writePCM = func(samples []int16) error { return hd.WritePCMRate(samples, true) }
++		}
++	}
+ 	connection, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+ 		CompressionMode: websocket.CompressionDisabled,
+ 	})
+@@ -56,7 +77,7 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config
+ 	go func() {
+ 		defer cancel()
+ 		for {
+-			samples, readErr := media.ReadPCM(ctx)
++			samples, readErr := readPCM(ctx)
+ 			if readErr != nil {
+ 				downlink <- readErr
+ 				return
+@@ -92,7 +113,7 @@ func (s *Server) handleCallMedia(w http.ResponseWriter, r *http.Request, config
+ 		for index := range samples {
+ 			samples[index] = int16(binary.LittleEndian.Uint16(payload[index*2:]))
+ 		}
+-		if err := media.WritePCM(samples); err != nil {
++		if err := writePCM(samples); err != nil {
+ 			return true
+ 		}
+ 	}
+diff --git a/internal/vowifi/carrier_compat.go b/internal/vowifi/carrier_compat.go
+index 320cb80313b2f3b1ff404af9e70e1cf3c27c2ca8..18c0b3c2e384bcddab2cad6350fb56f30590d324 100644
+--- a/internal/vowifi/carrier_compat.go
++++ b/internal/vowifi/carrier_compat.go
+@@ -53,6 +53,7 @@ type CarrierProfile struct {
+ 	IMSDialURIScheme                   string
+ 	IMSUserEqPhone                     bool
+ 	IMSVoiceCodecs                     []string
++	PreferredWB                        *int
+ }
+ 
+ // SubscriberIMSIRewrite maps a sponsor/roaming IMSI prefix to the subscriber
+@@ -521,6 +522,7 @@ func ResolveCarrierProfile(identity SIMIdentity) CarrierProfile {
+ 		bestScore = score
+ 		resolved = applyCarrierProfileRule(defaultCarrierProfile(), rule, source, identity)
+ 	}
++	supplementCarrier(identity, &resolved, bestScore)
+ 	return resolved
+ }
+ 
+diff --git a/internal/vowifi/ims/amr_wb.go b/internal/vowifi/ims/amr_wb.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8121317eda6b1c83b6d60a136b88f154246670bc
+--- /dev/null
++++ b/internal/vowifi/ims/amr_wb.go
+@@ -0,0 +1,121 @@
++package ims
++
++import (
++	"errors"
++	"strings"
++)
++
++var errWBUnavailable = errors.New("ims: AMR-WB encoder or decoder unavailable")
++
++type wbFormat struct {
++	mode    int
++	modeSet string
++	allowed uint16
++	target  int
++	wait    bool
++}
++
++// Parse one AMR-WB payload type independently. Never advertise a packet
++// layout we cannot decode. Preserve the peer's mode-set in the answer.
++func parseWBFormat(params string) (wbFormat, bool, bool) {
++	var f wbFormat
++	aligned := false
++	seen := make(map[string]bool)
++	for _, part := range strings.Split(params, ";") {
++		key, value, hasValue := strings.Cut(strings.TrimSpace(part), "=")
++		key, value = strings.ToLower(strings.TrimSpace(key)), strings.TrimSpace(value)
++		if key == "" {
++			continue
++		}
++		if !hasValue || seen[key] {
++			return wbFormat{}, false, false
++		}
++		seen[key] = true
++		switch key {
++		case "octet-align":
++			if value != "0" && value != "1" {
++				return wbFormat{}, false, false
++			}
++			aligned = value == "1"
++		case "crc", "robust-sorting":
++			if value != "0" {
++				return wbFormat{}, false, false
++			}
++		case "interleaving":
++			return wbFormat{}, false, false
++		case "mode-set":
++			var modes []string
++			for _, raw := range strings.Split(value, ",") {
++				m := strings.TrimSpace(raw)
++				if len(m) != 1 || m[0] < '0' || m[0] > '8' {
++					return wbFormat{}, false, false
++				}
++				mode := int(m[0] - '0')
++				if f.allowed&(1<<mode) != 0 {
++					return wbFormat{}, false, false
++				}
++				f.allowed |= 1 << mode
++				f.mode = max(f.mode, mode)
++				modes = append(modes, m)
++			}
++			f.modeSet = strings.Join(modes, ",")
++		}
++	}
++	if f.modeSet == "" {
++		f.mode, f.allowed = 8, 0x1ff
++	}
++	f.target = f.mode
++	return f, aligned, true
++}
++
++// Honor valid codec mode requests within the offered subset. Step only
++// to an adjacent allowed mode and leave a frame between changes.
++func (f *wbFormat) request(mode int) {
++	if mode >= 0 && mode <= 8 && f.allowed&(1<<mode) != 0 {
++		f.target = mode
++	}
++}
++
++func (f *wbFormat) nextMode() int {
++	if f.wait || f.mode == f.target {
++		f.wait = false
++		return f.mode
++	}
++	step := 1
++	if f.target < f.mode {
++		step = -1
++	}
++	for f.mode != f.target {
++		f.mode += step
++		if f.allowed&(1<<f.mode) != 0 {
++			break
++		}
++	}
++	f.wait = true
++	return f.mode
++}
++
++// The storage header is also a single-frame octet-aligned RTP ToC.
++func packWB(frame []byte, aligned bool) []byte {
++	if aligned {
++		return append([]byte{0xf0}, frame...)
++	}
++	bits := amrWidebandFrameBits[frame[0]>>3]
++	out := make([]byte, (10+bits+7)/8)
++	out[0] = 0xf0 | frame[0]>>4
++	out[1] = frame[0] << 4
++	for i := 0; i < bits; i++ {
++		if frame[1+i/8]&(0x80>>uint(i%8)) != 0 {
++			out[(10+i)/8] |= 0x80 >> uint((10+i)%8)
++		}
++	}
++	return out
++}
++
++func unpackWB(payload []byte, aligned bool) ([]byte, error) {
++	frame, count, ok := incomingAMRFrames(payload, true, aligned)
++	if !ok || count != 1 || len(frame) < 2 || frame[0]&4 == 0 || frame[0]>>3 > 9 {
++		return nil, errors.New("ims: invalid or damaged AMR-WB packet")
++	}
++	return frame, nil
++}
+diff --git a/internal/vowifi/ims/amr_wb_linux.go b/internal/vowifi/ims/amr_wb_linux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a330c07ab0b031e59821ae570d4b3c30f271ade
+--- /dev/null
++++ b/internal/vowifi/ims/amr_wb_linux.go
+@@ -0,0 +1,124 @@
++//go:build linux && cgo && !noamrcodec
++
++package ims
++
++/*
++#cgo LDFLAGS: -ldl
++#include <dlfcn.h>
++
++static void *(*enc_init)(void);
++static void *(*dec_init)(void);
++static int (*enc_frame)(void *, int, const short *, unsigned char *, int);
++static void (*dec_frame)(void *, const unsigned char *, short *, int);
++static void (*enc_exit)(void *);
++static void (*dec_exit)(void *);
++
++// Resolve both halves once. Successful handles live for the process lifetime.
++static int wb_load(void) {
++	void *e = dlopen("libvo-amrwbenc.so.0", RTLD_NOW | RTLD_LOCAL);
++	void *d = dlopen("libopencore-amrwb.so.0", RTLD_NOW | RTLD_LOCAL);
++	if (e && d) {
++		enc_init = dlsym(e, "E_IF_init");
++		enc_frame = dlsym(e, "E_IF_encode");
++		enc_exit = dlsym(e, "E_IF_exit");
++		dec_init = dlsym(d, "D_IF_init");
++		dec_frame = dlsym(d, "D_IF_decode");
++		dec_exit = dlsym(d, "D_IF_exit");
++		if (enc_init && enc_frame && enc_exit && dec_init && dec_frame && dec_exit) return 1;
++	}
++	if (d) dlclose(d);
++	if (e) dlclose(e);
++	return 0;
++}
++static void *wb_encoder(void) { return enc_init(); }
++static void *wb_decoder(void) { return dec_init(); }
++static void wb_close(void *e, void *d) {
++	if (e) enc_exit(e);
++	if (d) dec_exit(d);
++}
++static int wb_encode(void *e, int mode, short *pcm, unsigned char *out) {
++	return enc_frame(e, mode, pcm, out, 0);
++}
++static void wb_decode(void *d, unsigned char *in, short *pcm) {
++	dec_frame(d, in, pcm, 0);
++}
++*/
++import "C"
++
++import (
++	"errors"
++	"sync"
++	"unsafe"
++)
++
++var loadAMRWB = sync.OnceValue(func() bool { return C.wb_load() == 1 })
++
++func AMRWBAvailable() bool { return loadAMRWB() }
++
++type amrWBCodec struct {
++	mu      sync.Mutex
++	encoder unsafe.Pointer
++	decoder unsafe.Pointer
++}
++
++func newAMRWBCodec() (*amrWBCodec, error) {
++	if !AMRWBAvailable() {
++		return nil, errWBUnavailable
++	}
++	c := &amrWBCodec{encoder: C.wb_encoder(), decoder: C.wb_decoder()}
++	if c.encoder == nil || c.decoder == nil {
++		c.close()
++		return nil, errWBUnavailable
++	}
++	return c, nil
++}
++
++func (c *amrWBCodec) close() {
++	if c == nil {
++		return
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	C.wb_close(c.encoder, c.decoder)
++	c.encoder, c.decoder = nil, nil
++}
++
++func (c *amrWBCodec) encode(pcm []int16, mode int, aligned bool) ([]byte, error) {
++	if len(pcm) != 320 || mode < 0 || mode > 8 {
++		return nil, errors.New("ims: invalid AMR-WB frame or mode")
++	}
++	var samples [320]C.short
++	for i := range samples {
++		samples[i] = C.short(pcm[i])
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.encoder == nil {
++		return nil, errWBUnavailable
++	}
++	var frame [64]byte
++	n := int(C.wb_encode(c.encoder, C.int(mode), &samples[0], (*C.uchar)(&frame[0])))
++	if n != 1+(amrWidebandFrameBits[mode]+7)/8 || frame[0] != byte(mode<<3|4) {
++		return nil, errors.New("ims: invalid AMR-WB encoder output")
++	}
++	return packWB(frame[:n], aligned), nil
++}
++
++func (c *amrWBCodec) decode(payload []byte, aligned bool) ([]int16, error) {
++	frame, err := unpackWB(payload, aligned)
++	if err != nil {
++		return nil, err
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.decoder == nil {
++		return nil, errWBUnavailable
++	}
++	var samples [320]C.short
++	C.wb_decode(c.decoder, (*C.uchar)(&frame[0]), &samples[0])
++	pcm := make([]int16, 320)
++	for i, sample := range samples {
++		pcm[i] = int16(sample)
++	}
++	return pcm, nil
++}
+diff --git a/internal/vowifi/ims/amr_wb_stub.go b/internal/vowifi/ims/amr_wb_stub.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cadefd8d8660a2b59d084755ae45ad55767ec616
+--- /dev/null
++++ b/internal/vowifi/ims/amr_wb_stub.go
+@@ -0,0 +1,15 @@
++//go:build !linux || !cgo || noamrcodec
++
++package ims
++
++type amrWBCodec struct{}
++
++func AMRWBAvailable() bool { return false }
++
++func newAMRWBCodec() (*amrWBCodec, error) { return nil, errWBUnavailable }
++
++func (*amrWBCodec) encode([]int16, int, bool) ([]byte, error) { return nil, errWBUnavailable }
++
++func (*amrWBCodec) decode([]byte, bool) ([]int16, error) { return nil, errWBUnavailable }
++
++func (*amrWBCodec) close() {}
+diff --git a/internal/vowifi/ims/call_runtime.go b/internal/vowifi/ims/call_runtime.go
+index ac3c59ee0a67fe57ad4f8694c9ca42b9312e40c8..3e0a4caa06e8be7e0f7a1731583a875e17f2c86d 100644
+--- a/internal/vowifi/ims/call_runtime.go
++++ b/internal/vowifi/ims/call_runtime.go
+@@ -121,40 +121,49 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
+ 
+ // handleDialogOffer handles a re-INVITE or UPDATE in an established dialog.
+ func (session *Session) handleDialogOffer(request *sipRequest, respond func([]byte) error, call *imsCall) bool {
+-	// A re-INVITE with no offer requires a new exchange in its 2xx/ACK.
+-	// Keep the current media intact instead of accepting it with no SDP.
+-	if request.Method == "INVITE" && len(request.Body) == 0 {
+-		replyToCallRequest(request, respond, call.incoming.localTag, 488)
+-		return true
+-	}
++	incoming := call.incoming
++	recording := incoming.record
++	offerless := request.Method == "INVITE" && len(request.Body) == 0
+ 	var body []byte
+-	recording := call.incoming.record
+-	if len(request.Body) > 0 {
+-		var err error
++	var staged *manualDescription
++	if offerless {
++		// Advertise only the current format. No endpoint is changed until
++		// the ACK with a valid answer arrives for this exact transaction.
++		body = call.media.answerSDPDirection(session.localMediaIP(), recording)
++	} else if len(request.Body) != 0 {
++		if !supportsIncomingRecordingSDP(request) {
++			replyToCallRequest(request, respond, incoming.localTag, 488)
++			return true
++		}
+ 		if recording {
+-			if !supportsIncomingRecordingSDP(request) {
+-				err = errIncomingMediaUnsupported
+-			} else {
+-				err = call.media.configureRecordingRemote(request.Body, call.media.recording)
++			if err := call.media.configureRecordingRemote(request.Body, call.media.recording); err != nil {
++				replyToCallRequest(request, respond, incoming.localTag, 488)
++				return true
+ 			}
++			body = call.media.answerSDPDirection(session.localMediaIP(), true)
+ 		} else {
+-			err = call.media.configureRemote(request.Body)
+-		}
+-		if err != nil {
+-			if response, buildErr := buildSIPResponseWithBody(request, 488, call.incoming.localTag, nil); buildErr == nil {
+-				_ = respond(response)
++			desc, err := call.media.prepareManual(request.Body)
++			if err != nil {
++				replyToCallRequest(request, respond, incoming.localTag, 488)
++				return true
+ 			}
+-			return true
++			staged = &desc
++			body = call.media.describe(session.localMediaIP(), desc.format, desc.payload, desc.direction)
+ 		}
+-		body = call.media.answerSDPDirection(session.localMediaIP(), recording)
+-		session.setCallMediaReady(call.callID)
+ 	}
+-	extraHeaders := []string(nil)
++	var headers []string
+ 	if request.Method == "INVITE" {
+-		extraHeaders = append(extraHeaders, session.dialogContactHeader())
++		headers = append(headers, session.dialogContactHeader())
+ 	}
+-	response, err := buildSIPResponseWithBody(request, 200, call.incoming.localTag, body, extraHeaders...)
++	response, err := buildSIPResponseWithBody(request, 200, incoming.localTag, body, headers...)
+ 	if err == nil && respond(response) == nil {
++		if staged != nil {
++			call.media.commitManual(*staged)
++		}
++		if offerless {
++			incoming.awaitAnswer, _, _ = cseqNumber(request.value("CSeq"))
++		}
++		session.setCallMediaReady(call.callID)
+ 		session.startSessionTimer(call, request.value("Session-Expires"))
+ 	}
+ 	return true
+diff --git a/internal/vowifi/ims/hd_media_test.go b/internal/vowifi/ims/hd_media_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b1104f413601cfc791a5713dd529877cfda95f4
+--- /dev/null
++++ b/internal/vowifi/ims/hd_media_test.go
+@@ -0,0 +1,103 @@
++package ims
++
++import (
++	"context"
++	"fmt"
++	"math"
++	"net"
++	"os"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestHDVoiceCodecModes(t *testing.T) {
++	if !AMRWBAvailable() {
++		if os.Getenv("VOCAT_REQUIRE_AMRWB") == "1" {
++			t.Fatal("missing VisualOn encoder or OpenCORE decoder")
++		}
++		t.Skip("optional native codecs not available")
++	}
++	c, err := newAMRWBCodec()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.close()
++	samples := make([]int16, 320)
++	for i := range samples {
++		samples[i] = int16(11000 * math.Sin(2*math.Pi*1000*float64(i)/16000))
++	}
++	for mode := 0; mode <= 8; mode++ {
++		for _, aligned := range []bool{true, false} {
++			wire, err := c.encode(samples, mode, aligned)
++			if err != nil {
++				t.Fatal(err)
++			}
++			got, err := c.decode(wire, aligned)
++			if err != nil || len(got) != 320 {
++				t.Fatalf("mode %d, alignment %t, samples %d: %v", mode, aligned, len(got), err)
++			}
++			if _, err := c.decode(wire[:len(wire)-1], aligned); err == nil {
++				t.Fatal("accepted truncated frame")
++			}
++		}
++	}
++}
++
++func TestHDVoiceSwitchWithLiveSockets(t *testing.T) {
++	if !AMRWBAvailable() {
++		t.Skip("no AMR-WB codecs")
++	}
++	t.Setenv("VOCAT_AMRWB", "1")
++	left, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer left.Close()
++	right, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer right.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
++	defer cancel()
++	for _, aligned := range []int{-1, 1, 0, -1} {
++		formats, want := "8\r\n", "PCMA"
++		if aligned >= 0 {
++			formats = fmt.Sprintf("8 112\r\na=rtpmap:112 AMR-WB/16000\r\na=fmtp:112 octet-align=%d;mode-set=0,2,4\r\n", aligned)
++			want = "AMR-WB"
++		}
++		offer := fmt.Sprintf("v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio %d RTP/AVP %s", right.conn.LocalAddr().(*net.UDPAddr).Port, formats)
++		if err := left.configureRemote([]byte(offer)); err != nil || left.Codec() != want {
++			t.Fatalf("expected %s, got %s: %v", want, left.Codec(), err)
++		}
++		answer := left.answerSDP(net.IPv4(127, 0, 0, 1))
++		if err := right.configureRemote(answer); err != nil || right.Codec() != want {
++			t.Fatalf("invalid SDP answer %s: %v", answer, err)
++		}
++		if err := left.WritePCMRate(make([]int16, 320), true); err != nil {
++			t.Fatal(err)
++		}
++		if pcm, err := right.ReadPCMRate(ctx, true); err != nil || len(pcm) != 320 {
++			t.Fatalf("HD bridge received %d samples: %v", len(pcm), err)
++		}
++		if err := right.WritePCM(make([]int16, 160)); err != nil {
++			t.Fatal(err)
++		}
++		if pcm, err := left.ReadPCM(ctx); err != nil || len(pcm) != 160 {
++			t.Fatalf("legacy bridge received %d samples: %v", len(pcm), err)
++		}
++	}
++}
++
++func TestHDVoiceRejectIncompatibleWithoutChangingMedia(t *testing.T) {
++	t.Setenv("VOCAT_AMRWB", "1")
++	valid := "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 43210 RTP/AVP 104 8\r\na=rtpmap:104 AMR-WB/16000\r\na=fmtp:104 mode-set=9\r\n"
++	desc, err := selectManualDescription([]byte(valid))
++	if err != nil || desc.format.codec != "PCMA" {
++		t.Fatalf("expected fallback to PCMA: %+v %v", desc, err)
++	}
++	if _, err := selectManualDescription([]byte(strings.Replace(valid, "104 8", "104", 1))); err == nil {
++		t.Fatal("accepted unsupported mode")
++	}
++}
+diff --git a/internal/vowifi/ims/incoming_call.go b/internal/vowifi/ims/incoming_call.go
+index 86244412cbd930b4e1ba5eca574014674f0b49b9..041c9ecc99a0ab646a68a41385a6ca3f533a89e0 100644
+--- a/internal/vowifi/ims/incoming_call.go
++++ b/internal/vowifi/ims/incoming_call.go
+@@ -67,6 +67,8 @@ type incomingInvite struct {
+ 
+ 	lastOffer    *sipRequest
+ 	lastOfferACK []byte
++	awaitAnswer  uint32
++	answerDone   chan struct{}
+ }
+ 
+ func (session *Session) receiveCallInvite(request *sipRequest, respond func([]byte) error) bool {
+@@ -135,7 +137,7 @@ func (session *Session) receiveCallInvite(request *sipRequest, respond func([]by
+ 		// RFC 3262 §5: the first reliable response to an offerless INVITE
+ 		// carries the offer. Do not answer the call until PRACK supplies SDP.
+ 		if len(request.Body) == 0 {
+-			earlyMedia, err = newRTPMedia(session.localMediaIP())
++			earlyMedia, err = session.openManualMedia()
+ 			if err != nil {
+ 				// An unavailable RTP socket affects the answer, not the fact
+ 				// that the SIM received a valid call. Cache its final response.
+@@ -268,6 +270,20 @@ func (session *Session) handleIncomingDialogRequest(request *sipRequest, respond
+ 			session.finishCall(call.callID, "ended", 487, "")
+ 		}
+ 	case "ACK":
++		if incoming.awaitAnswer != 0 && number == incoming.awaitAnswer && session.matchesIncomingDialog(request, incoming) {
++			incoming.awaitAnswer = 0
++			close(incoming.answerDone)
++			if session.incomingEnded(call) {
++				return true
++			}
++			if !supportsIncomingRecordingSDP(request) || !call.media.acceptReinviteAnswer(request.Body, incoming.record) {
++				session.finishCall(call.callID, "failed", 0, "missing or incompatible re-INVITE answer")
++				go session.endUnusableDialog(call)
++				return true
++			}
++			session.setCallMediaReady(call.callID)
++			return true
++		}
+ 		if incoming.final == 0 || number != incoming.number || !session.matchesIncomingDialog(request, incoming) ||
+ 			(incoming.final >= 300 && !incoming.matchesTransaction(request, number)) {
+ 			return true
+@@ -537,7 +553,7 @@ func (session *Session) answerIncomingCall(call *imsCall, recording *incomingAud
+ 		}
+ 	} else {
+ 		var err error
+-		media, err = newRTPMedia(session.localMediaIP())
++		media, err = session.openManualMedia()
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -552,8 +568,8 @@ func (session *Session) answerIncomingCall(call *imsCall, recording *incomingAud
+ 		}
+ 		body = media.answerSDPDirection(session.localMediaIP(), recording != nil)
+ 	}
++	direct := media.attachIncomingRTP(session.request.Tunnel)
+ 	if recording != nil {
+-		direct := media.attachIncomingRTP(session.request.Tunnel)
+ 		session.imsLogger().Info("IMS recording media negotiated", "category", "call",
+ 			"device_id", session.request.DeviceID, "codec", media.Codec(), "tunnel_receiver", direct,
+ 			"octet_aligned", recording.format.octetAligned)
+@@ -592,6 +608,10 @@ func (session *Session) handleIncomingDialogOffer(request *sipRequest, respond f
+ 		_ = respond(incoming.lastOfferACK)
+ 		return
+ 	}
++	if incoming.awaitAnswer != 0 {
++		replyToCallRequest(request, respond, incoming.localTag, 491)
++		return
++	}
+ 	number, _, err := cseqNumber(request.value("CSeq"))
+ 	if err != nil || number <= incoming.remoteSequence() {
+ 		replyToCallRequest(request, respond, incoming.localTag, 481)
+@@ -604,4 +624,15 @@ func (session *Session) handleIncomingDialogOffer(request *sipRequest, respond f
+ 		incoming.lastOffer, incoming.lastOfferACK = request, response
+ 		return nil
+ 	}, call)
++	if incoming.awaitAnswer != 0 {
++		session.watchReinviteACK(call, incoming.awaitAnswer, incoming.lastOfferACK, respond)
++	}
++}
++
++func (session *Session) openManualMedia() (*rtpMedia, error) {
++	media, err := newRTPMedia(session.localMediaIP())
++	if err == nil && widebandEnabled() {
++		media.preferredWB = vowifi.ResolveCarrierProfile(session.request.Identity).PreferredWB
++	}
++	return media, err
+ }
+diff --git a/internal/vowifi/ims/incoming_call_test.go b/internal/vowifi/ims/incoming_call_test.go
+index e9ea539adbd63267e10a0d93955ccfa8638facc1..ef449eaba318ded9ca884c3f5d2de0b1b1ccb853 100644
+--- a/internal/vowifi/ims/incoming_call_test.go
++++ b/internal/vowifi/ims/incoming_call_test.go
+@@ -364,14 +364,33 @@ func TestIncomingCancelledTimerAndOfferlessReinvitePreserveMedia(t *testing.T) {
+ 	request(testIncomingRequest("ACK", "timer", "ack", to, 3, ""))
+ 	reinvite := testIncomingRequest("INVITE", "timer", "reinvite", to, 4, "")
+ 	request(reinvite)
++	first := waitIncomingResponse(t, responses, "INVITE", 200)
++	if !bytes.Contains(first.Body, []byte(" PCMA/8000")) {
++		t.Fatalf("missing current codec in offer: %s", first.Body)
++	}
++	request(reinvite)
++	if retry := waitIncomingResponse(t, responses, "INVITE", 200); !bytes.Equal(first.Body, retry.Body) {
++		t.Fatal("retransmitted re-INVITE changed the offer")
++	}
++	request(testIncomingRequest("UPDATE", "timer", "collision", to, 5, inviteSDPForTest()))
++	waitIncomingResponse(t, responses, "UPDATE", 491)
++	request(testIncomingRequest("ACK", "timer", "ack-reinvite", to, 4, inviteSDPForTest()))
++	request(testIncomingRequest("INVITE", "timer", "unsupported", to, 6,
++		"v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 5102 RTP/AVP 96\r\na=rtpmap:96 EVS/16000\r\n"))
+ 	waitIncomingResponse(t, responses, "INVITE", 488)
++	request(testIncomingRequest("INVITE", "timer", "hold", to, 7, inviteSDPForTest()+"a=sendonly\r\n"))
++	if res := waitIncomingResponse(t, responses, "INVITE", 200); !bytes.Contains(res.Body, []byte("a=recvonly")) {
++		t.Fatalf("wrong hold response: %s", res.Body)
++	}
++	request(testIncomingRequest("INVITE", "timer", "resume", to, 8, inviteSDPForTest()+"a=sendrecv\r\n"))
++	waitIncomingResponse(t, responses, "INVITE", 200)
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	cancel()
+ 	session.failSessionTimer(ctx, session.calls["timer"], "obsolete timer")
+ 	if call := session.Calls()[0]; call.State != "active" || !call.MediaReady {
+ 		t.Fatalf("lost existing call: %+v", call)
+ 	}
+-	request(testIncomingRequest("BYE", "timer", "bye", to, 5, ""))
++	request(testIncomingRequest("BYE", "timer", "bye", to, 9, ""))
+ 	waitIncomingResponse(t, responses, "BYE", 200)
+ }
+ 
+@@ -480,3 +499,7 @@ func TestIncomingCallPolicyCapturesWAVAndAMR(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func inviteSDPForTest() string {
++	return "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 5101 RTP/AVP 8\r\n"
++}
+diff --git a/internal/vowifi/ims/reinvite_answer.go b/internal/vowifi/ims/reinvite_answer.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a72e2a2ade5abd2cecb47a472ad5467f8f3ee1b
+--- /dev/null
++++ b/internal/vowifi/ims/reinvite_answer.go
+@@ -0,0 +1,74 @@
++package ims
++
++import "time"
++
++// An ACK to a delayed offer cannot introduce a new payload type or codec.
++// The recording case retains the original receive-only policy.
++func (media *rtpMedia) acceptReinviteAnswer(body []byte, recording bool) bool {
++	media.mu.RLock()
++	current, payload, recorder := media.format, media.payloadType, media.recording
++	media.mu.RUnlock()
++	_, _, formats, _, err := parseAudioSDP(body)
++	if err != nil || len(formats) != 1 {
++		return false
++	}
++	if recording {
++		format, pt, ok := selectIncomingRecordingFormat(body, formats, current.codec)
++		return ok && pt == payload && format == current && recorder != nil && media.configureRecordingRemote(body, recorder) == nil
++	}
++	desc, err := media.prepareManual(body)
++	if err != nil || desc.format.codec != current.codec || desc.payload != payload ||
++		desc.format.octetAligned != current.octetAligned || (current.modeSet != "" && desc.format.modeSet != current.modeSet) {
++		return false
++	}
++	media.commitManual(desc)
++	return true
++}
++
++// Call with incoming.mu held. Both the CSeq and this instance's done
++// channel must still match before a retransmit or timeout acts on the call.
++func (session *Session) watchReinviteACK(call *imsCall, seq uint32, response []byte, respond func([]byte) error) {
++	incoming := call.incoming
++	done := make(chan struct{})
++	incoming.answerDone = done
++	ctx := session.incomingContext()
++	go func() {
++		deadline := time.NewTimer(inviteACKTimeout)
++		defer deadline.Stop()
++		delay := 500 * time.Millisecond
++		retry := time.NewTimer(delay)
++		defer retry.Stop()
++		for {
++			timeout := false
++			select {
++			case <-ctx.Done():
++				return
++			case <-done:
++				return
++			case <-call.media.closed:
++				return
++			case <-deadline.C:
++				timeout = true
++			case <-retry.C:
++			}
++			incoming.mu.Lock()
++			if incoming.awaitAnswer != seq || incoming.answerDone != done || session.incomingEnded(call) {
++				incoming.mu.Unlock()
++				return
++			}
++			if timeout {
++				incoming.awaitAnswer = 0
++				session.finishCall(call.callID, "failed", 0, "re-INVITE ACK timed out")
++				incoming.mu.Unlock()
++				session.endUnusableDialog(call)
++				return
++			}
++			incoming.mu.Unlock()
++			if respond != nil {
++				_ = respond(response)
++			}
++			delay = min(delay*2, 4*time.Second)
++			retry.Reset(delay)
++		}
++	}()
++}
+diff --git a/internal/vowifi/ims/rtp_media.go b/internal/vowifi/ims/rtp_media.go
+index 657004089a054b16a53d728ef8e896183f91c94b..6ab0df1bcf1dfbe04da38bf63768841bd542da2d 100644
+--- a/internal/vowifi/ims/rtp_media.go
++++ b/internal/vowifi/ims/rtp_media.go
+@@ -32,14 +32,21 @@ type rtpMedia struct {
+ 	payloadType byte
+ 	recording   *incomingAudio
+ 	format      recordingFormat
++	direction   string
++	wb          *amrWBCodec
++	modes       wbFormat
++	preferredWB *int
++	origin      int64
++	version     atomic.Int64
+ 
+ 	writeMu   sync.Mutex
+ 	pending   []int16
++	inputWide bool
+ 	sequence  uint16
+ 	timestamp uint32
+ 	ssrc      uint32
+ 
+-	downlink chan []int16
++	downlink chan pcmBlock
+ 	closed   chan struct{}
+ 	close    sync.Once
+ }
+@@ -58,7 +65,7 @@ func newRTPMedia(local net.IP) (*rtpMedia, error) {
+ 	media := &rtpMedia{
+ 		conn: connection, sequence: binary.BigEndian.Uint16(seed[:2]),
+ 		timestamp: binary.BigEndian.Uint32(seed[2:6]), ssrc: binary.BigEndian.Uint32(seed[6:]),
+-		downlink: make(chan []int16, 64), closed: make(chan struct{}),
++		origin: time.Now().UnixNano(), downlink: make(chan pcmBlock, 8), closed: make(chan struct{}),
+ 	}
+ 	go media.receive()
+ 	return media, nil
+@@ -77,6 +84,13 @@ func (media *rtpMedia) ready() bool {
+ }
+ 
+ func (media *rtpMedia) offerSDP(local net.IP) []byte {
++	if widebandEnabled() {
++		return media.buildSDP(local, "104 105 8 0", []string{
++			"a=rtpmap:104 AMR-WB/16000", "a=fmtp:104 octet-align=1;max-red=0",
++			"a=rtpmap:105 AMR-WB/16000", "a=fmtp:105 octet-align=0;max-red=0",
++			"a=rtpmap:8 PCMA/8000", "a=rtpmap:0 PCMU/8000", "a=maxptime:20",
++		})
++	}
+ 	return media.buildSDP(local, "8 0", []string{
+ 		"a=rtpmap:8 PCMA/8000",
+ 		"a=rtpmap:0 PCMU/8000",
+@@ -89,26 +103,28 @@ func (media *rtpMedia) answerSDP(local net.IP) []byte {
+ 
+ func (media *rtpMedia) answerSDPDirection(local net.IP, receiveOnly bool) []byte {
+ 	media.mu.RLock()
+-	codec, payload, format := media.codec, media.payloadType, media.format
++	format, payload, direction := media.format, media.payloadType, media.direction
++	format.codec = media.codec
+ 	media.mu.RUnlock()
+-	if codec == "" {
++	if format.codec == "" {
+ 		return media.offerSDP(local)
+ 	}
+-	rate := 8000
+-	if codec == "AMR-WB" {
+-		rate = 16000
+-	}
+-	attributes := []string{
+-		fmt.Sprintf("a=rtpmap:%d %s/%d", payload, codec, rate),
++	if receiveOnly {
++		direction = "recvonly"
+ 	}
+-	if receiveOnly && format.isAMR() {
+-		attributes = append(attributes, fmt.Sprintf("a=fmtp:%d %s", payload, format.amrParameters()))
++	return media.describe(local, format, payload, direction)
++}
++
++func (media *rtpMedia) describe(local net.IP, format recordingFormat, payload byte, direction string) []byte {
++	attributes := []string{fmt.Sprintf("a=rtpmap:%d %s/%d", payload, format.codec, format.sampleRate())}
++	if format.isAMR() {
++		attributes = append(attributes, fmt.Sprintf("a=fmtp:%d %s", payload, format.amrParameters()), "a=maxptime:20")
+ 	}
+-	answer := media.buildSDP(local, strconv.Itoa(int(payload)), attributes)
+-	if receiveOnly {
+-		answer = []byte(strings.Replace(string(answer), "a=sendrecv\r\n", "a=recvonly\r\n", 1))
++	sdp := media.buildSDP(local, strconv.Itoa(int(payload)), attributes)
++	if direction != "" && direction != "sendrecv" {
++		sdp = []byte(strings.Replace(string(sdp), "a=sendrecv\r\n", "a="+direction+"\r\n", 1))
+ 	}
+-	return answer
++	return sdp
+ }
+ 
+ func (media *rtpMedia) buildSDP(local net.IP, formats string, attributes []string) []byte {
+@@ -125,10 +141,10 @@ func (media *rtpMedia) buildSDP(local net.IP, formats string, attributes []strin
+ 		family = "IP6"
+ 	}
+ 	port := media.conn.LocalAddr().(*net.UDPAddr).Port
+-	sessionID := time.Now().UnixNano()
++	sessionID := media.origin
+ 	lines := []string{
+ 		"v=0",
+-		fmt.Sprintf("o=- %d %d IN %s %s", sessionID, sessionID, family, local.String()),
++		fmt.Sprintf("o=- %d %d IN %s %s", sessionID, media.version.Add(1), family, local.String()),
+ 		"s=VoCat",
+ 		fmt.Sprintf("c=IN %s %s", family, local.String()),
+ 		"t=0 0",
+@@ -139,43 +155,6 @@ func (media *rtpMedia) buildSDP(local net.IP, formats string, attributes []strin
+ 	return []byte(strings.Join(lines, "\r\n"))
+ }
+ 
+-func (media *rtpMedia) configureRemote(body []byte) error {
+-	address, port, formats, mappings, err := parseAudioSDP(body)
+-	if err != nil {
+-		return err
+-	}
+-	var codec string
+-	var payload byte
+-	for _, value := range formats {
+-		pt, err := strconv.ParseUint(value, 10, 7)
+-		if err != nil {
+-			continue
+-		}
+-		description := strings.TrimSuffix(strings.ToUpper(mappings[int(pt)]), "/1")
+-		if description == "" {
+-			switch pt {
+-			case 0:
+-				description = "PCMU/8000"
+-			case 8:
+-				description = "PCMA/8000"
+-			}
+-		}
+-		if description == "PCMA/8000" || description == "PCMU/8000" {
+-			codec, payload = strings.TrimSuffix(description, "/8000"), byte(pt)
+-			break
+-		}
+-	}
+-	if codec == "" {
+-		return errors.New("ims: remote SDP has no supported mono G.711 audio format")
+-	}
+-	media.mu.Lock()
+-	media.remote = &net.UDPAddr{IP: address, Port: port}
+-	media.codec = codec
+-	media.payloadType = payload
+-	media.mu.Unlock()
+-	return nil
+-}
+-
+ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
+ 	var sessionIP, mediaIP net.IP
+ 	var port int
+@@ -222,54 +201,84 @@ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
+ }
+ 
+ func (media *rtpMedia) ReadPCM(ctx context.Context) ([]int16, error) {
++	return media.ReadPCMRate(ctx, false)
++}
++
++func (media *rtpMedia) ReadPCMRate(ctx context.Context, wide bool) ([]int16, error) {
+ 	select {
+ 	case <-ctx.Done():
+ 		return nil, ctx.Err()
+ 	case <-media.closed:
+ 		return nil, io.EOF
+-	case samples := <-media.downlink:
+-		return samples, nil
++	case frame := <-media.downlink:
++		return convertRate(frame.samples, frame.wide, wide), nil
+ 	}
+ }
+ 
+ func (media *rtpMedia) WritePCM(samples []int16) error {
++	return media.WritePCMRate(samples, false)
++}
++
++func (media *rtpMedia) WritePCMRate(samples []int16, wide bool) error {
++	media.writeMu.Lock()
++	defer media.writeMu.Unlock()
+ 	media.mu.RLock()
+-	if media.recording != nil {
++	if media.recording != nil || media.remote == nil {
+ 		media.mu.RUnlock()
+-		return errors.New("ims: incoming recording uses receive-only RTP")
+-	}
+-	var remote *net.UDPAddr
+-	if media.remote != nil {
+-		copy := *media.remote
+-		remote = &copy
++		return errors.New("ims: no writable RTP stream")
+ 	}
+-	codec, payload := media.codec, media.payloadType
++	dir, remote := media.direction, *media.remote
++	codec, payload, wb, aligned := media.codec, media.payloadType, media.wb, media.format.octetAligned
+ 	media.mu.RUnlock()
+-	if remote == nil || (codec != "PCMA" && codec != "PCMU") {
+-		return errors.New("ims: G.711 media is not negotiated")
++	if dir == "inactive" || dir == "recvonly" || remote.IP.IsUnspecified() {
++		media.pending = nil
++		return nil
++	}
++	if media.inputWide != wide {
++		media.pending, media.inputWide = nil, wide
++	}
++	inputSize := rtpPacketSamples
++	if wide {
++		inputSize *= 2
+ 	}
+-	media.writeMu.Lock()
+-	defer media.writeMu.Unlock()
+ 	media.pending = append(media.pending, samples...)
+-	for len(media.pending) >= rtpPacketSamples {
+-		packet := make([]byte, 12+rtpPacketSamples)
++	for len(media.pending) >= inputSize {
++		pcm := convertRate(media.pending[:inputSize], wide, codec == "AMR-WB")
++		media.pending = media.pending[inputSize:]
++		var data []byte
++		if codec == "AMR-WB" {
++			if wb == nil {
++				return errWBUnavailable
++			}
++			media.mu.Lock()
++			mode := media.modes.nextMode()
++			media.mu.Unlock()
++			var err error
++			data, err = wb.encode(pcm, mode, aligned)
++			if err != nil {
++				return err
++			}
++		} else {
++			data = make([]byte, len(pcm))
++			for i, sample := range pcm {
++				if codec == "PCMA" {
++					data[i] = linearToALaw(sample)
++				} else {
++					data[i] = linearToMuLaw(sample)
++				}
++			}
++		}
++		packet := make([]byte, 12+len(data))
+ 		packet[0], packet[1] = 0x80, payload
+ 		binary.BigEndian.PutUint16(packet[2:4], media.sequence)
+ 		binary.BigEndian.PutUint32(packet[4:8], media.timestamp)
+ 		binary.BigEndian.PutUint32(packet[8:12], media.ssrc)
+-		for index, sample := range media.pending[:rtpPacketSamples] {
+-			if codec == "PCMA" {
+-				packet[12+index] = linearToALaw(sample)
+-			} else {
+-				packet[12+index] = linearToMuLaw(sample)
+-			}
+-		}
+-		if _, err := media.conn.WriteToUDP(packet, remote); err != nil {
++		copy(packet[12:], data)
++		if _, err := media.conn.WriteToUDP(packet, &remote); err != nil {
+ 			return fmt.Errorf("ims: send RTP: %w", err)
+ 		}
+-		media.pending = media.pending[rtpPacketSamples:]
+ 		media.sequence++
+-		media.timestamp += rtpPacketSamples
++		media.timestamp += uint32(len(pcm))
+ 	}
+ 	return nil
+ }
+@@ -327,7 +336,11 @@ func (media *rtpMedia) receivePacket(source *net.UDPAddr, packet []byte, authent
+ 	count := len(packet)
+ 	media.mu.Lock()
+ 	remote, codec, payload, recording, format := media.remote, media.codec, media.payloadType, media.recording, media.format
++	wb, direction := media.wb, media.direction
+ 	media.mu.Unlock()
++	if direction == "inactive" || direction == "sendonly" {
++		return false
++	}
+ 	if remote == nil || source == nil || source.Port < 1 || source.IP.IsUnspecified() || source.IP.IsMulticast() ||
+ 		(!remote.IP.Equal(source.IP) && (!authenticated || recording == nil)) {
+ 		media.stats.wrongSource.Add(1)
+@@ -388,6 +401,23 @@ func (media *rtpMedia) receivePacket(source *net.UDPAddr, packet []byte, authent
+ 		}
+ 		return true
+ 	}
++	if codec == "AMR-WB" && wb != nil {
++		samples, err := wb.decode(packet[header:end], format.octetAligned)
++		if err != nil {
++			media.stats.invalidFrame.Add(1)
++			return false
++		}
++		media.mu.Lock()
++		if media.remote != remote {
++			media.mu.Unlock()
++			return false
++		}
++		media.modes.request(int(packet[header] >> 4))
++		media.mu.Unlock()
++		media.stats.decoded.Add(1)
++		media.enqueuePCM(pcmBlock{samples: samples, wide: true})
++		return true
++	}
+ 	if codec != "PCMA" && codec != "PCMU" {
+ 		return false
+ 	}
+@@ -403,8 +433,13 @@ func (media *rtpMedia) receivePacket(source *net.UDPAddr, packet []byte, authent
+ 		recording.appendPCM(ssrc, sequence, timestamp, samples)
+ 		media.stats.decoded.Add(1)
+ 	}
++	media.enqueuePCM(pcmBlock{samples: samples})
++	return true
++}
++
++func (media *rtpMedia) enqueuePCM(frame pcmBlock) {
+ 	select {
+-	case media.downlink <- samples:
++	case media.downlink <- frame:
+ 	default:
+ 		// Keep real-time behavior by dropping the oldest queued packet.
+ 		select {
+@@ -412,11 +447,10 @@ func (media *rtpMedia) receivePacket(source *net.UDPAddr, packet []byte, authent
+ 		default:
+ 		}
+ 		select {
+-		case media.downlink <- samples:
++		case media.downlink <- frame:
+ 		default:
+ 		}
+ 	}
+-	return true
+ }
+ 
+ func (media *rtpMedia) Close() error {
+@@ -426,6 +460,11 @@ func (media *rtpMedia) Close() error {
+ 			media.unregisterRTP()
+ 		}
+ 		_ = media.conn.Close()
++		media.mu.Lock()
++		wb := media.wb
++		media.wb = nil
++		media.mu.Unlock()
++		wb.close()
+ 	})
+ 	return nil
+ }
+diff --git a/internal/vowifi/ims/wideband_media.go b/internal/vowifi/ims/wideband_media.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ad0b866cfb6adc65568225845b1cefc7df38481
+--- /dev/null
++++ b/internal/vowifi/ims/wideband_media.go
+@@ -0,0 +1,179 @@
++package ims
++
++import (
++	"errors"
++	"net"
++	"os"
++	"strconv"
++	"strings"
++)
++
++func widebandEnabled() bool {
++	return os.Getenv("VOCAT_AMRWB") == "1" && AMRWBAvailable()
++}
++
++type pcmBlock struct {
++	samples []int16
++	wide    bool
++}
++
++func convertRate(pcm []int16, fromWide, toWide bool) []int16 {
++	if fromWide == toWide || len(pcm) == 0 {
++		return pcm
++	}
++	at := func(i int) int {
++		return int(pcm[min(max(0, i), len(pcm)-1)])
++	}
++	if toWide {
++		out := make([]int16, len(pcm)*2)
++		for i, v := range pcm {
++			out[2*i], out[2*i+1] = v, int16((int(v)+at(i+1))/2)
++		}
++		return out
++	}
++	out := make([]int16, len(pcm)/2)
++	for i := range out {
++		j := 2 * i
++		sum := 128*at(j) + 78*(at(j-1)+at(j+1)) - 18*(at(j-3)+at(j+3)) + 4*(at(j-5)+at(j+5))
++		out[i] = int16(min(max(sum/256, -32768), 32767))
++	}
++	return out
++}
++
++// Direction is from the local side. Do not send a microphone stream when
++// the peer places the call on hold. Keep the socket open for resume.
++func localAudioDirection(sdp []byte, ip net.IP) string {
++	if ip.IsUnspecified() {
++		return "inactive"
++	}
++	dir := "sendrecv"
++	for _, raw := range strings.Split(string(sdp), "\n") {
++		switch strings.TrimSpace(strings.ToLower(raw)) {
++		case "a=sendrecv":
++			dir = "sendrecv"
++		case "a=sendonly":
++			dir = "recvonly"
++		case "a=recvonly":
++			dir = "sendonly"
++		case "a=inactive":
++			dir = "inactive"
++		}
++	}
++	return dir
++}
++
++type manualDescription struct {
++	remote    *net.UDPAddr
++	format    recordingFormat
++	payload   byte
++	modes     wbFormat
++	direction string
++}
++
++func selectManualDescription(body []byte) (manualDescription, error) {
++	ip, port, formats, mappings, err := parseAudioSDP(body)
++	if err != nil || ip.IsMulticast() {
++		return manualDescription{}, errIncomingMediaUnsupported
++	}
++	out := manualDescription{remote: &net.UDPAddr{IP: ip, Port: port}, direction: localAudioDirection(body, ip)}
++	params := make(map[string]string)
++	duplicates := make(map[string]bool)
++	streams := 0
++	for _, raw := range strings.Split(string(body), "\n") {
++		line := strings.ToLower(strings.TrimSpace(raw))
++		if strings.HasPrefix(line, "m=") {
++			streams++
++		}
++		if streams == 1 && strings.HasPrefix(line, "a=fmtp:") {
++			fields := strings.Fields(line[len("a=fmtp:"):])
++			if len(fields) > 0 {
++				key := fields[0]
++				_, duplicates[key] = params[key]
++				params[key] = strings.Join(fields[1:], " ")
++			}
++		}
++	}
++	if streams != 1 {
++		return manualDescription{}, errors.New("ims: expected a single audio stream")
++	}
++	for _, value := range formats {
++		pt, err := strconv.ParseUint(value, 10, 7)
++		if err != nil {
++			continue
++		}
++		desc := strings.TrimSuffix(strings.ToUpper(mappings[int(pt)]), "/1")
++		if desc == "AMR-WB/16000" && pt >= 96 && widebandEnabled() && !duplicates[value] {
++			modes, _, valid := parseWBFormat(params[value])
++			format, ok := parseRecordingAMRFormat("AMR-WB", params[value])
++			if ok && valid {
++				out.format, out.payload, out.modes = format, byte(pt), modes
++				return out, nil
++			}
++		}
++		if out.format.codec != "" {
++			continue
++		}
++		if pt == 8 && desc == "" {
++			desc = "PCMA/8000"
++		}
++		if pt == 0 && desc == "" {
++			desc = "PCMU/8000"
++		}
++		if (desc == "PCMA/8000" && (pt == 8 || pt >= 96)) || (desc == "PCMU/8000" && (pt == 0 || pt >= 96)) {
++			out.format.codec, out.payload = strings.TrimSuffix(desc, "/8000"), byte(pt)
++		}
++	}
++	if out.format.codec == "" {
++		return manualDescription{}, errors.New("ims: no compatible mono G.711 or AMR-WB format")
++	}
++	return out, nil
++}
++
++// Opening both codec halves precedes publishing an SDP answer. The new
++// destination and payload are committed together only after a successful
++// response. A rejected offer leaves the existing stream untouched.
++func (media *rtpMedia) prepareManual(body []byte) (manualDescription, error) {
++	d, err := selectManualDescription(body)
++	if err != nil {
++		return manualDescription{}, err
++	}
++	media.mu.Lock()
++	defer media.mu.Unlock()
++	select {
++	case <-media.closed:
++		return manualDescription{}, ErrCallState
++	default:
++	}
++	if d.format.codec == "AMR-WB" {
++		if media.wb == nil {
++			media.wb, err = newAMRWBCodec()
++		}
++		if pref := media.preferredWB; pref != nil && *pref >= 0 && *pref <= 8 && d.modes.allowed&(1<<*pref) != 0 {
++			d.modes.mode, d.modes.target = *pref, *pref
++		}
++	}
++	return d, err
++}
++
++func (media *rtpMedia) commitManual(d manualDescription) {
++	media.writeMu.Lock()
++	defer media.writeMu.Unlock()
++	media.mu.Lock()
++	defer media.mu.Unlock()
++	if (media.codec == "AMR-WB") != (d.format.codec == "AMR-WB") {
++		media.ssrc++
++		media.sequence, media.timestamp = 0, 0
++	}
++	media.pending = nil
++	media.remote, media.format, media.payloadType = d.remote, d.format, d.payload
++	media.codec, media.modes, media.direction = d.format.codec, d.modes, d.direction
++}
++
++func (media *rtpMedia) configureRemote(body []byte) error {
++	desc, err := media.prepareManual(body)
++	if err != nil {
++		return err
++	}
++	media.commitManual(desc)
++	return nil
++}
+diff --git a/internal/vowifi/nekoko.go b/internal/vowifi/nekoko.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d02a318f1aba83fd35fad0f71cf411439dbd6fe
+--- /dev/null
++++ b/internal/vowifi/nekoko.go
+@@ -0,0 +1,60 @@
++package vowifi
++
++import (
++	_ "embed"
++	"encoding/json"
++	"os"
++)
++
++//go:embed nekoko.json
++var nekokoJSON []byte
++
++type nekokoRule struct {
++	ID    string
++	Match carrierProfileMatch
++	EPDG  string
++	Mode  *int
++}
++
++var nekokoRules = func() []nekokoRule {
++	var rules []nekokoRule
++	if err := json.Unmarshal(nekokoJSON, &rules); err != nil {
++		panic(err)
++	}
++	return rules
++}()
++
++// Match using VoCat's own selector logic. Only fill an absent ePDG and
++// pass an optional AMR-WB preference to the media negotiator. Equal-score
++// disagreements remain unresolved instead of picking by filesystem order.
++func supplementCarrier(identity SIMIdentity, profile *CarrierProfile, minimum int) {
++	if os.Getenv("VOCAT_NEKOKO") != "1" {
++		return
++	}
++	best := -1
++	var winner *nekokoRule
++	for i := range nekokoRules {
++		r := &nekokoRules[i]
++		score, _, ok := matchCarrierProfile(r.Match, identity)
++		if !ok || score < minimum || score < best {
++			continue
++		}
++		if score == best {
++			if winner != nil && (winner.ID != r.ID || winner.EPDG != r.EPDG) {
++				winner = nil
++			}
++			continue
++		}
++		best, winner = score, r
++	}
++	if winner == nil {
++		return
++	}
++	if profile.EPDG == "" {
++		profile.EPDG = winner.EPDG
++	}
++	if winner.Mode != nil {
++		mode := *winner.Mode
++		profile.PreferredWB = &mode
++	}
++}
+diff --git a/internal/vowifi/nekoko.json b/internal/vowifi/nekoko.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe51488c7066f6687ef680d6bfaa4f7768ef205c
+--- /dev/null
++++ b/internal/vowifi/nekoko.json
+@@ -0,0 +1 @@
++[]
+diff --git a/internal/vowifi/nekoko_test.go b/internal/vowifi/nekoko_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb2eabb4ee1c4cc28207c8a22e9a5031e0c1631d
+--- /dev/null
++++ b/internal/vowifi/nekoko_test.go
+@@ -0,0 +1,21 @@
++package vowifi
++
++import "testing"
++
++func TestSupplementDoesNotReplaceExistingCarrierPolicy(t *testing.T) {
++	t.Setenv("VOCAT_NEKOKO", "1")
++	base := CarrierProfile{EPDG: "existing.example.test", IMSTransport: "tcp", IMSIPSecEncryption: "aes-cbc"}
++	supplementCarrier(SIMIdentity{HomeMCC: "310", HomeMNC: "260"}, &base, 0)
++	if base.EPDG != "existing.example.test" || base.IMSTransport != "tcp" || base.IMSIPSecEncryption != "aes-cbc" {
++		t.Fatal("an existing carrier or security setting changed")
++	}
++}
++
++func TestSupplementHonorsMissingAndAmbiguousSelectors(t *testing.T) {
++	t.Setenv("VOCAT_NEKOKO", "1")
++	var base CarrierProfile
++	supplementCarrier(SIMIdentity{}, &base, 0)
++	if base.EPDG != "" || base.PreferredWB != nil {
++		t.Fatal("supplement applied without a home PLMN")
++	}
++}
+diff --git a/scripts/nekoko_profiles.py b/scripts/nekoko_profiles.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..24b718947fadcfcf97c779a513f6de364370eb90
+--- /dev/null
++++ b/scripts/nekoko_profiles.py
+@@ -0,0 +1,86 @@
++"""Build a data-only overlay from the pinned NekokoLPA2 carrier registry."""
++import argparse
++import json
++import re
++from pathlib import Path
++
++import yaml
++
++
++def selector(plmn, bundle, item):
++    # Never broaden an unrepresentable MVNO condition to its host network.
++    conds = item.get("conditions", [])
++    if item.get("vowifi_imsi") or not isinstance(conds, list):
++        return None
++    if not conds and not (bundle.get("generic") and str(item.get("raw")) == plmn):
++        return None
++    match = {"home_plmns": [plmn], "require_home_plmn": True}
++    for cond in conds:
++        field = str(cond.get("field", "")).lower()
++        op = str(cond.get("match", "")).lower()
++        value = str(cond.get("value", "")).strip()
++        if field in ("gid1", "gid2") and op == "prefix" and re.fullmatch(r"[a-fA-F0-9]{1,64}", value):
++            key = field + "_prefixes"
++        elif field == "iccid" and op == "prefix" and re.fullmatch(r"\d{5,22}", value, re.ASCII):
++            key = "iccid_prefixes"
++            match["require_iccid"] = True
++        elif field == "spn" and op in ("exact", "equal", "equals") and 0 < len(value.encode()) <= 128:
++            key = "spns"
++        else:
++            return None
++        if key in match:
++            return None
++        match[key] = [value]
++    return match
++
++
++def overlay(root):
++    profiles = {}
++    result, skipped = [], 0
++    for path in sorted((root / "selectors").glob("*.yaml")):
++        document = yaml.safe_load(path.read_text(encoding="utf-8"))
++        plmn = str(document["plmn"])
++        if not re.fullmatch(r"[0-9]{5,6}", plmn) or path.stem != plmn:
++            raise ValueError("unexpected selector filename " + path.name)
++        for bundle in document.get("profiles", []):
++            filename = bundle["path"]
++            if not re.fullmatch(r"profiles/[A-Za-z0-9_.-]+\.yaml", filename):
++                raise ValueError("invalid profile path")
++            if filename not in profiles:
++                profiles[filename] = yaml.safe_load((root / filename).read_text(encoding="utf-8"))
++            profile = profiles[filename]
++            if profile["id"] != bundle["id"] or plmn not in map(str, profile.get("supported_plmns", [])):
++                skipped += 1
++                continue
++            common = (profile.get("common") or {}).get("ims") or {}
++            specific = ((profile.get("plmn_overrides") or {}).get(plmn) or {}).get("ims") or {}
++            epdg = {**(common.get("epdg") or {}), **(specific.get("epdg") or {})}
++            media = {**(common.get("media") or {}), **(specific.get("media") or {})}
++            host = str(epdg.get("address", "")).strip().lower().rstrip(".")
++            if len(host) > 253 or "." not in host or not all(
++                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
++                for label in host.split(".")
++            ):
++                host = ""
++            mode = media.get("preferred_amr_wb_mode")
++            if type(mode) is not int or not 0 <= mode <= 8:
++                mode = None
++            for item in bundle.get("selectors", []):
++                match = selector(plmn, bundle, item)
++                if match is None or (not host and mode is None):
++                    skipped += 1
++                    continue
++                result.append({"id": bundle["id"], "match": match, "epdg": host, "mode": mode})
++    return result, skipped
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("registry", type=Path)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    rows, skipped = overlay(args.registry)
++    if not rows:
++        raise SystemExit("No compatible carrier rules")
++    args.output.write_text(json.dumps(rows, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
++    print(f"compatible rules={len(rows)} skipped items={skipped}")
+diff --git a/web/public/hd-capture.js b/web/public/hd-capture.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..e210596f574faa8e28d8055f998034ef67218e03
+--- /dev/null
++++ b/web/public/hd-capture.js
+@@ -0,0 +1,27 @@
++// Keep a complete 20 ms frame together across successive 128-sample quanta.
++class VoiceCapture extends AudioWorkletProcessor {
++  constructor() {
++    super();
++    this.frame = new ArrayBuffer(640);
++    this.view = new DataView(this.frame);
++    this.offset = 0;
++  }
++
++  process(inputs) {
++    const input = inputs[0]?.[0];
++    if (!input) return true;
++    for (const value of input) {
++      const f = Math.max(-1, Math.min(1, value));
++      this.view.setInt16(this.offset, f < 0 ? f * 32768 : f * 32767, true);
++      this.offset += 2;
++      if (this.offset === 640) {
++        this.port.postMessage({ pcm: this.frame, at: currentTime }, [this.frame]);
++        this.frame = new ArrayBuffer(640);
++        this.view = new DataView(this.frame);
++        this.offset = 0;
++      }
++    }
++    return true;
++  }
++}
++registerProcessor("vocat-hd-capture", VoiceCapture);
+diff --git a/web/src/components/calls/LiveVoice.tsx b/web/src/components/calls/LiveVoice.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f55622dd1dd8a20011e10c1716e5abcf7f444ef
+--- /dev/null
++++ b/web/src/components/calls/LiveVoice.tsx
+@@ -0,0 +1,189 @@
++import { useEffect, useRef, useState } from "react";
++import { api } from "../../api";
++import { useI18n } from "../../lib/i18n";
++
++type Call = { id: string; number?: string; state: string; codec?: string; mediaReady?: boolean; startedAt: string };
++type Calls = { transport: string; calls?: Call[] };
++type Stream = { stop: () => void };
++
++let currentMic: Stream | undefined;
++
++function startAudio(path: string, callID: string, ended: (message: string) => void): Stream {
++  if (currentMic) throw new Error("另一通电话正在使用麦克风，请先断开音频");
++  const ctx = new AudioContext({ sampleRate: 16000, latencyHint: "interactive" });
++  let tracks: MediaStream | undefined;
++  let node: AudioWorkletNode | undefined;
++  let source: MediaStreamAudioSourceNode | undefined;
++  let socket: WebSocket | undefined;
++  let stopped = false;
++  let playAt = 0;
++  let lastSent = -Infinity;
++  function stop() {
++    if (stopped) return;
++    stopped = true;
++    currentMic = undefined;
++    node?.port.close();
++    node?.disconnect();
++    source?.disconnect();
++    tracks?.getTracks().forEach((track) => track.stop());
++    socket?.close();
++    void ctx.close().catch(() => {});
++  }
++  async function open() {
++    if (!window.isSecureContext || !ctx.audioWorklet || ctx.sampleRate !== 16000) {
++      throw new Error("需要可信 HTTPS 和支持 16 kHz AudioWorklet 的浏览器");
++    }
++    await ctx.resume();
++    if (stopped) return;
++    await ctx.audioWorklet.addModule("/hd-capture.js");
++    if (stopped) return;
++    const stream = await navigator.mediaDevices.getUserMedia({
++      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
++    });
++    if (stopped) {
++      stream.getTracks().forEach((track) => track.stop());
++      return;
++    }
++    tracks = stream;
++    const url = new URL("/api" + path + "/media", location.origin);
++    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
++    url.searchParams.set("call_id", callID);
++    url.searchParams.set("rate", "16000");
++    const ws = new WebSocket(url);
++    socket = ws;
++    ws.binaryType = "arraybuffer";
++    ws.onclose = () => {
++      if (stopped) return;
++      stop();
++      ended("音频连接已关闭");
++    };
++    ws.onmessage = ({ data }) => {
++      if (stopped || !(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength % 2 !== 0) return;
++      const now = ctx.currentTime;
++      if (playAt > now + 0.18) return;
++      const raw = new DataView(data);
++      const buffer = ctx.createBuffer(1, data.byteLength / 2, 16000);
++      const out = buffer.getChannelData(0);
++      for (let i = 0; i < out.length; i++) out[i] = raw.getInt16(2 * i, true) / 32768;
++      const speaker = ctx.createBufferSource();
++      speaker.buffer = buffer;
++      speaker.connect(ctx.destination);
++      if (playAt < now + 0.005) playAt = now + 0.045;
++      speaker.start(playAt);
++      playAt += buffer.duration;
++    };
++    source = ctx.createMediaStreamSource(stream);
++    node = new AudioWorkletNode(ctx, "vocat-hd-capture");
++    node.port.onmessage = ({ data }) => {
++      if (stopped || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 2560) return;
++      if (ctx.currentTime - data.at > 0.1 || performance.now() - lastSent < 12) return;
++      lastSent = performance.now();
++      ws.send(data.pcm);
++    };
++    source.connect(node);
++    node.connect(ctx.destination);
++  }
++  const handle = { stop };
++  currentMic = handle;
++  void open().catch((e: unknown) => {
++    if (stopped) return;
++    stop();
++    ended(e instanceof Error ? e.message : String(e));
++  });
++  return handle;
++}
++
++function LiveCall({ path, label, call }: { path: string; label: string; call: Call }) {
++  const { t } = useI18n();
++  const stream = useRef<Stream | null>(null);
++  const [audio, setAudio] = useState(false);
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState("");
++  function disconnect() {
++    stream.current?.stop();
++    stream.current = null;
++    setAudio(false);
++  }
++  useEffect(() => {
++    window.addEventListener("pagehide", disconnect);
++    return () => {
++      window.removeEventListener("pagehide", disconnect);
++      stream.current?.stop();
++      stream.current = null;
++    };
++  }, []);
++  function connect() {
++    if (stream.current) return;
++    setError("");
++    try {
++      stream.current = startAudio(path, call.id, (message) => {
++        setError(message);
++        disconnect();
++      });
++      setAudio(true);
++    } catch (e) {
++      setError(String(e));
++    }
++  }
++  async function action(method: "answer" | "hangup") {
++    if (busy) return;
++    setBusy(true);
++    setError("");
++    if (method === "hangup") disconnect();
++    try {
++      await api(path + "/" + method, { method: "POST", body: { callId: call.id } });
++    } catch (e) {
++      setError(e instanceof Error ? e.message : String(e));
++    } finally {
++      setBusy(false);
++    }
++  }
++  const ringing = call.state === "ringing";
++  return (
++    <section className="ui-card mb-2 flex flex-wrap items-center gap-3 p-3 text-sm" aria-live="polite">
++      <span className="font-medium">{label} · {call.number || t("未知号码")}</span>
++      <span>{ringing ? t("来电") : (call.codec === "AMR-WB" ? "AMR-WB · HD" : call.codec)}</span>
++      {ringing ? (
++        <button className="rounded-md bg-emerald-700 px-3 py-2 text-white" disabled={busy} onClick={() => void action("answer")}>{t("接听")}</button>
++      ) : (
++        <button className="rounded-md bg-blue-700 px-3 py-2 text-white" disabled={busy || !call.mediaReady} onClick={audio ? disconnect : connect}>
++          {audio ? t("断开音频") : t("连接音频")}
++        </button>
++      )}
++      <button className="rounded-md bg-red-700 px-3 py-2 text-white" disabled={busy} onClick={() => void action("hangup")}>
++        {ringing ? t("拒接") : t("挂断")}
++      </button>
++      {error && <span role="alert">{error}</span>}
++    </section>
++  );
++}
++
++export function LiveVoice({ device, label }: { device: string; label: string }) {
++  const [calls, setCalls] = useState<Call[]>([]);
++  const path = "/devices/" + encodeURIComponent(device) + "/calls";
++  useEffect(() => {
++    let disposed = false;
++    let pending: AbortController | undefined;
++    let timer: number | undefined;
++    async function refresh() {
++      const abort = new AbortController();
++      pending = abort;
++      const timeout = window.setTimeout(() => abort.abort(), 5000);
++      try {
++        const result = await api<Calls>(path, { signal: abort.signal, cache: "no-store" });
++        if (!disposed) setCalls(result.transport === "vowifi"
++          ? (result.calls ?? []).filter((c) => c.state === "ringing" || c.state === "active") : []);
++      } catch {
++        if (!disposed) setCalls([]);
++      } finally {
++        window.clearTimeout(timeout);
++        if (!disposed) timer = window.setTimeout(refresh, 1500);
++      }
++    }
++    void refresh();
++    return () => { disposed = true; pending?.abort(); window.clearTimeout(timer); };
++  }, [path]);
++  return <>{calls.map((call) => (
++    <LiveCall key={call.id + "/" + call.startedAt} path={path} label={label} call={call} />
++  ))}</>;
++}
+diff --git a/web/src/pages/CallsPage.tsx b/web/src/pages/CallsPage.tsx
+index a4568090a31157c634c9a647cf50acf943d19ade..9193a653b6f7abf00f09ebb1866bd005e2ecd23e 100644
+--- a/web/src/pages/CallsPage.tsx
++++ b/web/src/pages/CallsPage.tsx
+@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import { CallInboundRegular, CallMissedRegular, MicRegular, SearchRegular, SettingsRegular } from "@fluentui/react-icons";
+ import { api } from "../api";
+ import { Button, EmptyState, ErrorState, Input, ListSkeleton, PageHeader, RefreshButton, Select, Tag } from "../components/ui";
++import { LiveVoice } from "../components/calls/LiveVoice";
+ import { CallDetails, callStatus } from "../components/calls/CallDetails";
+ import { CallSettingsModal } from "../components/calls/CallSettingsModal";
+ import { playbackTime } from "../components/calls/CallRecording";
+@@ -26,6 +27,7 @@ export default function CallsPage() {
+   const desktop = width >= 980;
+   const mobile = width > 0 && width < 680;
+   const [devices, setDevices] = useState<DeviceFilterOption[]>([]);
++  const [voiceIDs, setVoiceIDs] = useState<string[]>([]);
+   const [device, setDevice] = useState("all");
+   const [search, setSearch] = useState("");
+   const [query, setQuery] = useState("");
+@@ -71,6 +73,7 @@ export default function CallsPage() {
+   const loadDevices = useCallback(async () => {
+     try {
+       const result = await api<DevicesResponse>("/devices");
++      setVoiceIDs((result.devices ?? []).filter((d) => d.vowifiEnabled && d.physicalPresent !== false).map((d) => d.id));
+       setDevices((result.devices ?? []).map((d) => ({
+         id: d.id, label: d.name || d.id, healthy: d.running && (d.controlOnline ?? d.healthy),
+       })));
+@@ -103,6 +106,9 @@ export default function CallsPage() {
+           </div>
+         )}
+       />
++      {voiceIDs.filter((id) => device === "all" || id === device).map((id) => (
++        <LiveVoice key={id} device={id} label={names.get(id) ?? id} />
++      ))}
+       {settingsOpen && <CallSettingsModal onClose={() => setSettingsOpen(false)} onSaved={() => {
+         setSettingsOpen(false);
+         void loadCalls({ force: true });
+diff --git a/web/test/hdCapture.test.mjs b/web/test/hdCapture.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..da2daab7397dd5af23cd7afe65b07a59230c12e4
+--- /dev/null
++++ b/web/test/hdCapture.test.mjs
+@@ -0,0 +1,25 @@
++import { readFileSync } from "node:fs";
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import vm from "node:vm";
++
++test("16 kHz capture emits 20 ms frames without dropping render quanta", () => {
++  let capture;
++  const frames = [];
++  const context = {
++    currentTime: 0,
++    AudioWorkletProcessor: class {
++      port = { postMessage: ({ pcm }) => frames.push(structuredClone(pcm, { transfer: [pcm] })) };
++    },
++    registerProcessor(name, Constructor) {
++      assert.equal(name, "vocat-hd-capture");
++      capture = new Constructor();
++    },
++  };
++  vm.runInNewContext(readFileSync(new URL("../public/hd-capture.js", import.meta.url), "utf8"), context);
++  for (let i = 0; i < 5; i++) capture.process([[new Float32Array(128).fill(i % 2 ? 1 : -1)]]);
++  assert.deepEqual(frames.map(f => f.byteLength), [640, 640]);
++  assert.equal(new DataView(frames[0]).getInt16(0, true), -32768);
++  assert.equal(new DataView(frames[0]).getInt16(256, true), 32767);
++  assert.equal(new DataView(frames[1]).getInt16(638, true), -32768);
++});

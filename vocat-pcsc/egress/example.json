@@ -1,0 +1,18 @@
+{
+  "log": {"level": "warn"},
+  "inbounds": [
+    {"type":"socks","tag":"card-a","listen":"127.0.0.1","listen_port":19081},
+    {"type":"socks","tag":"card-b","listen":"127.0.0.1","listen_port":19082}
+  ],
+  "outbounds": [
+    {"type":"direct","tag":"test-a"},
+    {"type":"direct","tag":"test-b"}
+  ],
+  "route": {
+    "rules": [
+      {"inbound":["card-a"],"action":"route","outbound":"test-a"},
+      {"inbound":["card-b"],"action":"route","outbound":"test-b"},
+      {"action":"reject"}
+    ]
+  }
+}

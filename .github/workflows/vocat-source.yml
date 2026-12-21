@@ -1,0 +1,33 @@
+name: VoCat source validation
+on:
+  push:
+    branches: [codex/vocat-pcsc-hd]
+    paths: ["vocat-pcsc/**", ".github/workflows/vocat-source.yml"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Patch, profiles, source syntax and Compose
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out the pinned upstream source and verify the patch
+        run: |
+          python3 -c 'import yaml' || python3 -m pip install PyYAML==6.0.2
+          sh vocat-pcsc/prepare.sh vocat-pcsc/source
+      - name: Verify carrier data and source syntax without building or starting VoCat
+        run: |
+          python3 vocat-pcsc/verify.py
+          cd vocat-pcsc/source
+          git diff --cached --name-only -- '*.go' | xargs -n1 gofmt -e > /dev/null
+          node --test web/test/hdCapture.test.mjs
+          cd web
+          npm ci --ignore-scripts --no-audit --no-fund
+          node_modules/.bin/tsc --noEmit -p tsconfig.app.json
+      - name: Validate NAS Compose and standalone sing-box configuration
+        run: |
+          docker compose -f vocat-pcsc/compose.yaml --profile egress config --quiet
+          docker build -t local/vocat-pcsc-singbox:1.14.10 vocat-pcsc/egress
