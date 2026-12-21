@@ -35,6 +35,7 @@ type healthMonitor struct {
 	episodeSince   time.Time       // start of the open unhealthy spell; zero: none
 	alerted        bool            // its "down" alert is in the outbox
 	pendingUp      []*notify.Event // recovery notices not yet in the outbox, one per spell, oldest first
+	warnedSince    time.Time       // spell whose alert was logged with no channel to send it
 	everWanted     bool            // the SIM was wanted running in this process
 	lastSaved      store.HealthEpisode
 	saveFailed     bool
@@ -254,6 +255,18 @@ func (s *Session) evaluateHealth(now time.Time) {
 		h.selfChecking, h.lastSelfCheck = true, now
 	}
 	disabled := h.cfg.DisableAlerts
+	// With no notification channel, Send queues nothing and returns nil:
+	// that is not an alert that went out. The spell stays unalerted, so a
+	// channel configured later (after a restart) still gets its down alert,
+	// and no recovery notice is owed for it.
+	noChannel := !disabled && down != nil && !s.notify.Enabled()
+	if noChannel {
+		if !h.warnedSince.Equal(h.episodeSince) {
+			h.warnedSince = h.episodeSince
+			s.log.Warn("SIM unhealthy past alert threshold; no notification channel configured", "reason", down.Detail)
+		}
+		down = nil
+	}
 	h.mu.Unlock()
 
 	if disabled {
