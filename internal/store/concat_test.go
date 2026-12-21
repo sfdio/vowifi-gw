@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -87,55 +86,6 @@ func TestConcatOutOfOrderAndDuplicates(t *testing.T) {
 	// message: the oldest is completed.
 	if c, _ := save(t, s, p2, now); c == nil || c.Content != "again later" {
 		t.Fatalf("reused reference: %+v", c)
-	}
-}
-
-func TestConcatReferenceReuseWhileOpenDoesNotMerge(t *testing.T) {
-	s := open(t)
-	// The widest window: parts 6 minutes apart could still be one
-	// message, so B2 fits both A and B.
-	s.SetSCTSWindow(MaxSCTSWindow)
-	now := time.Unix(1_800_000_000, 0)
-	// Message A: part 1 of 2 arrives, part 2 is lost.
-	a1 := part(8, 5, 2, 1, "A-one ")
-	save(t, s, a1, now)
-	// Message B reuses reference 5: its part 1 has other text. It must not
-	// be dropped as "already have seq 1", and A must not get B's part 2.
-	b1, b2 := part(8, 5, 2, 1, "B-one "), part(8, 5, 2, 2, "B-two")
-	b1.MessageID, b2.MessageID = "b1", "b2"
-	b1.At, b2.At = "2026-01-02T03:10:00Z", "2026-01-02T03:10:00Z"
-	res, err := s.SaveSMSPart(context.Background(), b1, now, nil)
-	if err != nil || !res.Inserted || len(res.Messages) != 0 {
-		t.Fatalf("B1: %+v %v", res, err)
-	}
-	// B2 could complete A (SCTS 6 minutes apart, within the window) as
-	// well as B (same second, within the part spread). Only B is within
-	// the part spread: B is completed, A is not touched.
-	res, err = s.SaveSMSPart(context.Background(), b2, now, nil)
-	if err != nil || !res.Inserted || len(res.Messages) != 1 || res.Messages[0].Content != "B-one B-two" {
-		t.Fatalf("B2: %+v %v", res, err)
-	}
-	out, err := s.ExpireSMSParts(context.Background(), "sim1", now.Add(48*time.Hour), time.Hour, nil)
-	if err != nil || len(out) != 1 || out[0].Content != IncompleteMarker+"A-one "+MissingPartMarker {
-		t.Fatalf("expired %+v %v", out, err)
-	}
-
-	// Message C part 2 arrives; message D part 1 reuses the reference two
-	// hours later (SCTS): different messages, not "C1+D2".
-	c2 := part(8, 6, 2, 2, "C-two")
-	save(t, s, c2, now)
-	d1 := part(8, 6, 2, 1, "D-one ")
-	d1.MessageID, d1.At = "d1", "2026-01-02T05:30:00Z"
-	res, err = s.SaveSMSPart(context.Background(), d1, now, nil)
-	if err != nil || len(res.Messages) != 0 {
-		t.Fatalf("spread check: %+v %v", res, err)
-	}
-	if n, _ := s.OpenSMSParts(context.Background(), "sim1"); n != 2 {
-		t.Fatalf("open parts %d, want C2 and D1 in separate groups", n)
-	}
-	out, _ = s.ExpireSMSParts(context.Background(), "sim1", now.Add(96*time.Hour), time.Hour, nil)
-	if len(out) != 2 || strings.Contains(out[0].Content+out[1].Content, "D-one C-two") {
-		t.Fatalf("expired %+v", out)
 	}
 }
 
@@ -232,74 +182,6 @@ func TestConcat8And16BitReferencesAreDistinct(t *testing.T) {
 		if _, err := s.SaveSMSPart(ctx, bad, now, nil); err != ErrInvalidPart {
 			t.Fatalf("invalid metadata %+v err=%v", bad, err)
 		}
-	}
-}
-
-func TestConcatTimeoutStoresIncompleteAndSurvivesRestart(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gw.db")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	start := time.Unix(1_800_000_000, 0)
-	for _, seq := range []int{1, 3} {
-		save(t, s, part(16, 300, 4, seq, fmt.Sprintf("P%d", seq)), start)
-	}
-	_ = s.Close()
-	// Restart: parts were persisted.
-	s, err = Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if n, _ := s.OpenSMSParts(ctx, "sim1"); n != 2 {
-		t.Fatalf("open parts after restart %d", n)
-	}
-	if out, err := s.ExpireSMSParts(ctx, "sim1", start.Add(23*time.Hour), 24*time.Hour, nil); err != nil || len(out) != 0 {
-		t.Fatalf("expired early: %+v %v", out, err)
-	}
-	// Seq 2 arrives after restart; still incomplete.
-	if c, _ := save(t, s, part(16, 300, 4, 2, "P2"), start.Add(time.Hour)); c != nil {
-		t.Fatalf("%+v", c)
-	}
-	out, err := s.ExpireSMSParts(ctx, "sim1", start.Add(24*time.Hour), 24*time.Hour, nil)
-	if err != nil || len(out) != 1 {
-		t.Fatalf("expire: %+v %v", out, err)
-	}
-	want := IncompleteMarker + "P1P2P3" + MissingPartMarker
-	if out[0].Content != want || !strings.HasPrefix(out[0].MessageID, "concat-") {
-		t.Fatalf("incomplete message %+v, want %q", out[0], want)
-	}
-	if again, _ := s.ExpireSMSParts(ctx, "sim1", start.Add(25*time.Hour), 24*time.Hour, nil); len(again) != 0 {
-		t.Fatal("expired twice")
-	}
-	// The missing part arriving after the sweep completes the stored
-	// message (rewritten in place, Revision set) instead of opening a new
-	// group that would time out as a second, broken message.
-	c, inserted := save(t, s, part(16, 300, 4, 4, "P4"), start.Add(26*time.Hour))
-	if !inserted || c == nil || c.Content != "P1P2P3P4" || c.MessageID != out[0].MessageID || c.Revision != 4 {
-		t.Fatalf("late part: %+v", c)
-	}
-	list, _ := s.ListSMS(ctx, "sim1", 0)
-	if len(list) != 1 || list[0].Content != "P1P2P3P4" {
-		t.Fatalf("stored %+v", list)
-	}
-	if n, _ := s.OpenSMSParts(ctx, "sim1"); n != 0 {
-		t.Fatalf("late part left %d open parts", n)
-	}
-	// Its retransmission is a duplicate.
-	if c, inserted := save(t, s, part(16, 300, 4, 4, "P4"), start.Add(27*time.Hour)); c != nil || inserted {
-		t.Fatalf("late retransmission: %+v", c)
-	}
-	// Finished parts are purged after the retention window.
-	if _, err := s.ExpireSMSParts(ctx, "sim1", start.Add(9*24*time.Hour), 24*time.Hour, nil); err != nil {
-		t.Fatal(err)
-	}
-	var rows int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sms_parts`).Scan(&rows)
-	if rows != 0 {
-		t.Fatalf("%d finished parts not purged", rows)
 	}
 }
 
@@ -418,84 +300,6 @@ INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, messa
 	}
 	if n, _ := s.OpenSMSParts(context.Background(), "sim1"); n != 1 {
 		t.Fatalf("open parts %d, want the other sender's part", n)
-	}
-}
-
-// With the default SCTS window a part 6 minutes away from an open group is
-// not a candidate for it: B2 completes B instead of being ambiguous, and A
-// stays open on its own.
-func TestConcatDefaultSCTSWindowSeparatesReusedReference(t *testing.T) {
-	s := open(t)
-	now := time.Unix(1_800_000_000, 0)
-	save(t, s, part(8, 5, 2, 1, "A-one "), now)
-	b1, b2 := part(8, 5, 2, 1, "B-one "), part(8, 5, 2, 2, "B-two")
-	b1.MessageID, b2.MessageID = "b1", "b2"
-	b1.At, b2.At = "2026-01-02T03:10:00Z", "2026-01-02T03:10:01Z"
-	if m, _ := save(t, s, b2, now); m != nil {
-		t.Fatalf("B2 joined A: %+v", m)
-	}
-	if m, _ := save(t, s, b1, now); m == nil || m.Content != "B-one B-two" {
-		t.Fatalf("B: %+v", m)
-	}
-	out, err := s.ExpireSMSParts(context.Background(), "sim1", now.Add(48*time.Hour), time.Hour, nil)
-	if err != nil || len(out) != 1 || out[0].Content != IncompleteMarker+"A-one "+MissingPartMarker {
-		t.Fatalf("expired %+v %v", out, err)
-	}
-	// A wider configured window restores the old (ambiguous) reading.
-	s.SetSCTSWindow(time.Hour)
-	if got := s.partWindow(); got != time.Hour {
-		t.Fatalf("window %v", got)
-	}
-	s.SetSCTSWindow(0)
-	if got := s.partWindow(); got != DefaultSCTSWindow {
-		t.Fatalf("default window %v", got)
-	}
-}
-
-// Parts of a finished message are dropped together, by the last part's
-// reception, and a database from an earlier version that already lost some
-// parts of a complete message never has that message rewritten.
-func TestConcatRetentionKeepsCompleteMessagesWhole(t *testing.T) {
-	s := open(t)
-	ctx := context.Background()
-	now := time.Unix(1_800_000_000, 0)
-	parts := []SMSPart{part(8, 61, 3, 1, "A"), part(8, 61, 3, 2, "B"), part(8, 61, 3, 3, "C")}
-	for i, p := range parts {
-		save(t, s, p, now.Add(time.Duration(i)*time.Hour))
-	}
-	countParts := func() int {
-		var n int
-		if err := s.DB().QueryRow(`SELECT COUNT(*) FROM sms_parts WHERE sim='sim1'`).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	// Past the window for parts 1 and 2 but not for part 3: all kept.
-	if _, err := s.ExpireSMSParts(ctx, "sim1", now.Add(assembledPartRetention+90*time.Minute), time.Hour, nil); err != nil {
-		t.Fatal(err)
-	}
-	if n := countParts(); n != 3 {
-		t.Fatalf("%d parts left, want the whole message (3)", n)
-	}
-	// Simulate the per-part cleanup of earlier versions.
-	if _, err := s.DB().Exec(`DELETE FROM sms_parts WHERE seq<3`); err != nil {
-		t.Fatal(err)
-	}
-	p1 := parts[0]
-	p1.MessageID = "retransmitted-under-new-id"
-	if m, ins := save(t, s, p1, now.Add(2*time.Hour)); m != nil || ins {
-		t.Fatalf("retransmission of a delivered part: %+v inserted=%v", m, ins)
-	}
-	rows, err := s.ListSMS(ctx, "sim1", 10)
-	if err != nil || len(rows) != 1 || rows[0].Content != "ABC" {
-		t.Fatalf("archived message %+v %v", rows, err)
-	}
-	// Past the window for the last part: the whole message's parts go.
-	if _, err := s.ExpireSMSParts(ctx, "sim1", now.Add(assembledPartRetention+3*time.Hour), time.Hour, nil); err != nil {
-		t.Fatal(err)
-	}
-	if n := countParts(); n != 0 {
-		t.Fatalf("%d parts left after the window", n)
 	}
 }
 

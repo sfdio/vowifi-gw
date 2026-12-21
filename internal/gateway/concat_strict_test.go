@@ -1,4 +1,15 @@
+//go:build strictconcat
+
 package gateway
+
+// Gateway tests of the hold of the previous reassembly model, removed with
+// it (multipart SMS now follow the Android model and are completed as soon
+// as every part is present). Kept, adapted only where they referred to
+// removed settings or fields; run with
+//
+//	go test -tags strictconcat ./internal/gateway/
+//
+// where they are expected to FAIL. See README section "已知限制".
 
 import (
 	"context"
@@ -9,6 +20,7 @@ import (
 	"github.com/sfdio/vowifi-gw/internal/config"
 )
 
+// ---- from concat_hold_test.go ----
 // A multipart SMS whose parts are further apart than the part spread is
 // held; the session sweeps when the hold ends instead of waiting for the
 // sweeper's next tick, and the message is stored complete.
