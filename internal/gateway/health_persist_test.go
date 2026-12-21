@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -154,3 +155,52 @@ func TestHealthNoRecoveryWithoutAlert(t *testing.T) {
 }
 
 func itoa(v int64) string { return strconv.FormatInt(v, 10) }
+
+// Recovery notices owed for two spells survive a restart together and are
+// both queued once the outbox accepts them.
+func TestHealthTwoPendingRecoveriesSurviveRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gw.db")
+	t0 := time.Unix(1_800_000_000, 0)
+	r := openHealthRig(t, path)
+	if err := r.s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.st.DB().Exec("CREATE TRIGGER no_up BEFORE INSERT ON notify_outbox WHEN NEW.event_key LIKE 'health:sim1:up:%' BEGIN SELECT RAISE(ABORT,'up unavailable'); END"); err != nil {
+		t.Fatal(err)
+	}
+	set := func(status string) {
+		r.engine.mu.Lock()
+		r.engine.status = status
+		r.engine.mu.Unlock()
+	}
+	for _, spell := range []int{0, 20} {
+		set(`{"phase":"ike","registered":false}`)
+		r.s.evaluateHealth(t0.Add(time.Duration(spell) * time.Minute))
+		r.s.evaluateHealth(t0.Add(time.Duration(spell+11) * time.Minute))
+		set(readyStatus)
+		r.s.evaluateHealth(t0.Add(time.Duration(spell+12) * time.Minute))
+	}
+	if up := r.count(t, "health:sim1:up:%"); up != 0 {
+		t.Fatalf("up queued through the trigger: %d", up)
+	}
+	if _, err := r.st.DB().Exec("DROP TRIGGER no_up"); err != nil {
+		t.Fatal(err)
+	}
+	r.close()
+
+	r = openHealthRig(t, path)
+	defer r.close()
+	if err := r.s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	set(readyStatus)
+	r.s.evaluateHealth(t0.Add(40 * time.Minute))
+	for _, since := range []int{0, 20} {
+		if c := r.count(t, "health:sim1:up:"+itoa(t0.Add(time.Duration(since)*time.Minute).UnixMilli())); c != 1 {
+			t.Fatalf("recovery notice of the spell at +%dm queued %d times, want 1", since, c)
+		}
+	}
+	if e, ok, err := r.st.LoadHealthEpisode(context.Background(), "sim1"); err != nil || ok {
+		t.Fatalf("owed notices left after queueing: %+v %v %v", e, ok, err)
+	}
+}

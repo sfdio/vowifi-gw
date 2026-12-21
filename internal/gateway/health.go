@@ -32,10 +32,10 @@ type healthMonitor struct {
 	// The alert episode, persisted in the store (health_episodes) so a
 	// restart neither restarts the alert_after timer, nor forgets that an
 	// alert went out (its recovery notice is still owed), nor alerts twice.
-	episodeSince   time.Time     // start of the open unhealthy spell; zero: none
-	alerted        bool          // its "down" alert is in the outbox
-	pendingUp      *notify.Event // recovery notice not yet in the outbox
-	everWanted     bool          // the SIM was wanted running in this process
+	episodeSince   time.Time       // start of the open unhealthy spell; zero: none
+	alerted        bool            // its "down" alert is in the outbox
+	pendingUp      []*notify.Event // recovery notices not yet in the outbox, one per spell, oldest first
+	everWanted     bool            // the SIM was wanted running in this process
 	lastSaved      store.HealthEpisode
 	saveFailed     bool
 	lastSMSIn      time.Time
@@ -114,8 +114,8 @@ func (s *Session) restoreHealthEpisode() {
 	if e.SinceMs != 0 {
 		h.episodeSince, h.alerted = time.UnixMilli(e.SinceMs), e.Alerted
 	}
-	if e.UpSinceMs != 0 {
-		h.pendingUp = s.upEvent(time.UnixMilli(e.UpSinceMs), time.UnixMilli(e.UpAtMs), e.UpDetail)
+	for _, p := range e.Pending {
+		h.pendingUp = append(h.pendingUp, s.upEvent(time.UnixMilli(p.SinceMs), time.UnixMilli(p.AtMs), p.Detail))
 	}
 }
 
@@ -133,10 +133,9 @@ func (h *healthMonitor) episodeLocked() store.HealthEpisode {
 	if !h.episodeSince.IsZero() {
 		e.SinceMs, e.Alerted = h.episodeSince.UnixMilli(), h.alerted
 	}
-	if h.pendingUp != nil {
-		since := strconvSince(h.pendingUp.Key)
-		at, _ := time.Parse(time.RFC3339, h.pendingUp.At)
-		e.UpSinceMs, e.UpAtMs, e.UpDetail = since, at.UnixMilli(), h.pendingUp.Detail
+	for _, up := range h.pendingUp {
+		at, _ := time.Parse(time.RFC3339, up.At)
+		e.Pending = append(e.Pending, store.PendingUp{SinceMs: strconvSince(up.Key), AtMs: at.UnixMilli(), Detail: up.Detail})
 	}
 	return e
 }
@@ -228,8 +227,10 @@ func (s *Session) evaluateHealth(now time.Time) {
 		if ok {
 			if !h.episodeSince.IsZero() {
 				if h.alerted {
-					// Owed until it is in the outbox, across restarts.
-					h.pendingUp = s.upEvent(h.episodeSince, now, fmt.Sprintf("Unhealthy for %s.", now.Sub(h.episodeSince).Round(time.Second)))
+					// Owed until it is in the outbox, across restarts;
+					// one per spell, so a second spell recovering before
+					// the first notice is queued does not replace it.
+					h.pendingUp = append(h.pendingUp, s.upEvent(h.episodeSince, now, fmt.Sprintf("Unhealthy for %s.", now.Sub(h.episodeSince).Round(time.Second))))
 				}
 				h.episodeSince, h.alerted = time.Time{}, false
 			}
@@ -247,7 +248,7 @@ func (s *Session) evaluateHealth(now time.Time) {
 			}
 		}
 	}
-	up := h.pendingUp
+	ups := append([]*notify.Event(nil), h.pendingUp...)
 	selfCheck := h.state == healthHealthy && h.cfg.SelfCheckInterval > 0 && !h.selfChecking && now.Sub(h.lastSelfCheck) >= h.cfg.SelfCheckInterval
 	if selfCheck {
 		h.selfChecking, h.lastSelfCheck = true, now
@@ -256,7 +257,7 @@ func (s *Session) evaluateHealth(now time.Time) {
 	h.mu.Unlock()
 
 	if disabled {
-		up, down = nil, nil
+		ups, down = nil, nil
 	}
 	// The outbox is durable: once an alert is in it, it is delivered (with
 	// retries) even through an egress outage. Getting it in can fail
@@ -264,17 +265,20 @@ func (s *Session) evaluateHealth(now time.Time) {
 	// the same event (same key: one per spell) is queued again on the next
 	// evaluation. A recovery notice is only owed for an alert that was
 	// queued.
-	if up != nil {
+	for _, up := range ups {
 		if err := s.notify.Send(*up); err != nil {
 			s.log.Warn("health recovery notice not queued; retrying", "error", err)
-		} else {
-			s.log.Info("SIM healthy again", "detail", up.Detail)
-			h.mu.Lock()
-			if h.pendingUp == up {
-				h.pendingUp = nil
-			}
-			h.mu.Unlock()
+			continue
 		}
+		s.log.Info("SIM healthy again", "detail", up.Detail)
+		h.mu.Lock()
+		for i, p := range h.pendingUp {
+			if p == up {
+				h.pendingUp = append(h.pendingUp[:i:i], h.pendingUp[i+1:]...)
+				break
+			}
+		}
+		h.mu.Unlock()
 	}
 	if down != nil {
 		s.log.Warn("SIM unhealthy past alert threshold", "reason", down.Detail)
@@ -309,7 +313,7 @@ func (s *Session) saveHealthEpisode() {
 	h := s.health
 	h.mu.Lock()
 	e := h.episodeLocked()
-	if e == h.lastSaved && !h.saveFailed {
+	if e.Equal(h.lastSaved) && !h.saveFailed {
 		h.mu.Unlock()
 		return
 	}
