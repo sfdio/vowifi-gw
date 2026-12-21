@@ -68,6 +68,7 @@ func run(configPath string, checkOnly bool, log *slog.Logger) error {
 		return err
 	}
 	defer st.Close()
+	st.SetSCTSWindow(cfg.SMS.ConcatSCTSWindow)
 	notifier, err := notify.New(cfg.Notify, st.DB(), log)
 	if err != nil {
 		return err

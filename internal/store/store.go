@@ -8,13 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
 // Store wraps the SQLite database.
-type Store struct{ db *sql.DB }
+type Store struct {
+	db *sql.DB
+	// sctsWindow (nanoseconds; 0: DefaultSCTSWindow) is how far apart the
+	// service-centre timestamps of two parts of one multipart SMS may be.
+	sctsWindow atomic.Int64
+}
 
 // SMS is one stored message.
 type SMS struct {

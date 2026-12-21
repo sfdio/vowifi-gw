@@ -83,11 +83,19 @@ type SIMEgress struct {
 // DefaultConcatTimeout bounds how long parts of a multipart SMS wait.
 const DefaultConcatTimeout = 24 * time.Hour
 
+// DefaultConcatSCTSWindow bounds how far apart the service-centre
+// timestamps of two parts of one multipart SMS may be.
+const DefaultConcatSCTSWindow = 5 * time.Minute
+
 // SMS configures inbound SMS handling.
 type SMS struct {
 	// ConcatTimeout: after this, a multipart SMS with parts still missing is
 	// stored (and notified) with an "[incomplete]" marker. Default 24h.
 	ConcatTimeout time.Duration `yaml:"concat_timeout"`
+	// ConcatSCTSWindow: two parts whose service-centre timestamps differ by
+	// more than this never belong to one message (a reused reference).
+	// Default 5m, 1s to 1h.
+	ConcatSCTSWindow time.Duration `yaml:"concat_scts_window"`
 }
 
 // Recovery: a SIM whose session ends on its own (reader / serial error, card
@@ -403,6 +411,12 @@ func (c *Config) Validate() error {
 	}
 	if c.SMS.ConcatTimeout < time.Minute {
 		return errors.New("sms: concat_timeout must be at least 1m")
+	}
+	if c.SMS.ConcatSCTSWindow == 0 {
+		c.SMS.ConcatSCTSWindow = DefaultConcatSCTSWindow
+	}
+	if c.SMS.ConcatSCTSWindow < time.Second || c.SMS.ConcatSCTSWindow > time.Hour {
+		return errors.New("sms: concat_scts_window must be between 1s and 1h")
 	}
 	for i := range c.Proxies {
 		if c.Proxies[i].Refresh == 0 {

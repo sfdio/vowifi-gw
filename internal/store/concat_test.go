@@ -92,6 +92,9 @@ func TestConcatOutOfOrderAndDuplicates(t *testing.T) {
 
 func TestConcatReferenceReuseWhileOpenDoesNotMerge(t *testing.T) {
 	s := open(t)
+	// The widest window: parts 6 minutes apart could still be one
+	// message, so B2 fits both A and B.
+	s.SetSCTSWindow(MaxSCTSWindow)
 	now := time.Unix(1_800_000_000, 0)
 	// Message A: part 1 of 2 arrives, part 2 is lost.
 	a1 := part(8, 5, 2, 1, "A-one ")
@@ -414,5 +417,36 @@ INSERT INTO sms_parts (sim, sender, sender_key, ref_bits, ref, total, seq, messa
 	}
 	if n, _ := s.OpenSMSParts(context.Background(), "sim1"); n != 1 {
 		t.Fatalf("open parts %d, want the other sender's part", n)
+	}
+}
+
+// With the default SCTS window a part 6 minutes away from an open group is
+// not a candidate for it: B2 completes B instead of being ambiguous, and A
+// stays open on its own.
+func TestConcatDefaultSCTSWindowSeparatesReusedReference(t *testing.T) {
+	s := open(t)
+	now := time.Unix(1_800_000_000, 0)
+	save(t, s, part(8, 5, 2, 1, "A-one "), now)
+	b1, b2 := part(8, 5, 2, 1, "B-one "), part(8, 5, 2, 2, "B-two")
+	b1.MessageID, b2.MessageID = "b1", "b2"
+	b1.At, b2.At = "2026-01-02T03:10:00Z", "2026-01-02T03:10:01Z"
+	if m, _ := save(t, s, b2, now); m != nil {
+		t.Fatalf("B2 joined A: %+v", m)
+	}
+	if m, _ := save(t, s, b1, now); m == nil || m.Content != "B-one B-two" {
+		t.Fatalf("B: %+v", m)
+	}
+	out, err := s.ExpireSMSParts(context.Background(), "sim1", now.Add(48*time.Hour), time.Hour, nil)
+	if err != nil || len(out) != 1 || out[0].Content != IncompleteMarker+"A-one "+MissingPartMarker {
+		t.Fatalf("expired %+v %v", out, err)
+	}
+	// A wider configured window restores the old (ambiguous) reading.
+	s.SetSCTSWindow(time.Hour)
+	if got := s.partWindow(); got != time.Hour {
+		t.Fatalf("window %v", got)
+	}
+	s.SetSCTSWindow(0)
+	if got := s.partWindow(); got != DefaultSCTSWindow {
+		t.Fatalf("default window %v", got)
 	}
 }

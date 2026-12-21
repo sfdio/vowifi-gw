@@ -25,11 +25,45 @@ const (
 // of opening a new, never-completing message.
 const assembledPartRetention = 7 * 24 * time.Hour
 
-// maxPartSpread bounds how far apart the service-centre timestamps of parts
-// of one message can be. All parts of a message are submitted together, so
-// their SCTS differ by seconds; a part an hour away from an open group with
-// the same reference is a different message that reused the reference.
-const maxPartSpread = time.Hour
+// DefaultSCTSWindow bounds how far apart the service-centre timestamps
+// (SCTS) of parts of one message can be. The originator submits all parts of
+// a message back to back, so their SCTS differ by seconds; a part minutes
+// away from a group with the same reference is a different message that
+// reused the reference. A wider window joins two such messages (A1 with B2)
+// whenever only one of them has a group open when the part arrives.
+const DefaultSCTSWindow = 5 * time.Minute
+
+// MaxSCTSWindow is the widest window SetSCTSWindow accepts.
+const MaxSCTSWindow = time.Hour
+
+// maxReceiveSpread bounds how far apart two parts of one message may have
+// been received when either service-centre timestamp is unknown. Reception
+// is weaker evidence (a stored backlog is delivered in one burst), so the
+// window stays wide: it only keeps a part from joining a group that is days
+// old.
+const maxReceiveSpread = time.Hour
+
+// SetSCTSWindow sets how far apart the service-centre timestamps of two
+// parts of one message may be (sms.concat_scts_window). Zero restores
+// DefaultSCTSWindow; values are clamped to [1s, MaxSCTSWindow].
+func (s *Store) SetSCTSWindow(d time.Duration) {
+	switch {
+	case d <= 0:
+		d = 0
+	case d < time.Second:
+		d = time.Second
+	case d > MaxSCTSWindow:
+		d = MaxSCTSWindow
+	}
+	s.sctsWindow.Store(int64(d))
+}
+
+func (s *Store) partWindow() time.Duration {
+	if d := time.Duration(s.sctsWindow.Load()); d > 0 {
+		return d
+	}
+	return DefaultSCTSWindow
+}
 
 const concatSchema = `
 CREATE TABLE IF NOT EXISTS sms_parts (
@@ -313,9 +347,10 @@ type PartResult struct {
 // (open, or stored incomplete after the timeout) only when that group has
 // the same SIM, normalized sender (SenderKey), reference bits, reference
 // and total, is missing this sequence number, uses a compatible encoding,
-// and was submitted together with it: service-centre timestamps within
-// maxPartSpread of every part, or, when either timestamp is unknown, the
-// parts were received within maxPartSpread. Exactly one such group: the
+// and was submitted together with it: service-centre timestamps within the
+// SCTS window (DefaultSCTSWindow, SetSCTSWindow) of every part, or, when
+// either timestamp is unknown, the parts were received within
+// maxReceiveSpread. Exactly one such group: the
 // part joins it. None: it opens a new group. Several, and they are not
 // copies of one another: the part is ambiguous (two messages with the same
 // reference interleaved) and is stored on its own, incomplete, instead of
@@ -356,6 +391,7 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	if err != nil {
 		return res, err
 	}
+	window := s.partWindow()
 	me := storedPart{seq: p.Seq, messageID: p.MessageID, sender: p.Sender, content: p.Content, at: p.At, alphabet: p.Alphabet, payload: p.Payload, lock: langOrNone(p, true), shift: langOrNone(p, false), receivedAt: now.UnixMilli()}
 	var candidates []*partGroup
 	for _, g := range groupParts(all) {
@@ -365,7 +401,7 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 			}
 			continue
 		}
-		if g.standalone || len(g.parts) >= k.n || !g.compatible(me) || !g.together(me) {
+		if g.standalone || len(g.parts) >= k.n || !g.compatible(me) || !g.together(me, window) {
 			continue
 		}
 		candidates = append(candidates, g)
@@ -491,25 +527,25 @@ func (g *partGroup) compatible(p storedPart) bool {
 }
 
 // together reports whether p was submitted together with every part of g.
-func (g *partGroup) together(p storedPart) bool {
+func (g *partGroup) together(p storedPart, window time.Duration) bool {
 	for _, o := range g.parts {
-		if !closeInTime(o, p) {
+		if !closeInTime(o, p, window) {
 			return false
 		}
 	}
 	return true
 }
 
-// closeInTime compares service-centre timestamps when both are known and
-// reception times otherwise.
-func closeInTime(a, b storedPart) bool {
+// closeInTime compares service-centre timestamps (within window) when both
+// are known and reception times (within maxReceiveSpread) otherwise.
+func closeInTime(a, b storedPart, window time.Duration) bool {
 	ta, oka := sctsOf(a.at)
 	tb, okb := sctsOf(b.at)
-	d := time.Duration(a.receivedAt-b.receivedAt) * time.Millisecond
+	d, limit := time.Duration(a.receivedAt-b.receivedAt)*time.Millisecond, maxReceiveSpread
 	if oka && okb {
-		d = ta.Sub(tb)
+		d, limit = ta.Sub(tb), window
 	}
-	return d <= maxPartSpread && d >= -maxPartSpread
+	return d <= limit && d >= -limit
 }
 
 func sameTime(a, b storedPart) bool {
@@ -518,7 +554,7 @@ func sameTime(a, b storedPart) bool {
 	if oka && okb {
 		return ta.Equal(tb)
 	}
-	return !oka && !okb && a.at == b.at && closeInTime(a, b)
+	return !oka && !okb && a.at == b.at && closeInTime(a, b, maxReceiveSpread)
 }
 
 // equivalent reports whether the groups hold the same text for every

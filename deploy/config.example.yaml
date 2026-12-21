@@ -45,6 +45,7 @@ notify:
 
 # sms:
 #   concat_timeout: 24h   # multipart SMS missing parts after this are stored with "[incomplete]"
+#   concat_scts_window: 5m  # parts whose service-centre timestamps differ more never join (1s..1h)
 
 # ---- Managed egress (optional) ----
 # vowifid runs sing-box (and optionally Xray-core) as separate child

@@ -179,14 +179,19 @@ notify:
 	if n.Retry.Initial != 2*time.Second || n.Retry.MaxBackoff != 10*time.Minute || n.Retry.MaxAge != 12*time.Hour || n.Retention != 7*24*time.Hour {
 		t.Fatalf("retry %+v retention %v", n.Retry, n.Retention)
 	}
-	if cfg.SMS.ConcatTimeout != DefaultConcatTimeout {
-		t.Fatalf("concat timeout %v", cfg.SMS.ConcatTimeout)
+	if cfg.SMS.ConcatTimeout != DefaultConcatTimeout || cfg.SMS.ConcatSCTSWindow != DefaultConcatSCTSWindow {
+		t.Fatalf("concat timeout %v scts window %v", cfg.SMS.ConcatTimeout, cfg.SMS.ConcatSCTSWindow)
 	}
 	if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nnotify: {retry: {initial: 1h, max_backoff: 1m}}\n")); err == nil {
 		t.Fatal("initial > max_backoff accepted")
 	}
 	if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_timeout: 1s}\n")); err == nil {
 		t.Fatal("tiny concat_timeout accepted")
+	}
+	for _, w := range []string{"500ms", "2h"} {
+		if _, err := Parse([]byte("sims: [{id: a, transport: {type: pcsc}}]\nsms: {concat_scts_window: " + w + "}\n")); err == nil {
+			t.Fatalf("concat_scts_window %s accepted", w)
+		}
 	}
 }
 
