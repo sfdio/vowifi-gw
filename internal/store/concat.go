@@ -27,6 +27,20 @@ package store
 //     gateway stores them, after sms.concat_timeout, as one message marked
 //     IncompleteMarker with MissingPartMarker for every gap: text is never
 //     dropped silently. A segment arriving after that is a new message.
+//     The timeout runs per expiry partition (parts of one compatible
+//     encoding, see expiryPartitions), and is applied both by the sweep and,
+//     for the new part's key, on arrival (settleKey), so a missed or failed
+//     sweep never lets a late segment join timed-out ones.
+//   - Complete messages found among waiting segments (an earlier version
+//     held them before delivery) are delivered by the next sweep, as
+//     Android's SmsBroadcastUndelivered does at startup.
+//   - Between waiting segments with one sequence number (only an earlier
+//     version leaves them), the one received last wins everywhere
+//     (latestPerSeq).
+//   - Android lets an exact duplicate of a segment that is still waiting
+//     enter its replace path; this gateway drops it like an exact duplicate
+//     of a delivered segment, so the waiting copy is kept and nothing is
+//     stored twice.
 //
 // On top of Android's key the gateway keeps distinct what is cheap to tell
 // apart and never differs between parts of one message: the reference width
@@ -226,25 +240,55 @@ func SetConcatDecoder(d ConcatDecoder) {
 type PartResult struct {
 	// Inserted is false for a duplicate of a part already stored.
 	Inserted bool
-	// Messages are the messages to notify: the one this part completed (at
-	// most one) and, before it, any displaced part stored on its own as an
-	// incomplete message.
+	// Messages are the messages to notify, in the order they were stored:
+	// waiting parts of the same key settled before this part was handled
+	// (see ConcatTimeout), any displaced part stored on its own as an
+	// incomplete message, and last the message this part completed (at
+	// most one).
 	Messages []SMS
 	// Replaced lists the ids of waiting parts this part replaced: same
 	// key and sequence number with other content. Each was stored on its own
 	// as an incomplete message (in Messages) rather than dropped.
 	Replaced []string
+	// Expired lists the MessageIDs of the Messages stored incomplete because
+	// their parts had waited for the timeout (see ConcatTimeout).
+	Expired []string
+}
+
+// PartOption adjusts SaveSMSPart.
+type PartOption func(*partOptions)
+
+type partOptions struct {
+	timeout time.Duration
+}
+
+// ConcatTimeout makes SaveSMSPart first settle, in its own transaction,
+// the waiting parts of the new part's key that have reached the
+// reassembly timeout, exactly as SweepSMSParts would at that moment: a
+// part arriving after a sweep was missed or failed then never joins parts
+// that have already timed out. Without it (or with d <= 0) only complete
+// groups left by an earlier version are settled.
+func ConcatTimeout(d time.Duration) PartOption {
+	return func(o *partOptions) { o.timeout = d }
 }
 
 // SaveSMSPart durably stores one part in one transaction with the message
 // it completes, following the model described at the top of this file.
+// Before the part is handled, waiting parts of its key that already form a
+// complete message, or (with ConcatTimeout) have timed out, are settled as
+// SweepSMSParts would settle them (settleKey).
 //
-// hook (may be nil) runs inside the same transaction for the completed
-// message, so the message and its notification outbox rows commit
-// together: a crash leaves both or neither, and the caller acknowledges the
-// part to the network only after this returns nil.
-func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook OutboxHook) (PartResult, error) {
+// hook (may be nil) runs inside the same transaction for every stored
+// message, so the messages and their notification outbox rows commit
+// together: a crash or error leaves both or neither, the parts stay
+// waiting, and the caller acknowledges the part to the network only after
+// this returns nil.
+func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook OutboxHook, opts ...PartOption) (PartResult, error) {
 	var res PartResult
+	var cfg partOptions
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	if p.MessageID == "" {
 		return res, ErrEmptyMessageID
 	}
@@ -258,24 +302,36 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	keyWhere := `sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=?`
+	waiting, err := loadParts(ctx, tx, keyWhere+` AND assembled_id=''`, k.sim, k.senderKey, k.refBits, k.ref, k.n)
+	if err != nil {
+		return res, err
+	}
+	settled, _, err := settleKey(ctx, tx, k, waiting, now, cfg.timeout)
+	if err != nil {
+		return res, err
+	}
+	res.Messages, res.Expired = settled.messages, settled.expired
+
 	me := storedPart{seq: p.Seq, messageID: p.MessageID, sender: p.Sender, content: p.Content, at: p.At, alphabet: p.Alphabet, payload: p.Payload, lock: langOrNone(p, true), shift: langOrNone(p, false), receivedAt: now.UnixMilli(), key: k}
 	switch id, dup, err := partStorageID(ctx, tx, k, p, me); {
 	case err != nil:
 		return res, err
 	case dup:
-		return res, tx.Commit() // retransmission under the core's id
+		// Retransmission under the core's id.
+		return res.commit(ctx, tx, hook)
 	default:
 		p.MessageID, me.messageID = id, id
 	}
 
-	all, err := loadParts(ctx, tx, `sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=?`, k.sim, k.senderKey, k.refBits, k.ref, k.n)
+	all, err := loadParts(ctx, tx, keyWhere, k.sim, k.senderKey, k.refBits, k.ref, k.n)
 	if err != nil {
 		return res, err
 	}
 	// Exact match, waiting or delivered: a duplicate.
 	for _, o := range all {
 		if o.seq == me.seq && compatibleParts(o, me) && o.content == me.content && sameTime(o, me) {
-			return res, tx.Commit()
+			return res.commit(ctx, tx, hook)
 		}
 	}
 	// Same key and sequence still waiting: replaced by this part.
@@ -309,44 +365,124 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		}
 		res.Messages = append(res.Messages, *m)
 	}
-	if err := runHook(ctx, tx, hook, res.Messages); err != nil {
+	return res.commit(ctx, tx, hook)
+}
+
+// commit queues res.Messages and commits; on failure nothing is stored.
+func (res PartResult) commit(ctx context.Context, tx *sql.Tx, hook OutboxHook) (PartResult, error) {
+	if err := commitWithHook(ctx, tx, hook, res.Messages); err != nil {
 		return PartResult{}, err
 	}
-	return res, tx.Commit()
+	return res, nil
+}
+
+func commitWithHook(ctx context.Context, tx *sql.Tx, hook OutboxHook, msgs []SMS) error {
+	if err := runHook(ctx, tx, hook, msgs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// newerPart reports whether a was received after b: by reception time,
+// then by row id (insertion order) for parts received in the same
+// millisecond.
+func newerPart(a, b storedPart) bool {
+	return a.receivedAt > b.receivedAt || a.receivedAt == b.receivedAt && a.rowID > b.rowID
+}
+
+// latestPerSeq is the one rule by which this model chooses between waiting
+// parts with the same sequence number (which only an earlier version
+// leaves behind; this one replaces the earlier part on arrival): the one
+// received last wins, as if it had replaced the others. It returns one
+// part per sequence number, sorted by sequence number. The receive path
+// (completeSet), the settling of complete groups (completeGroups) and the
+// timeout (splitExpired) all choose through it.
+func latestPerSeq(parts []storedPart) []storedPart {
+	bySeq := map[int]storedPart{}
+	for _, o := range parts {
+		if q, ok := bySeq[o.seq]; !ok || newerPart(o, q) {
+			bySeq[o.seq] = o
+		}
+	}
+	out := make([]storedPart, 0, len(bySeq))
+	for _, o := range bySeq {
+		out = append(out, o)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].seq < out[j].seq })
+	return out
+}
+
+// ofEncoding returns the parts that can join a message of encoding f: the
+// parts of encoding f and those of unknown encoding. f == "" selects all.
+func ofEncoding(parts []storedPart, f string) []storedPart {
+	if f == "" {
+		return parts
+	}
+	var out []storedPart
+	for _, o := range parts {
+		if e := o.encoding(); e == "" || e == f {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 // completeSet returns one waiting part for every sequence number 1..n that
 // can join me (sorted by sequence), or nil while one is missing. Parts of
 // another known encoding never join. A part whose encoding is unknown joins
 // any; when me's is unknown, each known encoding among the waiting parts is
-// tried in turn. If an earlier version left two waiting parts with one
-// sequence number, the one received last is used, as if it had replaced
-// the other.
+// tried in turn (sorted). Between parts with one sequence number,
+// latestPerSeq decides.
 func completeSet(open []storedPart, me storedPart, n int) []storedPart {
 	families := []string{me.encoding()}
 	if families[0] == "" {
 		families = knownEncodings(open)
 	}
 	for _, f := range families {
-		bySeq := map[int]storedPart{}
-		for _, o := range open {
-			if e := o.encoding(); e != "" && e != f {
-				continue
-			}
-			if q, ok := bySeq[o.seq]; !ok || o.receivedAt > q.receivedAt || o.receivedAt == q.receivedAt && o.rowID > q.rowID {
-				bySeq[o.seq] = o
-			}
-		}
-		if len(bySeq) == n {
-			parts := make([]storedPart, 0, n)
-			for _, o := range bySeq {
-				parts = append(parts, o)
-			}
-			sort.Slice(parts, func(i, j int) bool { return parts[i].seq < parts[j].seq })
+		if parts := latestPerSeq(ofEncoding(open, f)); len(parts) == n {
 			return parts
 		}
 	}
 	return nil
+}
+
+// completeGroups takes from the waiting parts of one key every message
+// that is already complete, with the receive path's rule (completeSet:
+// each known encoding in turn, latestPerSeq) applied until no complete
+// message is left. Only an earlier version leaves complete messages
+// waiting (its hold before delivery); Android's SmsBroadcastUndelivered
+// likewise delivers complete messages found in the raw table at startup.
+// It returns the messages and the parts left waiting.
+func completeGroups(parts []storedPart, n int) (groups [][]storedPart, rest []storedPart) {
+	rest = parts
+	for {
+		var found []storedPart
+		for _, f := range knownEncodings(rest) {
+			if sel := latestPerSeq(ofEncoding(rest, f)); len(sel) == n {
+				found = sel
+				break
+			}
+		}
+		if found == nil {
+			return groups, rest
+		}
+		groups = append(groups, found)
+		rest = withoutParts(rest, found)
+	}
+}
+
+func withoutParts(parts, drop []storedPart) []storedPart {
+	gone := map[int64]bool{}
+	for _, p := range drop {
+		gone[p.rowID] = true
+	}
+	var out []storedPart
+	for _, p := range parts {
+		if !gone[p.rowID] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // knownEncodings lists the distinct known encodings of parts, sorted, or
@@ -656,23 +792,37 @@ func (s *Store) ExpireSMSParts(ctx context.Context, sim string, now time.Time, t
 
 // SweepResult is the outcome of SweepSMSParts.
 type SweepResult struct {
-	// Messages are the incomplete messages stored.
+	// Messages are the messages stored: complete messages found waiting
+	// (left by an earlier version) and incomplete ones at the timeout.
 	Messages []SMS
+	// Expired lists the MessageIDs of the Messages stored incomplete at the
+	// timeout.
+	Expired []string
 	// Next is the earliest time a later sweep may store something without
-	// a new part arriving: the timeout of the oldest waiting part. Zero
-	// when no part is waiting.
+	// a new part arriving: the earliest deadline among the expiry
+	// partitions still waiting (see expiryPartitions). Zero when no part
+	// is waiting.
 	Next time.Time
 }
 
-// SweepSMSParts stores the waiting parts of every reassembly key of sim
-// whose oldest waiting part was received at or before now-timeout as
-// messages marked IncompleteMarker (gaps shown as MissingPartMarker; see
-// splitExpired) and returns them for notification; hook runs in the same
-// transaction for each (see SaveSMSPart). It also drops the parts of
-// delivered messages whose last part was received before the
-// duplicate-detection window, whole messages at a time. Next tells a
-// caller (also after a restart, with parts already on disk) when to sweep
-// again.
+// SweepSMSParts settles the waiting parts of every reassembly key of sim
+// (settleKey) in one transaction and returns the stored messages for
+// notification; hook runs in the same transaction for each (see
+// SaveSMSPart):
+//
+//  1. waiting parts that already form a complete message (an earlier
+//     version held complete messages before delivering them) are stored as
+//     that message, chosen with the receive path's rule (latestPerSeq);
+//  2. every expiry partition of what is left (parts of one compatible
+//     encoding; see expiryPartitions) whose oldest part was received at or
+//     before now-timeout is stored as messages marked IncompleteMarker
+//     (gaps shown as MissingPartMarker; see splitExpired).
+//
+// It also drops the parts of delivered messages whose last part was
+// received before the duplicate-detection window, whole messages at a
+// time. Next tells a caller (also after a restart, with parts already on
+// disk) when to sweep again. Run at startup, it delivers what an earlier
+// version left complete without waiting for a timeout.
 func (s *Store) SweepSMSParts(ctx context.Context, sim string, now time.Time, timeout time.Duration, hook OutboxHook) (SweepResult, error) {
 	var res SweepResult
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -692,47 +842,92 @@ func (s *Store) SweepSMSParts(ctx context.Context, sim string, now time.Time, ti
 		}
 		byKey[p.key] = append(byKey[p.key], p)
 	}
-	cutoff := now.Add(-timeout).UnixMilli()
 	var next time.Time
 	for _, k := range keys {
-		parts := byKey[k]
-		first := parts[0].receivedAt
-		for _, p := range parts {
-			first = min(first, p.receivedAt)
+		settled, n, err := settleKey(ctx, tx, k, byKey[k], now, timeout)
+		if err != nil {
+			return res, err
 		}
-		if first > cutoff {
-			next = earliest(next, time.UnixMilli(first).Add(timeout))
-			continue
-		}
-		for _, msg := range splitExpired(parts) {
-			m, err := assemble(ctx, tx, k, msg)
-			if err != nil {
-				return res, err
-			}
-			res.Messages = append(res.Messages, *m)
-		}
+		res.Messages = append(res.Messages, settled.messages...)
+		res.Expired = append(res.Expired, settled.expired...)
+		next = earliest(next, n)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_parts WHERE sim=? AND assembled_id IN (SELECT assembled_id FROM sms_parts WHERE sim=? AND assembled_id<>'' GROUP BY assembled_id HAVING MAX(received_at) < ?)`, sim, sim, now.Add(-assembledPartRetention).UnixMilli()); err != nil {
 		return res, err
 	}
-	if err := runHook(ctx, tx, hook, res.Messages); err != nil {
-		return SweepResult{}, err
-	}
-	if err := tx.Commit(); err != nil {
+	if err := commitWithHook(ctx, tx, hook, res.Messages); err != nil {
 		return SweepResult{}, err
 	}
 	res.Next = next
 	return res, nil
 }
 
-// splitExpired turns the waiting parts of one key into the messages stored
-// at the timeout, each sorted by sequence number. Normally that is one
-// message. Parts of different known encodings are separate messages; a
-// part of unknown encoding goes with the only known encoding, or forms its
-// own message when there are several. Two parts with one sequence number
-// (left by an earlier version) are never put in one message: the later one
-// starts another.
-func splitExpired(parts []storedPart) [][]storedPart {
+type settledKey struct {
+	messages []SMS
+	expired  []string
+}
+
+// settleKey stores what the waiting parts of key k (all of them, as
+// loaded in tx) make at now: first the complete messages among them
+// (completeGroups), then, when timeout > 0, the expiry partitions whose
+// oldest part was received at or before now-timeout (splitExpired). It
+// returns the earliest deadline of the partitions left waiting (zero when
+// none, or when timeout <= 0). Both SweepSMSParts and SaveSMSPart settle
+// through it, so a key is settled the same way whichever runs first.
+func settleKey(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart, now time.Time, timeout time.Duration) (settledKey, time.Time, error) {
+	var out settledKey
+	groups, rest := completeGroups(parts, k.n)
+	for _, g := range groups {
+		m, err := assemble(ctx, tx, k, g)
+		if err != nil {
+			return out, time.Time{}, err
+		}
+		out.messages = append(out.messages, *m)
+	}
+	if timeout <= 0 || len(rest) == 0 {
+		return out, time.Time{}, nil
+	}
+	cutoff := now.Add(-timeout).UnixMilli()
+	var next time.Time
+	for _, part := range expiryPartitions(rest) {
+		first := part[0].receivedAt
+		for _, p := range part {
+			first = min(first, p.receivedAt)
+		}
+		if first > cutoff {
+			next = earliest(next, time.UnixMilli(first).Add(timeout))
+			continue
+		}
+		for _, msg := range splitExpired(part) {
+			m, err := assemble(ctx, tx, k, msg)
+			if err != nil {
+				return out, time.Time{}, err
+			}
+			out.messages = append(out.messages, *m)
+			out.expired = append(out.expired, m.MessageID)
+		}
+	}
+	return out, next, nil
+}
+
+// expiryPartitions divides the waiting parts of one key into the groups
+// that time out together. Each group has its own deadline (its oldest
+// part's reception plus the timeout), so parts that can never be one
+// message never share one:
+//
+//   - every known encoding (alphabet and GSM-7 language tables) is its own
+//     partition;
+//   - parts of unknown encoding join the partition of the only known
+//     encoding when there is exactly one (they could be part of that
+//     message, and before this rule they were stored with it), else they
+//     form a partition of their own, with their own deadline (they cannot
+//     be assigned to one of several encodings without guessing). An
+//     unknown-encoding part can still complete a message of any encoding
+//     before its deadline (completeSet).
+//
+// Partitions are returned in a fixed order: known encodings sorted, then
+// the unknown-encoding partition.
+func expiryPartitions(parts []storedPart) [][]storedPart {
 	known := knownEncodings(parts)
 	families := map[string][]storedPart{}
 	for _, p := range parts {
@@ -748,22 +943,25 @@ func splitExpired(parts []storedPart) [][]storedPart {
 	}
 	var out [][]storedPart
 	for _, f := range order {
-		rest := families[f]
-		for len(rest) > 0 {
-			seen := map[int]bool{}
-			var msg, later []storedPart
-			for _, p := range rest {
-				if seen[p.seq] {
-					later = append(later, p)
-					continue
-				}
-				seen[p.seq] = true
-				msg = append(msg, p)
-			}
-			sort.Slice(msg, func(i, j int) bool { return msg[i].seq < msg[j].seq })
-			out = append(out, msg)
-			rest = later
+		if len(families[f]) > 0 {
+			out = append(out, families[f])
 		}
+	}
+	return out
+}
+
+// splitExpired turns one timed-out expiry partition into the messages
+// stored at the timeout, each sorted by sequence number. Normally that is
+// one message. Two parts with one sequence number (left by an earlier
+// version) are never put in one message: latestPerSeq picks the first
+// message, as on the receive path, and the parts it displaced form the
+// next.
+func splitExpired(parts []storedPart) [][]storedPart {
+	var out [][]storedPart
+	for rest := parts; len(rest) > 0; {
+		msg := latestPerSeq(rest)
+		out = append(out, msg)
+		rest = withoutParts(rest, msg)
 	}
 	return out
 }

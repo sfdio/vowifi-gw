@@ -271,7 +271,10 @@ func (s *Session) StoreSMS(eventJSON string) error {
 				part.Alphabet, part.Payload = event.ConcatAlphabet, raw
 			}
 		}
-		res, err := s.store.SaveSMSPart(ctx, part, s.now(), s.outboxHook)
+		// The store first settles parts of this key that reached the
+		// timeout, so a part never joins parts a missed or failed sweep
+		// should already have stored as incomplete.
+		res, err := s.store.SaveSMSPart(ctx, part, s.now(), s.outboxHook, store.ConcatTimeout(s.concatTimeout))
 		switch {
 		case errors.Is(err, store.ErrInvalidPart):
 			// Never withhold the acknowledgement for a malformed header:
@@ -291,9 +294,7 @@ func (s *Session) StoreSMS(eventJSON string) error {
 				// stored on its own as an incomplete message.
 				s.log.Warn("SMS part displaced by a part with the same reference and sequence number; stored on its own as incomplete", "replaced", id, "message_id", event.MessageID, "seq", event.ConcatSequence, "total", event.ConcatTotal)
 			}
-			for _, m := range res.Messages {
-				s.log.Info("SMS stored", "message_id", m.MessageID)
-			}
+			logStored(s.log, res.Messages, res.Expired)
 			s.notify.Kick()
 			return nil
 		}
@@ -312,6 +313,22 @@ func (s *Session) StoreSMS(eventJSON string) error {
 	}
 	s.notify.Kick()
 	return nil
+}
+
+// logStored logs reassembled messages; those in expired were stored
+// incomplete after the reassembly timeout.
+func logStored(log *slog.Logger, msgs []store.SMS, expired []string) {
+	late := map[string]bool{}
+	for _, id := range expired {
+		late[id] = true
+	}
+	for _, m := range msgs {
+		if late[m.MessageID] {
+			log.Warn("multipart SMS stored incomplete after timeout", "message_id", m.MessageID)
+		} else {
+			log.Info("SMS stored", "message_id", m.MessageID)
+		}
+	}
 }
 
 // outboxHook queues the notification of m in the transaction storing m.
@@ -350,10 +367,12 @@ func (s *Session) now() time.Time {
 
 // concatSweeper stores multipart messages whose missing parts never came
 // (after concatTimeout) with store.IncompleteMarker. It runs once at start
-// so parts left over from before a restart are handled too, and after every
-// sweep it sets a timer for the earliest deadline the store reports (the
-// oldest waiting part's timeout), so parts already on disk at a restart are
-// stored on time and not only at the next tick or new part.
+// so parts left over from before a restart are handled too (complete
+// messages an earlier version left waiting are delivered right away), and
+// after every sweep it sets a timer for the earliest deadline the store
+// reports (per expiry partition of compatible encoding), so parts already
+// on disk at a restart are stored on time and not only at the next tick or
+// new part.
 func (s *Session) concatSweeper() {
 	interval := s.concatTimeout / 4
 	if interval > time.Minute {
@@ -371,7 +390,6 @@ func (s *Session) concatSweeper() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		swept, err := s.store.SweepSMSParts(ctx, s.ID, s.now(), s.concatTimeout, s.outboxHook)
 		cancel()
-		expired := swept.Messages
 		switch {
 		case err != nil:
 			s.log.Warn("expiring SMS parts failed", "error", err)
@@ -384,10 +402,8 @@ func (s *Session) concatSweeper() {
 			}
 			wake.Reset(wait + 50*time.Millisecond)
 		}
-		for _, m := range expired {
-			s.log.Warn("multipart SMS stored incomplete after timeout", "message_id", m.MessageID)
-		}
-		if len(expired) > 0 {
+		logStored(s.log, swept.Messages, swept.Expired)
+		if len(swept.Messages) > 0 {
 			s.notify.Kick()
 		}
 		select {
