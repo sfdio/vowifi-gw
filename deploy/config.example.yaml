@@ -28,6 +28,9 @@ notify:
 #   max_backoff: 10m
 #   give_up_after: 0     # 0 = keep retrying; counted from the first failure, includes waiting for the device
 #   device_timeout: 0    # give up once the reader / modem has been missing this long (0 = no separate limit)
+#   auth_failure_min_backoff: 5m   # authentication failures: first wait (a floor, also after jitter)
+#   auth_failure_max_backoff: 1h
+#   auth_failure_give_up: 10       # consecutive authentication failures before giving up (-1 = never)
 #   # disabled: true
 
 # health:              # per-SIM service monitoring (see README)

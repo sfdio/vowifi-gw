@@ -20,6 +20,15 @@ func TestErrorKindClassification(t *testing.T) {
 	if errorKind(terminalSessionError(swu.ErrPeerAuthentication)) != "auth" {
 		t.Fatal("IKE peer authentication failure not classified")
 	}
+	// The USIM refusing the challenge (MAC failure), as swu-go reports it
+	// (flattened with %v) and as returned directly.
+	if _, err := parseAKA([]byte{0x98, 0x62}); errorKind(fmt.Errorf("SIM AKA failed: %v", err)) != "auth" || errorKind(err) != "auth" {
+		t.Fatal("SIM-rejected AKA not classified as auth")
+	}
+	// A synchronisation failure is not an authentication failure.
+	if _, err := parseAKA(append([]byte{0xdc, 14}, make([]byte, 14)...)); err == nil || errorKind(fmt.Errorf("register: %w", err)) != "" {
+		t.Fatalf("AKA resync classified as %q", errorKind(err))
+	}
 }
 
 func TestStatusReportsConfigErrorKind(t *testing.T) {

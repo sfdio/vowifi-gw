@@ -27,6 +27,7 @@ type recoveryState struct {
 	state        string
 	restarts     int
 	failures     int // consecutive failed runs; reset after a stable ready period
+	authFailures int // consecutive runs that ended in an authentication failure
 	firstFailure time.Time
 	nextRetry    time.Time
 	lastError    string
@@ -129,7 +130,7 @@ func (s *Session) superviseOnce() {
 			}
 			if rec.failures > 0 && now.Sub(rec.readySince) >= s.recovery.StableAfter {
 				s.log.Info("SIM stable again; recovery backoff reset", "after_failures", rec.failures)
-				rec.failures, rec.firstFailure = 0, time.Time{}
+				rec.failures, rec.authFailures, rec.firstFailure = 0, 0, time.Time{}
 			}
 		} else {
 			rec.readySince = time.Time{}
@@ -206,22 +207,47 @@ func (s *Session) recordFailureLocked(now time.Time, st engineStatus) {
 	if rec.firstFailure.IsZero() {
 		rec.firstFailure = now
 	}
+	streak := rec.failures
+	if kind == "auth" {
+		rec.authFailures++
+		streak = rec.authFailures
+	} else {
+		rec.authFailures = 0
+	}
 	if limit := s.recovery.GiveUpAfter; limit > 0 && now.Sub(rec.firstFailure) >= limit {
 		s.giveUpLocked("give_up_after", "")
 		return
 	}
-	delay := s.recoveryBackoff(rec.failures, kind)
+	if limit := s.recovery.AuthFailureGiveUp; kind == "auth" && limit > 0 && rec.authFailures >= limit {
+		// Repeated authentication failures can get a SIM or subscription
+		// blocked: stop until someone looks at it.
+		s.giveUpLocked("auth_failures", fmt.Sprintf("%d consecutive authentication failures: %s", rec.authFailures, message))
+		return
+	}
+	delay := s.recoveryBackoff(streak, kind)
 	rec.state, rec.nextRetry = recoveryWaiting, now.Add(delay)
 	s.log.Warn("SIM stopped; scheduling restart", "error", message, "kind", kind, "failures", rec.failures, "retry_in", delay.Round(time.Millisecond))
 }
 
-// recoveryBackoff doubles from recovery.initial_backoff (at least 1m after
-// an IKE peer-authentication failure, to avoid hammering the ePDG) up to
-// max_backoff, with ±20% jitter.
+// recoveryBackoff is the wait before restart number failures (counted
+// within its streak). Ordinary failures double from initial_backoff up to
+// max_backoff with ±20% jitter. Authentication failures (kind "auth";
+// failures = consecutive authentication failures) double from
+// auth_failure_min_backoff up to auth_failure_max_backoff, also jittered;
+// the minimum is enforced after the jitter and wins over a smaller
+// max_backoff or auth_failure_max_backoff.
 func (s *Session) recoveryBackoff(failures int, kind string) time.Duration {
-	d, max := s.recovery.InitialBackoff, s.recovery.MaxBackoff
-	if kind == "auth" && d < time.Minute {
-		d = time.Minute
+	r := s.recovery
+	d, max, floor := r.InitialBackoff, r.MaxBackoff, time.Duration(0)
+	if kind == "auth" {
+		floor = r.AuthFailureMinBackoff
+		if floor <= 0 {
+			floor = 5 * time.Minute
+		}
+		d, max = floor, r.AuthFailureMaxBackoff
+		if max < floor {
+			max = floor
+		}
 	}
 	for i := 1; i < failures && d < max; i++ {
 		d *= 2
@@ -229,6 +255,9 @@ func (s *Session) recoveryBackoff(failures int, kind string) time.Duration {
 	d = time.Duration(float64(d) * (0.8 + 0.4*rand.Float64()))
 	if d > max {
 		d = max
+	}
+	if d < floor {
+		d = floor
 	}
 	return d
 }
@@ -245,7 +274,7 @@ func classifyStartErr(err error) string {
 
 // recoveryView is status.recovery.
 func (s *Session) recoveryViewLocked() map[string]any {
-	view := map[string]any{"enabled": !s.recovery.Disabled, "state": s.rec.state, "restarts": s.rec.restarts, "consecutive_failures": s.rec.failures}
+	view := map[string]any{"enabled": !s.recovery.Disabled, "state": s.rec.state, "restarts": s.rec.restarts, "consecutive_failures": s.rec.failures, "consecutive_auth_failures": s.rec.authFailures}
 	if s.rec.lastError != "" {
 		view["last_error"] = s.rec.lastError
 	}

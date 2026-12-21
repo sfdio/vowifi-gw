@@ -223,7 +223,16 @@ vowifid 只生成 JSON 配置文件，并把它们作为独立的外部程序启
 每张 SIM 有一个监督协程：用户要求运行（启动过且没点停止）但引擎自己结束了——读卡器 / 串口初始化失败、
 设备被拔出、卡被取出、IKE 认证反复失败、引擎进入终止的 `failed` 阶段——就关闭并重新打开传输、
 用新的 reader generation 重启引擎，按指数退避（默认 5s 起翻倍，上限 10 分钟，±20% 抖动）。
-IKE 对端认证失败至少等 1 分钟再试，避免频繁冲击 ePDG。连续处于 `ready` 达 `stable_after` 后退避清零。
+连续处于 `ready` 达 `stable_after` 后退避清零。
+
+**认证失败单独慢速重试**（保护 SIM 和号码，避免被运营商锁定）：IKE 对端认证失败、EAP-Failure、
+USIM 拒绝 AKA 挑战（MAC 校验失败）都算认证失败（核心状态 `error_kind: auth`）。AKA 同步失败（AUTS 重同步）在交换内处理，**不算**认证失败、不受惩罚。
+
+- 第一次重试至少等 `auth_failure_min_backoff`（默认 5m），之后每次连续认证失败翻倍，上限 `auth_failure_max_backoff`（默认 1h），同样 ±20% 抖动；
+  **下限在抖动之后强制执行**，所以实际等待不会短于下限。`max_backoff`（普通失败的上限）或 `auth_failure_max_backoff` 小于下限时，以下限为准。
+- 连续认证失败达到 `auth_failure_give_up` 次（默认 10，`-1` = 永不放弃）后进入 `gave_up`（`gave_up_reason: auth_failures`），
+  不再自动重试，需检查后手动“启动”。中间出现一次普通失败或稳定运行达 `stable_after` 都会让连续计数清零。
+- `recovery.consecutive_auth_failures` 显示当前连续认证失败次数。**相对上一版的变化**：认证失败的最短重试间隔由 1 分钟改为默认 5 分钟。
 
 - 重启前先确认设备在：AT 串口检查设备节点是否存在（会跟随 `/dev/serial/by-id/…` 符号链接，
   **建议 `transport.device` 用 by-id 路径**，模组重新枚举成别的 ttyUSB 也能找回）；PC/SC 尝试打开读卡器（需有卡）。
@@ -247,6 +256,9 @@ recovery:
   give_up_after: 0      # 从第一次失败起（含等待设备的时间）多久后放弃（0 = 永不放弃）
   device_timeout: 0     # 设备连续缺失多久后放弃（0 = 不单独限制）
   stable_after: 10m     # ready 持续多久后重置退避
+  auth_failure_min_backoff: 5m   # 认证失败后的最短等待（抖动后仍保证）
+  auth_failure_max_backoff: 1h   # 连续认证失败的退避上限
+  auth_failure_give_up: 10       # 连续认证失败多少次后放弃（-1 = 永不）
 ```
 
 `/api/status` 里的 `recovery`：`{"enabled":true,"state":"|waiting|waiting_device|gave_up|config_error","gave_up_reason":"give_up_after|device_missing|auth_failures","restarts":N,"consecutive_failures":N,"next_retry_at":"…","device_missing_since":"…","device_missing_for":"…","last_error":"…"}`；

@@ -437,7 +437,10 @@ func (c ConfigError) Unwrap() error { return c.Err }
 
 // errorKind classifies a failure for hosts that restart sessions on their
 // own: "config" must not be retried unchanged, "auth" (IKE peer
-// authentication) should be retried slowly, "" is an ordinary failure.
+// authentication, EAP failure, or the USIM rejecting the AKA challenge)
+// should be retried slowly, "" is an ordinary failure. An AKA
+// synchronisation failure (AUTS) is resolved by resynchronising within the
+// exchange and is not "auth".
 func errorKind(err error) string {
 	var configErr ConfigError
 	switch {
@@ -445,7 +448,7 @@ func errorKind(err error) string {
 		return ""
 	case errors.As(err, &configErr):
 		return "config"
-	case errors.Is(err, swu.ErrPeerAuthentication):
+	case errors.Is(err, swu.ErrPeerAuthentication), errors.Is(err, errSIMRejectedAKA), strings.Contains(err.Error(), errSIMRejectedAKA.Error()):
 		return "auth"
 	}
 	return ""

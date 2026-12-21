@@ -12,6 +12,13 @@ import (
 	imssim "github.com/sfdio/vowifi-gw/core/internal/vowifi/sim"
 )
 
+// errSIMRejectedAKA: the USIM refused the network's AKA challenge (MAC
+// failure: AUTN not from the home network, or a wrong key). Unlike a
+// synchronisation failure (AUTS), retrying cannot help soon. swu-go
+// flattens it into text ("SIM AKA failed: …"), so errorKind matches the
+// message too.
+var errSIMRejectedAKA = errors.New("SIM rejected AKA authentication")
+
 type simAdapter struct {
 	engine *Engine
 	ctx    context.Context
@@ -73,7 +80,7 @@ func parseAKA(data []byte) (imssim.AKAResult, error) {
 		return imssim.AKAResult{AUTS: append([]byte(nil), data[2:]...)}, imssim.ErrSyncFailure
 	}
 	if data[0] != 0xdb {
-		return imssim.AKAResult{}, errors.New("SIM rejected AKA authentication")
+		return imssim.AKAResult{}, errSIMRejectedAKA
 	}
 	offset := 1
 	read := func() ([]byte, error) {

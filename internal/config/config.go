@@ -106,6 +106,18 @@ type Recovery struct {
 	DeviceTimeout time.Duration `yaml:"device_timeout"`
 	// StableAfter: this long in phase ready resets the backoff (default 10m).
 	StableAfter time.Duration `yaml:"stable_after"`
+	// Authentication failures (IKE peer authentication, EAP failure,
+	// SIM-rejected AKA challenge) are retried slowly to protect the SIM
+	// and the subscription: the first retry waits AuthFailureMinBackoff
+	// (default 5m; a floor applied after jitter, and it wins over a smaller
+	// max_backoff), doubling per consecutive authentication failure up to
+	// AuthFailureMaxBackoff (default 1h, never below the floor). After
+	// AuthFailureGiveUp consecutive authentication failures (default 10;
+	// -1 never) recovery gives up until a manual start. An AKA
+	// resynchronisation (AUTS) is not an authentication failure.
+	AuthFailureMinBackoff time.Duration `yaml:"auth_failure_min_backoff"`
+	AuthFailureMaxBackoff time.Duration `yaml:"auth_failure_max_backoff"`
+	AuthFailureGiveUp     int           `yaml:"auth_failure_give_up"`
 }
 
 // ApplyDefaults fills unset durations.
@@ -121,6 +133,18 @@ func (r *Recovery) ApplyDefaults() {
 	}
 	if r.StableAfter == 0 {
 		r.StableAfter = 10 * time.Minute
+	}
+	if r.AuthFailureMinBackoff == 0 {
+		r.AuthFailureMinBackoff = 5 * time.Minute
+	}
+	if r.AuthFailureMaxBackoff == 0 {
+		r.AuthFailureMaxBackoff = time.Hour
+	}
+	if r.AuthFailureMaxBackoff < r.AuthFailureMinBackoff {
+		r.AuthFailureMaxBackoff = r.AuthFailureMinBackoff
+	}
+	if r.AuthFailureGiveUp == 0 {
+		r.AuthFailureGiveUp = 10
 	}
 }
 
@@ -357,7 +381,7 @@ func (c *Config) Validate() error {
 		return errors.New("at least one entry under sims is required")
 	}
 	c.Egress.applyDefaults()
-	if r := c.Recovery; r.InitialBackoff < 0 || r.MaxBackoff < 0 || r.GiveUpAfter < 0 || r.DeviceTimeout < 0 || r.StableAfter < 0 || (r.MaxBackoff > 0 && r.InitialBackoff > r.MaxBackoff) {
+	if r := c.Recovery; r.InitialBackoff < 0 || r.MaxBackoff < 0 || r.GiveUpAfter < 0 || r.DeviceTimeout < 0 || r.StableAfter < 0 || r.AuthFailureMinBackoff < 0 || r.AuthFailureMaxBackoff < 0 || (r.MaxBackoff > 0 && r.InitialBackoff > r.MaxBackoff) {
 		return errors.New("recovery: durations must be positive and initial_backoff <= max_backoff")
 	}
 	c.Recovery.ApplyDefaults()
