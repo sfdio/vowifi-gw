@@ -63,3 +63,9 @@ jobs:
         run: |
           docker build --progress=plain -f Dockerfile.pcsc-hd -t local/vocat-pcsc:${VARIANT}-research .
           docker image rm local/vocat-pcsc:${VARIANT}-research
+      - name: Exercise the manual call panel in Chrome on a mocked reader
+        if: steps.location.outputs.us_build == 'true' && matrix.variant == 'duplex'
+        working-directory: vocat-pcsc/duplex-source/web
+        run: |
+          npm ci --no-fund --no-audit
+          node test/duplex-browser.mjs

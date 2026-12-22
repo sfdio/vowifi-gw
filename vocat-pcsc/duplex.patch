@@ -126,19 +126,21 @@ index 19d2368..275eb76 100644
  			writeError(w, http.StatusBadGateway, "vowifi_call_failed", err.Error())
 diff --git a/internal/server/manual_voice_test.go b/internal/server/manual_voice_test.go
 new file mode 100644
-index 0000000..fbf69d3
+index 0000000..09e5dbf
 --- /dev/null
 +++ b/internal/server/manual_voice_test.go
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,72 @@
 +package server
 +
 +import (
++	"context"
 +	"net/http"
 +	"net/http/httptest"
 +	"strings"
 +	"testing"
 +
 +	"vocat/internal/store"
++	"vocat/internal/vowifi"
 +)
 +
 +func TestDuplexManualDialChecks(t *testing.T) {
@@ -168,6 +170,38 @@ index 0000000..fbf69d3
 +		}
 +	}
 +}
++
++type manualTestController struct {
++	VoWiFiController
++	fakeCallController
++	line, number string
++}
++
++func (c *manualTestController) State(id string) (vowifi.State, error) {
++	return vowifi.State{DeviceID: id, IMSReady: true}, nil
++}
++
++func (c *manualTestController) DialCall(_ context.Context, line, number string) (vowifi.Call, error) {
++	c.line, c.number = line, number
++	return vowifi.Call{ID: "voice-1", State: "dialing", Direction: "outgoing"}, nil
++}
++
++func TestDuplexDialUsesSelectedReader(t *testing.T) {
++	t.Setenv("VOCAT_PCSC_MANUAL", "1")
++	c := &manualTestController{}
++	s := &Server{maxRequestBodyBytes: 1024, vowifi: c}
++	config := store.Device{ID: "reader-b", DeviceType: store.DeviceTypeUSBSIMReader}
++	req := httptest.NewRequest(http.MethodPost, "/api/devices/reader-b/calls/dial",
++		strings.NewReader("{\"number\":\"+12025550123\"}"))
++	req.Header.Set("X-VoCat-Manual-Dial", "1")
++	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "fake-session"})
++	out := httptest.NewRecorder()
++	s.handleCallAction(out, req, config, "reader", "dial")
++	if out.Code != http.StatusAccepted || c.line != "reader-b" || c.number != "+12025550123" ||
++		!strings.Contains(out.Body.String(), "voice-1") {
++		t.Fatalf("unexpected route or response: %s %s %d %s", c.line, c.number, out.Code, out.Body.String())
++	}
++}
 diff --git a/internal/server/telegram_bot.go b/internal/server/telegram_bot.go
 index 310dca9..eaa028c 100644
 --- a/internal/server/telegram_bot.go
@@ -183,7 +217,7 @@ index 310dca9..eaa028c 100644
  	if err != nil {
  		return "", err
 diff --git a/internal/vowifi/ims/call_runtime.go b/internal/vowifi/ims/call_runtime.go
-index 54897d8..6d93b66 100644
+index 54897d8..8ec7f3d 100644
 --- a/internal/vowifi/ims/call_runtime.go
 +++ b/internal/vowifi/ims/call_runtime.go
 @@ -26,6 +26,9 @@ const (
@@ -196,7 +230,36 @@ index 54897d8..6d93b66 100644
  	public         vowifi.Call
  	callID         string
  	target         string
-@@ -89,6 +92,7 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
+@@ -62,11 +65,28 @@ func (session *Session) Calls() []vowifi.Call {
+ 	return calls
+ }
+ 
++// The caller holds callMu. Check once before allocating and again
++// when committing a dial in case an incoming call arrived meanwhile.
++func (session *Session) hasLiveVoiceLocked() bool {
++	for _, active := range session.calls {
++		if active.public.EndedAt == nil {
++			return true
++		}
++	}
++	return false
++}
++
+ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Call, error) {
+ 	number = strings.TrimSpace(number)
+ 	if !validCallNumber(number) {
+ 		return vowifi.Call{}, errors.New("ims: invalid dial number")
+ 	}
++	session.callMu.Lock()
++	busy := session.hasLiveVoiceLocked()
++	session.callMu.Unlock()
++	if busy {
++		return vowifi.Call{}, ErrCallState
++	}
+ 	callToken, err := randomHex(18)
+ 	if err != nil {
+ 		return vowifi.Call{}, err
+@@ -89,6 +109,7 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
  	if err != nil {
  		return vowifi.Call{}, err
  	}
@@ -204,7 +267,7 @@ index 54897d8..6d93b66 100644
  	body := media.offerSDP(session.localMediaIP())
  	transportUpper := strings.ToUpper(session.transport)
  	from := "<" + fromIdentity + ">;tag=" + session.fromTag
-@@ -141,9 +145,22 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
+@@ -141,9 +162,20 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
  	call := &imsCall{
  		public: vowifi.Call{ID: callID, Number: number, Direction: "outgoing", State: "dialing", StartedAt: time.Now().UTC()},
  		callID: callID, target: target, inviteTarget: target, from: from, to: to, branch: branch, cseq: cseq, responses: responses,
@@ -214,21 +277,19 @@ index 54897d8..6d93b66 100644
  	session.callMu.Lock()
 +	// Reserve this SIM before sending anything. A second tab can race a
 +	// pending response even if both read an idle call list.
-+	for _, active := range session.calls {
-+		if active.public.EndedAt == nil {
-+			session.callMu.Unlock()
-+			session.transactionsMu.Lock()
-+			delete(session.transactions, key)
-+			session.transactionsMu.Unlock()
-+			_ = media.Close()
-+			return vowifi.Call{}, ErrCallState
-+		}
++	if session.hasLiveVoiceLocked() {
++		session.callMu.Unlock()
++		session.transactionsMu.Lock()
++		delete(session.transactions, key)
++		session.transactionsMu.Unlock()
++		_ = media.Close()
++		return vowifi.Call{}, ErrCallState
 +	}
 +	initial := call.public
  	session.calls[callID] = call
  	session.callMu.Unlock()
  	if session.provider != nil && session.provider.config.Logger != nil {
-@@ -169,7 +186,7 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
+@@ -169,7 +201,7 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
  		return vowifi.Call{}, fmt.Errorf("ims: send SIP INVITE: %w", err)
  	}
  	go session.watchOutgoingCall(call, key)
@@ -237,7 +298,7 @@ index 54897d8..6d93b66 100644
  }
  
  func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) {
-@@ -198,10 +215,13 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey)
+@@ -198,10 +230,13 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey)
  			diagnostic := callResponseDiagnostic(response)
  			session.logCallResponse(response, diagnostic)
  			if response.StatusCode < 200 {
@@ -252,7 +313,7 @@ index 54897d8..6d93b66 100644
  						session.setCallMediaReady(call.callID)
  						session.setCallState(call.callID, "early_media")
  					}
-@@ -214,11 +234,32 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey)
+@@ -214,11 +249,33 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey)
  				continue
  			}
  			if response.StatusCode >= 200 && response.StatusCode < 300 {
@@ -278,6 +339,7 @@ index 54897d8..6d93b66 100644
 +				if !cancelled && mediaErr == nil {
 +					now := time.Now().UTC()
 +					call.public.State, call.public.AnsweredAt = "active", &now
++					call.public.MediaReady, call.public.Codec = call.media.ready(), call.media.Codec()
 +				}
 +				session.callMu.Unlock()
 +				if cancelled || mediaErr != nil {
@@ -289,15 +351,16 @@ index 54897d8..6d93b66 100644
  					go func() {
  						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
  						defer cancel()
-@@ -227,7 +268,6 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey)
+@@ -226,8 +283,6 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey)
+ 					}()
  					return
  				}
- 				session.setCallMediaReady(call.callID)
+-				session.setCallMediaReady(call.callID)
 -				session.setCallState(call.callID, "active")
  				session.startSessionTimer(call, response.value("Session-Expires"))
  			} else {
  				if ackErr := session.sendRejectedInviteACK(call, response); ackErr != nil && session.provider != nil && session.provider.config.Logger != nil {
-@@ -341,9 +381,12 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
+@@ -341,9 +396,12 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
  		session.callMu.Lock()
  		existing := session.calls[callID]
  		session.callMu.Unlock()
@@ -311,7 +374,7 @@ index 54897d8..6d93b66 100644
  		number := identityNumber(request.value("From"))
  		target := headerURI(request.value("Contact"))
  		if target == "" {
-@@ -356,6 +399,7 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
+@@ -356,6 +414,7 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
  			}
  			return true
  		}
@@ -319,7 +382,7 @@ index 54897d8..6d93b66 100644
  		if len(request.Body) > 0 {
  			if err := media.configureRemote(request.Body); err != nil {
  				_ = media.Close()
-@@ -426,12 +470,8 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
+@@ -426,12 +485,8 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
  		session.callMu.Lock()
  		call := session.calls[callID]
  		session.callMu.Unlock()
@@ -334,7 +397,7 @@ index 54897d8..6d93b66 100644
  		}
  		return true
  	case "CANCEL", "BYE":
-@@ -442,10 +482,18 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
+@@ -442,10 +497,20 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
  		if call == nil {
  			return false
  		}
@@ -344,19 +407,21 @@ index 54897d8..6d93b66 100644
 +		session.callMu.Lock()
 +		valid := matchesDialog(request, call)
 +		if request.Method == "CANCEL" {
-+			valid = call.public.Direction == "incoming" && call.public.State == "ringing" &&
-+				call.invite != nil && request.value("From") == call.invite.value("From") &&
-+				strings.Fields(request.value("CSeq")+" -")[0] == strings.Fields(call.invite.value("CSeq")+" -")[0]
-+		}
++			seq, method, err := cseqNumber(request.value("CSeq"))
++			initial, _, parseErr := cseqNumber(call.invite.value("CSeq"))
++			valid = err == nil && method == "CANCEL" && parseErr == nil && seq == initial &&
++				call.public.Direction == "incoming" && call.public.State == "ringing" &&
++				request.value("From") == call.invite.value("From")
+ 		}
 +		session.callMu.Unlock()
 +		if !valid {
 +			return session.sendDialogStatus(request, respond, 481)
- 		}
++		}
 +		session.sendDialogStatus(request, respond, 200)
  		if request.Method == "CANCEL" {
  			if call.invite != nil && call.respond != nil {
  				if terminated, buildErr := buildSIPResponseWithBody(call.invite, 487, session.fromTag, nil); buildErr == nil {
-@@ -602,38 +650,19 @@ func (session *Session) sendPRACK(call *imsCall, response *sipResponse) {
+@@ -602,38 +667,19 @@ func (session *Session) sendPRACK(call *imsCall, response *sipResponse) {
  	}
  }
  
@@ -401,7 +466,7 @@ index 54897d8..6d93b66 100644
  	if call.sessionCancel != nil {
  		call.sessionCancel()
  	}
-@@ -688,17 +717,18 @@ func (session *Session) sendDialogRequest(ctx context.Context, call *imsCall, me
+@@ -688,17 +734,18 @@ func (session *Session) sendDialogRequest(ctx context.Context, call *imsCall, me
  }
  
  func (session *Session) buildDialogRequest(call *imsCall, method string, cseq uint32) []byte {
@@ -424,7 +489,7 @@ index 54897d8..6d93b66 100644
  	}
  	lines := []string{
  		method + " " + target + " SIP/2.0",
-@@ -709,7 +739,7 @@ func (session *Session) buildDialogRequest(call *imsCall, method string, cseq ui
+@@ -709,7 +756,7 @@ func (session *Session) buildDialogRequest(call *imsCall, method string, cseq ui
  	securityHeaders := runtimeSecurityHeaders(session.securityActive, session.securityAgreement.verifyValue)
  	session.mu.Unlock()
  	lines = append(lines, securityHeaders...)
@@ -433,7 +498,7 @@ index 54897d8..6d93b66 100644
  		lines = append(lines, "Route: "+route)
  	}
  	lines = append(lines,
-@@ -727,8 +757,8 @@ func (session *Session) buildDialogRequest(call *imsCall, method string, cseq ui
+@@ -727,8 +774,8 @@ func (session *Session) buildDialogRequest(call *imsCall, method string, cseq ui
  		lines = append(lines, session.dialogContactHeader())
  	}
  	lines = append(lines, "Content-Length: 0", "", "")
@@ -444,7 +509,7 @@ index 54897d8..6d93b66 100644
  	}
  	return []byte(strings.Join(lines, "\r\n"))
  }
-@@ -742,7 +772,7 @@ func (session *Session) localMediaIP() net.IP {
+@@ -742,7 +789,7 @@ func (session *Session) localMediaIP() net.IP {
  }
  
  func buildSIPResponseWithBody(request *sipRequest, status int, tag string, body []byte, extraHeaders ...string) ([]byte, error) {
@@ -453,7 +518,7 @@ index 54897d8..6d93b66 100644
  	reason := reasons[status]
  	if reason == "" {
  		return nil, errors.New("ims: unsupported call response status")
-@@ -878,15 +908,12 @@ func (session *Session) logCallResponse(response *sipResponse, diagnostic string
+@@ -878,15 +925,12 @@ func (session *Session) logCallResponse(response *sipResponse, diagnostic string
  
  func (session *Session) setCallState(id, state string) {
  	session.callMu.Lock()
@@ -470,7 +535,7 @@ index 54897d8..6d93b66 100644
  	}
  	session.callMu.Unlock()
  }
-@@ -902,7 +929,7 @@ func (session *Session) setCallDiagnostic(id string, code int, reason string) {
+@@ -902,7 +946,7 @@ func (session *Session) setCallDiagnostic(id string, code int, reason string) {
  
  func (session *Session) setCallMediaReady(id string) {
  	session.callMu.Lock()
@@ -479,7 +544,7 @@ index 54897d8..6d93b66 100644
  		call.public.MediaReady = call.media.ready()
  		call.public.Codec = call.media.Codec()
  	}
-@@ -928,6 +955,7 @@ func (session *Session) finishCall(id, state string, code int, reason string) {
+@@ -928,6 +972,7 @@ func (session *Session) finishCall(id, state string, code int, reason string) {
  	session.callMu.Lock()
  	if call := session.calls[id]; call != nil {
  		media = call.media
@@ -713,10 +778,10 @@ index 0000000..7dae3fa
 +}
 diff --git a/internal/vowifi/ims/duplex_dialog_test.go b/internal/vowifi/ims/duplex_dialog_test.go
 new file mode 100644
-index 0000000..f52826d
+index 0000000..3220b20
 --- /dev/null
 +++ b/internal/vowifi/ims/duplex_dialog_test.go
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,211 @@
 +package ims
 +
 +import (
@@ -899,8 +964,16 @@ index 0000000..f52826d
 +	}
 +	c.responses <- duplexResponse(200, duplexSDP)
 +	duplexRead(t, peer, "ACK ")
-+	duplexRead(t, peer, "BYE ")
-+	reply("BYE", 2)
++	bye := duplexRead(t, peer, "BYE ")
++	packet, err := parseSIPPacket([]byte(bye))
++	if err != nil || packet.Request == nil {
++		t.Fatalf("invalid BYE %s: %v", bye, err)
++	}
++	seq, method, err := cseqNumber(packet.Request.value("CSeq"))
++	if err != nil || method != "BYE" || seq <= c.cseq || packet.Request.value("Call-ID") != c.callID {
++		t.Fatalf("wrong dialog or CSeq: %s", bye)
++	}
++	reply("BYE", seq)
 +	if v := duplexState(t, s, "ended"); v.MediaReady {
 +		t.Fatal("cancelled call became active")
 +	}
@@ -1613,3 +1686,109 @@ index db5b8cb..56ca52c 100644
                <div className="device-detail-tabs ui-card p-6">
                  <Tabs tabs={tabItems} value={activeTab} onChange={handleTabChange} />
                  <div className="mt-5">
+diff --git a/web/test/duplex-browser.mjs b/web/test/duplex-browser.mjs
+new file mode 100644
+index 0000000..7b870ce
+--- /dev/null
++++ b/web/test/duplex-browser.mjs
+@@ -0,0 +1,83 @@
++// Run only in CI with intercepted HTTP. No network account, microphone or reader.
++import assert from "node:assert/strict";
++import { build } from "vite";
++import { chromium, expect } from "@playwright/test";
++
++const [result] = await build({
++  configFile: false,
++  esbuild: { jsx: "automatic" },
++  build: {
++    lib: { entry: "test/duplex-panel.tsx", name: "PanelTest", formats: ["iife"] },
++    write: false,
++    minify: false,
++  },
++});
++const code = result.output.find(x => x.type === "chunk" && x.isEntry).code;
++const browser = await chromium.launch({ channel: "chrome" });
++try {
++  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
++  page.setDefaultTimeout(8000);
++  const writes = [];
++  const failures = [];
++  let ready = false;
++  let calls = [];
++  page.on("pageerror", e => { failures.push(e.message); console.error(e); });
++  await page.route("**/*", async route => {
++    const req = route.request();
++    const url = new URL(req.url());
++    if (url.hostname !== "panel.test") return route.abort();
++    if (url.pathname === "/") {
++      return route.fulfill({ contentType: "text/html", body: '<html><body><div id="app"></div></body></html>' });
++    }
++    const send = data => route.fulfill({ json: { data } });
++    if (url.pathname === "/api/settings/preferences") return send({ language: "zh" });
++    const path = "/api/devices/reader-b/calls";
++    if (url.pathname === path && req.method() === "GET") {
++      return send({ calls, transport: ready ? "vowifi" : "unavailable" });
++    }
++    if (req.method() !== "POST" || !url.pathname.startsWith(path + "/")) return route.abort();
++    const action = url.pathname.slice(path.length + 1);
++    writes.push([action, req.postDataJSON(), req.headers()["x-vocat-manual-dial"]]);
++    if (action === "dial") {
++      calls = [{ id: "voice-1", started_at: "2026-01-01T00:00:00Z", state: "ringing", direction: "outgoing" }];
++      return send({ call: calls[0] });
++    }
++    if (action === "hangup") calls = [];
++    return send({ accepted: true });
++  });
++  await page.goto("https://panel.test/");
++  await page.addScriptTag({ content: code });
++  await page.locator('html[lang="zh-CN"]').waitFor();
++  const number = page.getByRole("textbox");
++  const dial = page.locator("form button");
++  await number.fill("+1 (202) 555-0123");
++  await expect(dial).toBeDisabled();
++  ready = true;
++  await expect(dial).toBeEnabled();
++  await dial.click();
++  const dialog = page.getByRole("alertdialog");
++  await expect(dialog).toContainText("测试卡 B");
++  await expect(dialog).toContainText("+12025550123");
++  await dialog.getByText("取消", { exact: true }).click();
++  await expect(dialog).toHaveCount(0);
++  assert.equal(writes.length, 0);
++  await dial.click();
++  await dialog.getByText("拨打", { exact: true }).click();
++  await expect(page.getByText("等待对方接听", { exact: true })).toBeVisible();
++  await expect(page.getByText("接听", { exact: true })).toHaveCount(0);
++  assert.deepEqual(writes, [["dial", { number: "+12025550123" }, "1"]]);
++  calls[0] = { ...calls[0], state: "active", media_ready: true, codec: "AMR-WB" };
++  await expect(page.getByText("AMR-WB · HD")).toBeVisible();
++  await expect(page.getByText("连接音频", { exact: true })).toBeEnabled();
++  await page.getByText("挂断", { exact: true }).click();
++  await expect(number).toBeVisible();
++  assert.deepEqual(writes[1], ["hangup", { call_id: "voice-1" }, undefined]);
++  calls = [{ id: "voice-2", started_at: "2026-01-01T00:01:00Z", state: "ringing", direction: "incoming" }];
++  await page.getByText("接听", { exact: true }).click();
++  await expect.poll(() => writes.length).toBe(3);
++  assert.deepEqual(writes[2], ["answer", { call_id: "voice-2" }, undefined]);
++  assert.deepEqual(failures, []);
++  console.log("PC/SC panel passed: IMS offline, cancel, manual call, ringing, HD, hang-up, inbound answer.");
++} finally {
++  await browser.close();
++}
+diff --git a/web/test/duplex-panel.tsx b/web/test/duplex-panel.tsx
+new file mode 100644
+index 0000000..52425af
+--- /dev/null
++++ b/web/test/duplex-panel.tsx
+@@ -0,0 +1,11 @@
++import { createRoot } from "react-dom/client";
++import { LiveVoice } from "../src/components/calls/LiveVoice";
++import { ConfirmHost } from "../src/components/ui/MessageBox";
++import { LanguageProvider } from "../src/lib/i18n";
++
++createRoot(document.getElementById("app")!).render(
++  <LanguageProvider>
++    <ConfirmHost />
++    <LiveVoice device="reader-b" label="测试卡 B" />
++  </LanguageProvider>,
++);
