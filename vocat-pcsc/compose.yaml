@@ -10,7 +10,7 @@ services:
     devices:
       - /dev/net/tun:/dev/net/tun
     ports:
-      - "127.0.0.1:17575:7575"
+      - "127.0.0.1:${VOCAT_UI_PORT:-17575}:7575"
     environment:
       VOCAT_CONTAINER: docker
       VOCAT_MCP_ENABLED: "false"

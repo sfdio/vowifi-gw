@@ -1,0 +1,8 @@
+name: vocat-pcsc-duplex
+services:
+  vocat:
+    image: local/vocat-pcsc:duplex-research
+    build:
+      context: ./duplex-source
+    environment:
+      VOCAT_PCSC_MANUAL: "1"

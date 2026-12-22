@@ -1,0 +1,1615 @@
+diff --git a/Dockerfile.pcsc-hd b/Dockerfile.pcsc-hd
+index bae4a9b..a97ecb5 100644
+--- a/Dockerfile.pcsc-hd
++++ b/Dockerfile.pcsc-hd
+@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
+ COPY --from=builder-hd /out/vocat /opt/vocat/bin/vocat
+ COPY LICENSE NOTICE MODIFICATIONS /usr/share/doc/vocat/
+ COPY LICENSES/ /usr/share/doc/vocat/LICENSES/
+-ENV VOCAT_CONTAINER=docker VOCAT_ADDR=0.0.0.0:7575 VOCAT_DATABASE_PATH=/opt/vocat/data/vocat.db \
++ENV VOCAT_PCSC_MANUAL=1 VOCAT_CONTAINER=docker VOCAT_ADDR=0.0.0.0:7575 VOCAT_DATABASE_PATH=/opt/vocat/data/vocat.db \
+     PCSCLITE_CSOCK_NAME=/run/pcscd/pcscd.comm VOCAT_AMRWB=1 VOCAT_NEKOKO=1
+ # Use the NAS's single pcscd instance. Do not start a second USB driver.
+ ENTRYPOINT ["/opt/vocat/bin/vocat"]
+diff --git a/MODIFICATIONS b/MODIFICATIONS
+new file mode 100644
+index 0000000..15ee73c
+--- /dev/null
++++ b/MODIFICATIONS
+@@ -0,0 +1,24 @@
++Research modifications against MengMengCode/VoCat
++Base commit 90c508432acc45e45a580f4ee7cae89b7e624ec7
++The upstream Vocat Research & Evaluation License and all upstream notices apply.
++This independent modification is not endorsed by or affiliated with VoCat.
++
++- Use this revision's native DialCall and AnswerCall for manual PC/SC calls.
++  Add a 16 kHz audio bridge, explicit dial confirmation, single-call guard
++  and IMS-only handling. No automatic or Telegram dialing in this build.
++- Handle delayed offers on in-dialog INVITE, match the answer in the ACK,
++  retain existing media on negotiation rejection and support hold/resume.
++- Supplement missing ePDG data and preferred AMR-WB mode from the pinned
++  iOS carrier registry. Identity, access policy and authorization checks
++  are unchanged. The separate receive-only build is not modified.
++- Use the dependency updates, retained data fix and AMR packet parser
++  from upstream 2d0633bcaf1fc141148fbc714e8ceb38ef61e214.
++- Add an experimental PC/SC NAS build using the host pcscd socket.
++  sing-box is an optional independent process, not linked into VoCat.
++
++The media adapter is based on original work from sfdio/vowifi-gw,
++commit d9b073617b2a86dcbe079e9184946830584e9738 (MIT).
++VisualOn vo-amrwbenc and OpenCORE AMR-WB are system libraries, Apache-2.0.
++The overlay generator consumes MIT data from iniwex5 via NekokoLPA2's
++mobilecore carrier registry, ef0673a5e3e939d941b8e068cc33636787e9c809.
++See LICENSES/vowifi-gw-MIT.txt and LICENSES/ios-carrier-profiles-MIT.txt.
+diff --git a/internal/server/call_api.go b/internal/server/call_api.go
+index 19d2368..275eb76 100644
+--- a/internal/server/call_api.go
++++ b/internal/server/call_api.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"net/http"
++	"os"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -15,11 +16,33 @@ import (
+ 
+ const maxCallDuration = 10 * time.Minute
+ 
++// The PC/SC image accepts only explicit browser actions. handleAPI has
++// already authenticated the session and validated its CSRF token. Internal
++// scheduler requests never carry this session, so they cannot place a call.
++func manualVoicePanel() bool { return os.Getenv("VOCAT_PCSC_MANUAL") == "1" }
++
++func confirmedVoiceRequest(r *http.Request) bool {
++	cookie, err := r.Cookie(sessionCookieName)
++	_, bearer := bearerToken(r)
++	return !bearer && err == nil && cookie.Value != "" && r.Header.Get("X-VoCat-Manual-Dial") == "1"
++}
++
++func ordinaryNumber(number string) bool {
++	digits := strings.TrimPrefix(number, "+")
++	return len(digits) >= 2 && len(digits) <= 15 && strings.Trim(digits, "0123456789") == ""
++}
++
+ func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, config store.Device, physicalID string) bool {
+ 	if !requireMethod(w, r, http.MethodGet) {
+ 		return true
+ 	}
+ 	transport := s.callTransport(config.ID)
++	if transport != "vowifi" && config.DeviceType == store.DeviceTypeUSBSIMReader {
++		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
++			"device_id": config.ID, "transport": "unavailable", "calls": []vowifi.Call{},
++		}})
++		return true
++	}
+ 	if transport == "vowifi" {
+ 		controller, ok := s.vowifi.(VoWiFiCallController)
+ 		if !ok {
+@@ -83,6 +106,16 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
+ 			writeError(w, http.StatusBadRequest, "invalid_number", "phone number is invalid")
+ 			return true
+ 		}
++		if manualVoicePanel() {
++			if config.DeviceType != store.DeviceTypeUSBSIMReader || !confirmedVoiceRequest(r) {
++				writeError(w, http.StatusForbidden, "manual_dial_required", "confirm dialing in the PC/SC web panel")
++				return true
++			}
++			if !ordinaryNumber(number) || request.DurationSeconds != 0 {
++				writeError(w, http.StatusBadRequest, "invalid_manual_call", "use a phone number without service codes or a timer")
++				return true
++			}
++		}
+ 		duration = time.Duration(request.DurationSeconds) * time.Second
+ 		if duration < 0 || duration > maxCallDuration {
+ 			writeError(w, http.StatusBadRequest, "invalid_duration", "duration_seconds must be 0 (no automatic hang-up) or between 1 and 600")
+@@ -115,6 +148,10 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
+ 	}
+ 
+ 	transport := s.callTransport(config.ID)
++	if transport != "vowifi" && config.DeviceType == store.DeviceTypeUSBSIMReader {
++		writeError(w, http.StatusConflict, "ims_not_ready", "等待 IMS 注册完成")
++		return true
++	}
+ 	if transport == "vowifi" {
+ 		controller, ok := s.vowifi.(VoWiFiCallController)
+ 		if !ok {
+@@ -140,7 +177,7 @@ func (s *Server) handleCallAction(w http.ResponseWriter, r *http.Request, config
+ 		if err != nil {
+ 			s.logger.Warn("VoWiFi call operation failed",
+ 				"category", "call", "event", "call."+action,
+-				"device_id", config.ID, "number", number, "call_id", callID,
++				"device_id", config.ID, "call_id", callID,
+ 				"transport", transport, "raw_error", err,
+ 			)
+ 			writeError(w, http.StatusBadGateway, "vowifi_call_failed", err.Error())
+diff --git a/internal/server/manual_voice_test.go b/internal/server/manual_voice_test.go
+new file mode 100644
+index 0000000..fbf69d3
+--- /dev/null
++++ b/internal/server/manual_voice_test.go
+@@ -0,0 +1,38 @@
++package server
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"vocat/internal/store"
++)
++
++func TestDuplexManualDialChecks(t *testing.T) {
++	t.Setenv("VOCAT_PCSC_MANUAL", "1")
++	s := &Server{maxRequestBodyBytes: 1024}
++	config := store.Device{ID: "pcsc-test", DeviceType: store.DeviceTypeUSBSIMReader}
++	for _, tc := range []struct {
++		body string
++		auth bool
++		want int
++	}{
++		{`{"number":"+12025550123"}`, false, 403},
++		{`{"number":"*123#"}`, true, 400},
++		{`{"number":"+12025550123","duration_seconds":3}`, true, 400},
++		{`{"number":"123;ATH"}`, true, 400},
++		{`{"number":"+12025550123"}`, true, 409},
++	} {
++		req := httptest.NewRequest(http.MethodPost, "/api/devices/pcsc-test/calls/dial", strings.NewReader(tc.body))
++		if tc.auth {
++			req.Header.Set("X-VoCat-Manual-Dial", "1")
++			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "fake-session"})
++		}
++		out := httptest.NewRecorder()
++		s.handleCallAction(out, req, config, "reader", "dial")
++		if out.Code != tc.want {
++			t.Errorf("expected %d got %d %s", tc.want, out.Code, out.Body.String())
++		}
++	}
++}
+diff --git a/internal/server/telegram_bot.go b/internal/server/telegram_bot.go
+index 310dca9..eaa028c 100644
+--- a/internal/server/telegram_bot.go
++++ b/internal/server/telegram_bot.go
+@@ -1441,6 +1441,9 @@ func (bot *telegramBot) executeESIMSwitch(ctx context.Context, action telegramPe
+ }
+ 
+ func (bot *telegramBot) executeTimedCall(ctx context.Context, config telegramRuntimeConfig, action telegramPendingAction) (string, error) {
++	if manualVoicePanel() {
++		return "", errors.New("请在读卡器网页面板确认拨号")
++	}
+ 	stored, entry, physicalID, err := bot.device(action.DeviceID)
+ 	if err != nil {
+ 		return "", err
+diff --git a/internal/vowifi/ims/call_runtime.go b/internal/vowifi/ims/call_runtime.go
+index 54897d8..6d93b66 100644
+--- a/internal/vowifi/ims/call_runtime.go
++++ b/internal/vowifi/ims/call_runtime.go
+@@ -26,6 +26,9 @@ const (
+ )
+ 
+ type imsCall struct {
++	dialog         remoteNegotiation
++	originalTo     string
++	originalRoutes []string
+ 	public         vowifi.Call
+ 	callID         string
+ 	target         string
+@@ -89,6 +92,7 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
+ 	if err != nil {
+ 		return vowifi.Call{}, err
+ 	}
++	media.preferredWB = carrierProfile.PreferredWB
+ 	body := media.offerSDP(session.localMediaIP())
+ 	transportUpper := strings.ToUpper(session.transport)
+ 	from := "<" + fromIdentity + ">;tag=" + session.fromTag
+@@ -141,9 +145,22 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
+ 	call := &imsCall{
+ 		public: vowifi.Call{ID: callID, Number: number, Direction: "outgoing", State: "dialing", StartedAt: time.Now().UTC()},
+ 		callID: callID, target: target, inviteTarget: target, from: from, to: to, branch: branch, cseq: cseq, responses: responses,
+-		routes: routes, media: media, pracked: make(map[string]bool),
++		originalTo: to, originalRoutes: routes, routes: routes, media: media, pracked: make(map[string]bool),
+ 	}
+ 	session.callMu.Lock()
++	// Reserve this SIM before sending anything. A second tab can race a
++	// pending response even if both read an idle call list.
++	for _, active := range session.calls {
++		if active.public.EndedAt == nil {
++			session.callMu.Unlock()
++			session.transactionsMu.Lock()
++			delete(session.transactions, key)
++			session.transactionsMu.Unlock()
++			_ = media.Close()
++			return vowifi.Call{}, ErrCallState
++		}
++	}
++	initial := call.public
+ 	session.calls[callID] = call
+ 	session.callMu.Unlock()
+ 	if session.provider != nil && session.provider.config.Logger != nil {
+@@ -169,7 +186,7 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
+ 		return vowifi.Call{}, fmt.Errorf("ims: send SIP INVITE: %w", err)
+ 	}
+ 	go session.watchOutgoingCall(call, key)
+-	return call.public, nil
++	return initial, nil
+ }
+ 
+ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) {
+@@ -198,10 +215,13 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey)
+ 			diagnostic := callResponseDiagnostic(response)
+ 			session.logCallResponse(response, diagnostic)
+ 			if response.StatusCode < 200 {
++				if session.callWasTerminated(call.callID) {
++					continue
++				}
+ 				session.setCallDiagnostic(call.callID, response.StatusCode, diagnostic)
+ 				session.updateCallDialogFromResponse(call, response)
+ 				if len(response.Body) > 0 {
+-					if mediaErr := call.media.configureRemote(response.Body); mediaErr == nil {
++					if mediaErr := call.media.acceptInitialAnswer(response.Body); mediaErr == nil {
+ 						session.setCallMediaReady(call.callID)
+ 						session.setCallState(call.callID, "early_media")
+ 					}
+@@ -214,11 +234,32 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey)
+ 				continue
+ 			}
+ 			if response.StatusCode >= 200 && response.StatusCode < 300 {
++				session.callMu.Lock()
++				sameEarlyDialog := call.remoteTag != "" && call.remoteTag == headerParameter(response.value("To"), "tag")
++				session.callMu.Unlock()
+ 				session.updateCallDialogFromResponse(call, response)
+-				mediaErr := call.media.configureRemote(response.Body)
+-				_ = session.sendACK(call)
+-				if mediaErr != nil {
+-					session.finishCall(call.callID, "failed", response.StatusCode, mediaErr.Error())
++				// A reliable provisional response can carry the answer. A
++				// bodyless 200 on that same dialog must keep its media.
++				var mediaErr error
++				if len(response.Body) != 0 || !sameEarlyDialog || !call.media.ready() {
++					mediaErr = call.media.acceptInitialAnswer(response.Body)
++				}
++				if ackErr := session.sendACK(call); ackErr != nil {
++					mediaErr = ackErr
++				}
++				session.callMu.Lock()
++				cancelled := call.terminated || call.public.EndedAt != nil
++				if !cancelled && mediaErr == nil {
++					now := time.Now().UTC()
++					call.public.State, call.public.AnsweredAt = "active", &now
++				}
++				session.callMu.Unlock()
++				if cancelled || mediaErr != nil {
++					if cancelled {
++						session.finishCall(call.callID, "ended", 0, "")
++					} else {
++						session.finishCall(call.callID, "failed", response.StatusCode, mediaErr.Error())
++					}
+ 					go func() {
+ 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+ 						defer cancel()
+@@ -227,7 +268,6 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey)
+ 					return
+ 				}
+ 				session.setCallMediaReady(call.callID)
+-				session.setCallState(call.callID, "active")
+ 				session.startSessionTimer(call, response.value("Session-Expires"))
+ 			} else {
+ 				if ackErr := session.sendRejectedInviteACK(call, response); ackErr != nil && session.provider != nil && session.provider.config.Logger != nil {
+@@ -341,9 +381,12 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
+ 		session.callMu.Lock()
+ 		existing := session.calls[callID]
+ 		session.callMu.Unlock()
+-		if existing != nil && existing.public.State == "active" {
++		if existing != nil {
+ 			return session.handleDialogOffer(request, respond, existing)
+ 		}
++		if headerParameter(request.value("To"), "tag") != "" {
++			return session.sendDialogStatus(request, respond, 481)
++		}
+ 		number := identityNumber(request.value("From"))
+ 		target := headerURI(request.value("Contact"))
+ 		if target == "" {
+@@ -356,6 +399,7 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
+ 			}
+ 			return true
+ 		}
++		media.preferredWB = vowifi.ResolveCarrierProfile(session.request.Identity).PreferredWB
+ 		if len(request.Body) > 0 {
+ 			if err := media.configureRemote(request.Body); err != nil {
+ 				_ = media.Close()
+@@ -426,12 +470,8 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
+ 		session.callMu.Lock()
+ 		call := session.calls[callID]
+ 		session.callMu.Unlock()
+-		if call != nil && call.media != nil && !call.media.ready() && len(request.Body) > 0 {
+-			if err := call.media.configureRemote(request.Body); err != nil {
+-				session.finishCall(callID, "failed", 0, err.Error())
+-			} else {
+-				session.setCallMediaReady(callID)
+-			}
++		if call != nil && call.media != nil {
++			session.acceptDialogACK(request, call)
+ 		}
+ 		return true
+ 	case "CANCEL", "BYE":
+@@ -442,10 +482,18 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
+ 		if call == nil {
+ 			return false
+ 		}
+-		response, err := buildSIPResponseWithBody(request, 200, session.fromTag, nil)
+-		if err == nil {
+-			_ = respond(response)
++		session.callMu.Lock()
++		valid := matchesDialog(request, call)
++		if request.Method == "CANCEL" {
++			valid = call.public.Direction == "incoming" && call.public.State == "ringing" &&
++				call.invite != nil && request.value("From") == call.invite.value("From") &&
++				strings.Fields(request.value("CSeq")+" -")[0] == strings.Fields(call.invite.value("CSeq")+" -")[0]
++		}
++		session.callMu.Unlock()
++		if !valid {
++			return session.sendDialogStatus(request, respond, 481)
+ 		}
++		session.sendDialogStatus(request, respond, 200)
+ 		if request.Method == "CANCEL" {
+ 			if call.invite != nil && call.respond != nil {
+ 				if terminated, buildErr := buildSIPResponseWithBody(call.invite, 487, session.fromTag, nil); buildErr == nil {
+@@ -602,38 +650,19 @@ func (session *Session) sendPRACK(call *imsCall, response *sipResponse) {
+ 	}
+ }
+ 
+-func (session *Session) handleDialogOffer(request *sipRequest, respond func([]byte) error, call *imsCall) bool {
+-	var body []byte
+-	if len(request.Body) > 0 {
+-		if err := call.media.configureRemote(request.Body); err != nil {
+-			if response, buildErr := buildSIPResponseWithBody(request, 488, session.fromTag, nil); buildErr == nil {
+-				_ = respond(response)
+-			}
+-			return true
+-		}
+-		body = call.media.answerSDP(session.localMediaIP())
+-		session.setCallMediaReady(call.callID)
+-	}
+-	extraHeaders := []string(nil)
+-	if request.Method == "INVITE" {
+-		extraHeaders = append(extraHeaders, session.dialogContactHeader())
+-	}
+-	response, err := buildSIPResponseWithBody(request, 200, session.fromTag, body, extraHeaders...)
+-	if err == nil {
+-		_ = respond(response)
+-		session.startSessionTimer(call, request.value("Session-Expires"))
+-	}
+-	return true
+-}
+-
+ func (session *Session) startSessionTimer(call *imsCall, header string) {
+ 	value := strings.TrimSpace(strings.Split(header, ";")[0])
+ 	seconds, err := strconv.Atoi(value)
+-	if err != nil || seconds < 90 || seconds > 86400 || call == nil {
++	if err != nil || seconds < 90 || seconds > 86400 || call == nil || session.refreshContext == nil {
+ 		return
+ 	}
+ 	ctx, cancel := context.WithCancel(session.refreshContext)
+ 	session.callMu.Lock()
++	if call.public.EndedAt != nil || call.terminated {
++		session.callMu.Unlock()
++		cancel()
++		return
++	}
+ 	if call.sessionCancel != nil {
+ 		call.sessionCancel()
+ 	}
+@@ -688,17 +717,18 @@ func (session *Session) sendDialogRequest(ctx context.Context, call *imsCall, me
+ }
+ 
+ func (session *Session) buildDialogRequest(call *imsCall, method string, cseq uint32) []byte {
++	session.callMu.Lock()
++	target, to, routes, expires := call.target, call.to, call.routes, call.sessionExpires
++	session.callMu.Unlock()
+ 	branch, _ := randomHex(12)
+ 	if method == "CANCEL" {
+ 		branch = call.branch
+ 	}
+-	target := call.target
+ 	if method == "CANCEL" && call.inviteTarget != "" {
+-		target = call.inviteTarget
++		target, to, routes = call.inviteTarget, call.originalTo, call.originalRoutes
+ 	}
+-	to := call.to
+ 	if to == "" {
+-		to = "<" + call.target + ">"
++		to = "<" + target + ">"
+ 	}
+ 	lines := []string{
+ 		method + " " + target + " SIP/2.0",
+@@ -709,7 +739,7 @@ func (session *Session) buildDialogRequest(call *imsCall, method string, cseq ui
+ 	securityHeaders := runtimeSecurityHeaders(session.securityActive, session.securityAgreement.verifyValue)
+ 	session.mu.Unlock()
+ 	lines = append(lines, securityHeaders...)
+-	for _, route := range call.routes {
++	for _, route := range routes {
+ 		lines = append(lines, "Route: "+route)
+ 	}
+ 	lines = append(lines,
+@@ -727,8 +757,8 @@ func (session *Session) buildDialogRequest(call *imsCall, method string, cseq ui
+ 		lines = append(lines, session.dialogContactHeader())
+ 	}
+ 	lines = append(lines, "Content-Length: 0", "", "")
+-	if method == "UPDATE" && call.sessionExpires > 0 {
+-		lines = append(lines[:len(lines)-3], fmt.Sprintf("Session-Expires: %d;refresher=uac", call.sessionExpires), "Content-Length: 0", "", "")
++	if method == "UPDATE" && expires > 0 {
++		lines = append(lines[:len(lines)-3], fmt.Sprintf("Session-Expires: %d;refresher=uac", expires), "Content-Length: 0", "", "")
+ 	}
+ 	return []byte(strings.Join(lines, "\r\n"))
+ }
+@@ -742,7 +772,7 @@ func (session *Session) localMediaIP() net.IP {
+ }
+ 
+ func buildSIPResponseWithBody(request *sipRequest, status int, tag string, body []byte, extraHeaders ...string) ([]byte, error) {
+-	reasons := map[int]string{180: "Ringing", 200: "OK", 486: "Busy Here", 487: "Request Terminated", 488: "Not Acceptable Here"}
++	reasons := map[int]string{180: "Ringing", 200: "OK", 400: "Bad Request", 481: "Call/Transaction Does Not Exist", 491: "Request Pending", 500: "Server Internal Error", 486: "Busy Here", 487: "Request Terminated", 488: "Not Acceptable Here"}
+ 	reason := reasons[status]
+ 	if reason == "" {
+ 		return nil, errors.New("ims: unsupported call response status")
+@@ -878,15 +908,12 @@ func (session *Session) logCallResponse(response *sipResponse, diagnostic string
+ 
+ func (session *Session) setCallState(id, state string) {
+ 	session.callMu.Lock()
+-	if call := session.calls[id]; call != nil {
++	if call := session.calls[id]; call != nil && !call.terminated && call.public.EndedAt == nil {
+ 		call.public.State = state
+ 		if state == "active" && call.public.AnsweredAt == nil {
+ 			now := time.Now().UTC()
+ 			call.public.AnsweredAt = &now
+ 		}
+-		if state != "ended" && state != "failed" {
+-			call.public.EndedAt = nil
+-		}
+ 	}
+ 	session.callMu.Unlock()
+ }
+@@ -902,7 +929,7 @@ func (session *Session) setCallDiagnostic(id string, code int, reason string) {
+ 
+ func (session *Session) setCallMediaReady(id string) {
+ 	session.callMu.Lock()
+-	if call := session.calls[id]; call != nil && call.media != nil {
++	if call := session.calls[id]; call != nil && call.media != nil && call.public.EndedAt == nil {
+ 		call.public.MediaReady = call.media.ready()
+ 		call.public.Codec = call.media.Codec()
+ 	}
+@@ -928,6 +955,7 @@ func (session *Session) finishCall(id, state string, code int, reason string) {
+ 	session.callMu.Lock()
+ 	if call := session.calls[id]; call != nil {
+ 		media = call.media
++		call.public.MediaReady = false
+ 		call.public.State = state
+ 		if code != 0 {
+ 			call.public.SIPCode = code
+diff --git a/internal/vowifi/ims/duplex_dialog.go b/internal/vowifi/ims/duplex_dialog.go
+new file mode 100644
+index 0000000..7dae3fa
+--- /dev/null
++++ b/internal/vowifi/ims/duplex_dialog.go
+@@ -0,0 +1,218 @@
++package ims
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"sync"
++	"time"
++)
++
++// A remote transaction is independent of our own outgoing INVITE CSeq.
++// Serialize re-INVITE and ACK without holding the session registry lock
++// across an SDP parse, a socket write or a codec initialization.
++type remoteNegotiation struct {
++	mu       sync.Mutex
++	method   string
++	seq      uint32
++	response []byte
++	pending  chan struct{}
++	delayed  bool
++}
++
++// The formats and dynamic payload numbers must match our initial offer.
++// In-dialog remote offers are free to propose a different payload number.
++func (media *rtpMedia) acceptInitialAnswer(body []byte) error {
++	d, err := media.prepareManual(body)
++	if err != nil {
++		return err
++	}
++	switch {
++	case d.payload == 0 && d.format.codec == "PCMU":
++	case d.payload == 8 && d.format.codec == "PCMA":
++	case d.payload == 104 && d.format.codec == "AMR-WB" && d.format.octetAligned:
++	case d.payload == 105 && d.format.codec == "AMR-WB" && !d.format.octetAligned:
++	default:
++		return errors.New("ims: answer selected an unoffered payload or layout")
++	}
++	media.commitManual(d)
++	return nil
++}
++
++// Read with session.callMu held. The remote party's From is our To on
++// *both* originating and terminating dialogs.
++func matchesDialog(r *sipRequest, call *imsCall) bool {
++	local, peer := headerParameter(call.from, "tag"), headerParameter(call.to, "tag")
++	return local != "" && peer != "" && strings.TrimSpace(r.value("Call-ID")) == call.callID &&
++		headerParameter(r.value("To"), "tag") == local && headerParameter(r.value("From"), "tag") == peer
++}
++
++func (session *Session) sendDialogStatus(r *sipRequest, reply func([]byte) error, code int) bool {
++	if data, err := buildSIPResponseWithBody(r, code, session.fromTag, nil); err == nil {
++		_ = reply(data)
++	}
++	return true
++}
++
++func (session *Session) handleDialogOffer(r *sipRequest, reply func([]byte) error, call *imsCall) bool {
++	d := &call.dialog
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	session.callMu.Lock()
++	valid := matchesDialog(r, call) && !call.terminated && call.public.EndedAt == nil
++	state := call.public.State
++	initial := call.invite
++	session.callMu.Unlock()
++	seq, method, err := cseqNumber(r.value("CSeq"))
++	if err != nil || method != r.Method {
++		return session.sendDialogStatus(r, reply, 400)
++	}
++	if initial != nil && method == "INVITE" && initial.value("CSeq") == r.value("CSeq") &&
++		initial.value("From") == r.value("From") && initial.value("To") == r.value("To") && state == "ringing" {
++		return session.sendDialogStatus(r, reply, 180)
++	}
++	if !valid || call.media == nil {
++		return session.sendDialogStatus(r, reply, 481)
++	}
++	if method == d.method && seq == d.seq {
++		_ = reply(d.response)
++		return true
++	}
++	if d.pending != nil || (method == "INVITE" && state != "active") {
++		return session.sendDialogStatus(r, reply, 491)
++	}
++	if d.method != "" && seq <= d.seq {
++		return session.sendDialogStatus(r, reply, 500)
++	}
++	var headers []string
++	if method == "INVITE" {
++		headers = append(headers, session.dialogContactHeader())
++	}
++	var answer []byte
++	var desc manualDescription
++	delayed := method == "INVITE" && len(r.Body) == 0
++	if delayed {
++		answer = call.media.answerSDP(session.localMediaIP())
++	} else if len(r.Body) != 0 {
++		desc, err = call.media.prepareManual(r.Body)
++		if err != nil {
++			return session.sendDialogStatus(r, reply, 488)
++		}
++		answer = call.media.describe(session.localMediaIP(), desc.format, desc.payload, desc.direction)
++	}
++	response, err := buildSIPResponseWithBody(r, 200, session.fromTag, answer, headers...)
++	if err != nil || reply(response) != nil {
++		return true
++	}
++	d.seq, d.method, d.response, d.delayed = seq, method, response, delayed
++	if desc.remote != nil {
++		call.media.commitManual(desc)
++		session.setCallMediaReady(call.callID)
++	}
++	if contact := headerURI(r.value("Contact")); contact != "" {
++		session.callMu.Lock()
++		call.target = contact
++		session.callMu.Unlock()
++	}
++	if method == "INVITE" {
++		d.pending = make(chan struct{})
++		go session.watchDialogACK(call, d.pending, response, reply)
++	}
++	session.startSessionTimer(call, r.value("Session-Expires"))
++	return true
++}
++
++func (session *Session) acceptDialogACK(r *sipRequest, call *imsCall) {
++	d := &call.dialog
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	session.callMu.Lock()
++	valid := matchesDialog(r, call) && !call.terminated && call.public.State == "active"
++	session.callMu.Unlock()
++	seq, method, err := cseqNumber(r.value("CSeq"))
++	if !valid || err != nil || method != "ACK" {
++		return
++	}
++	if d.pending == nil {
++		if call.invite == nil || call.media.ready() {
++			return
++		}
++		want, _, parseErr := cseqNumber(call.invite.value("CSeq"))
++		if parseErr != nil || want != seq {
++			return
++		}
++		if err := call.media.acceptInitialAnswer(r.Body); err != nil {
++			session.failDialog(call, "invalid answer in initial ACK")
++			return
++		}
++	} else {
++		if seq != d.seq {
++			return
++		}
++		close(d.pending)
++		d.pending = nil
++		if !d.delayed {
++			return
++		}
++		media := call.media
++		media.mu.RLock()
++		format, payload, direction := media.format, media.payloadType, media.direction
++		media.mu.RUnlock()
++		desc, err := media.prepareManual(r.Body)
++		if err != nil || desc.payload != payload || desc.format.codec != format.codec ||
++			desc.format.octetAligned != format.octetAligned || (format.modeSet != "" && format.modeSet != desc.format.modeSet) ||
++			(direction != "sendrecv" && desc.direction != direction && desc.direction != "inactive") {
++			session.failDialog(call, "invalid answer in re-INVITE ACK")
++			return
++		}
++		media.commitManual(desc)
++	}
++	session.setCallMediaReady(call.callID)
++}
++
++func (session *Session) failDialog(call *imsCall, reason string) {
++	session.finishCall(call.callID, "failed", 0, reason)
++	if session.conn != nil {
++		go func() {
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			_ = session.sendDialogRequest(ctx, call, "BYE")
++		}()
++	}
++}
++
++func (session *Session) watchDialogACK(call *imsCall, done chan struct{}, response []byte, reply func([]byte) error) {
++	deadline := time.NewTimer(32 * time.Second)
++	defer deadline.Stop()
++	delay := 500 * time.Millisecond
++	retry := time.NewTimer(delay)
++	defer retry.Stop()
++	for {
++		select {
++		case <-done:
++			return
++		case <-call.media.closed:
++			return
++		case <-deadline.C:
++			d := &call.dialog
++			d.mu.Lock()
++			if d.pending == done {
++				d.pending = nil
++				session.failDialog(call, "missing re-INVITE ACK")
++			}
++			d.mu.Unlock()
++			return
++		case <-retry.C:
++			select {
++			case <-done:
++				return
++			case <-call.media.closed:
++				return
++			default:
++				_ = reply(response)
++			}
++			delay = min(delay*2, 4*time.Second)
++			retry.Reset(delay)
++		}
++	}
++}
+diff --git a/internal/vowifi/ims/duplex_dialog_test.go b/internal/vowifi/ims/duplex_dialog_test.go
+new file mode 100644
+index 0000000..f52826d
+--- /dev/null
++++ b/internal/vowifi/ims/duplex_dialog_test.go
+@@ -0,0 +1,203 @@
++package ims
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"strings"
++	"testing"
++	"time"
++
++	"vocat/internal/vowifi"
++)
++
++func newDuplexCall(t *testing.T) (*Session, *imsCall, net.Conn) {
++	t.Helper()
++	t.Setenv("VOCAT_AMRWB", "1")
++	conn, peer := net.Pipe()
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(func() {
++		cancel()
++		_ = conn.Close()
++		_ = peer.Close()
++	})
++	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
++	_ = peer.SetDeadline(time.Now().Add(4 * time.Second))
++	s := &Session{
++		provider: &Provider{config: Config{UserAgent: "VoCat Test", TransactionTimeout: 2 * time.Second}},
++		request: vowifi.IMSRequest{Identity: vowifi.SIMIdentity{HomeMCC: "001", HomeMNC: "01"}},
++		identity: identitySet{domain: "ims.test", public: "sip:user@ims.test", user: "user"},
++		endpoint: pcscfEndpoint{host: "pcscf.test", port: 5060}, transport: "tcp", conn: conn,
++		fromTag: "local", cseq: 1, refreshContext: ctx,
++		transactions: make(map[sipTransactionKey]chan *sipResponse), calls: make(map[string]*imsCall),
++	}
++	wire := make(chan string, 1)
++	go func() {
++		b := make([]byte, 8192)
++		n, _ := peer.Read(b)
++		wire <- string(b[:n])
++	}()
++	first, err := s.DialCall(ctx, "+12025550123")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { s.finishCall(first.ID, "ended", 0, "") })
++	invite := <-wire
++	if !strings.HasPrefix(invite, "INVITE ") || !strings.Contains(invite, "a=rtpmap:8 PCMA/8000") ||
++		strings.Contains(invite, "a=rtpmap:104 AMR-WB/16000") != AMRWBAvailable() {
++		t.Fatal(invite)
++	}
++	if _, err = s.DialCall(ctx, "+12025550124"); !errors.Is(err, ErrCallState) || len(s.Calls()) != 1 {
++		t.Fatalf("duplicate dial: %v", err)
++	}
++	s.callMu.Lock()
++	c := s.calls[first.ID]
++	s.callMu.Unlock()
++	return s, c, peer
++}
++
++func duplexResponse(code int, body string) *sipResponse {
++	return &sipResponse{StatusCode: code, Body: []byte(body), Headers: map[string][]string{
++		"to": {"<sip:peer@ims.test>;tag=remote"}, "contact": {"<sip:peer@ims.test>"},
++	}}
++}
++
++func duplexRead(t *testing.T, peer net.Conn, prefix string) string {
++	t.Helper()
++	b := make([]byte, 8192)
++	n, err := peer.Read(b)
++	if err != nil || !strings.HasPrefix(string(b[:n]), prefix) {
++		t.Fatalf("want %s, got %q (%v)", prefix, b[:n], err)
++	}
++	return string(b[:n])
++}
++
++func duplexState(t *testing.T, s *Session, state string) vowifi.Call {
++	t.Helper()
++	end := time.Now().Add(2 * time.Second)
++	for time.Now().Before(end) {
++		if calls := s.Calls(); len(calls) == 1 && calls[0].State == state {
++			return calls[0]
++		}
++		time.Sleep(time.Millisecond)
++	}
++	t.Fatalf("expected %s, got %+v", state, s.Calls())
++	return vowifi.Call{}
++}
++
++const duplexSDP = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 48101 RTP/AVP 8\r\na=sendrecv\r\n"
++
++func TestDuplexEarlyMediaAndReinvite(t *testing.T) {
++	s, c, peer := newDuplexCall(t)
++	sdp, codec := duplexSDP, "PCMA"
++	if AMRWBAvailable() {
++		sdp = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 48101 RTP/AVP 104\r\na=rtpmap:104 AMR-WB/16000\r\na=fmtp:104 octet-align=1\r\n"
++		codec = "AMR-WB"
++	}
++	c.responses <- duplexResponse(183, sdp)
++	duplexState(t, s, "early_media")
++	c.responses <- duplexResponse(200, "")
++	duplexRead(t, peer, "ACK ")
++	if v := duplexState(t, s, "active"); !v.MediaReady || v.Codec != codec {
++		t.Fatalf("lost early SDP: %+v", v)
++	}
++	responses := make(chan string, 16)
++	deliver := func(method string, seq int, tag, body string) string {
++		t.Helper()
++		r := &sipRequest{Method: method, Body: []byte(body), Headers: map[string][]string{
++			"from": {"<sip:peer@ims.test>;tag=" + tag}, "to": {"<sip:user@ims.test>;tag=local"},
++			"call-id": {c.callID}, "via": {"SIP/2.0/TCP host.test;branch=z9hG4bK-test"},
++			"cseq": {fmt.Sprintf("%d %s", seq, method)},
++		}}
++		if !s.handleCallRequest(r, func(data []byte) error { responses <- string(data); return nil }) {
++			t.Fatal("unhandled dialog request")
++		}
++		if method == "ACK" {
++			return ""
++		}
++		select {
++		case data := <-responses:
++			return data
++		case <-time.After(time.Second):
++			t.Fatal("missing response")
++			return ""
++		}
++	}
++	if got := deliver("INVITE", 1, "other", ""); !strings.HasPrefix(got, "SIP/2.0 481") {
++		t.Fatal(got)
++	}
++	if got := deliver("INVITE", 1, "remote", strings.Replace(duplexSDP, "sendrecv", "sendonly", 1)); !strings.Contains(got, "a=recvonly") {
++		t.Fatal(got)
++	}
++	deliver("ACK", 1, "remote", "")
++	if got := deliver("INVITE", 2, "remote", duplexSDP); !strings.Contains(got, "a=sendrecv") {
++		t.Fatal(got)
++	}
++	deliver("ACK", 2, "remote", "")
++	offer := deliver("INVITE", 3, "remote", "")
++	if !strings.Contains(offer, "PCMA/8000") || deliver("INVITE", 3, "remote", "") != offer {
++		t.Fatal("retransmission changed the offer")
++	}
++	deliver("ACK", 2, "remote", duplexSDP)
++	if got := deliver("INVITE", 4, "remote", duplexSDP); !strings.HasPrefix(got, "SIP/2.0 491") {
++		t.Fatal(got)
++	}
++	deliver("ACK", 3, "remote", strings.Replace(duplexSDP, "48101", "48102", 1))
++	if got := deliver("INVITE", 5, "remote", "bad"); !strings.HasPrefix(got, "SIP/2.0 488") {
++		t.Fatal(got)
++	}
++	c.media.mu.RLock()
++	defer c.media.mu.RUnlock()
++	if c.media.remote.Port != 48102 || c.media.direction != "sendrecv" || c.media.codec != "PCMA" {
++		t.Fatal("failed negotiation changed the live stream")
++	}
++}
++
++func TestDuplexLateSuccessAfterCancel(t *testing.T) {
++	s, c, peer := newDuplexCall(t)
++	c.responses <- duplexResponse(180, "")
++	duplexState(t, s, "ringing")
++	reply := func(method string, n uint32) {
++		t.Helper()
++		s.transactionsMu.Lock()
++		ch := s.transactions[sipTransactionKey{callID: c.callID, method: method, cseq: n}]
++		s.transactionsMu.Unlock()
++		if ch == nil {
++			t.Fatal("missing transaction", method)
++		}
++		ch <- duplexResponse(200, "")
++	}
++	done := make(chan error, 1)
++	go func() { done <- s.HangupCall(context.Background(), c.callID) }()
++	wire := duplexRead(t, peer, "CANCEL ")
++	if !strings.Contains(wire, "To: "+c.originalTo+"\r\n") || strings.Contains(wire, ";tag=remote") {
++		t.Fatal(wire)
++	}
++	reply("CANCEL", 1)
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++	c.responses <- duplexResponse(200, duplexSDP)
++	duplexRead(t, peer, "ACK ")
++	duplexRead(t, peer, "BYE ")
++	reply("BYE", 2)
++	if v := duplexState(t, s, "ended"); v.MediaReady {
++		t.Fatal("cancelled call became active")
++	}
++}
++
++func TestDuplexRejectUnexpectedAnswerPayload(t *testing.T) {
++	m, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer m.Close()
++	if err := m.acceptInitialAnswer([]byte(duplexSDP)); err != nil {
++		t.Fatal(err)
++	}
++	invalid := "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 40000 RTP/AVP 110\r\na=rtpmap:110 PCMU/8000\r\n"
++	if m.acceptInitialAnswer([]byte(invalid)) == nil || m.Codec() != "PCMA" {
++		t.Fatal("unexpected answer replaced PCMA")
++	}
++}
+diff --git a/internal/vowifi/ims/rtp_media.go b/internal/vowifi/ims/rtp_media.go
+index 076a0b3..04e3bc7 100644
+--- a/internal/vowifi/ims/rtp_media.go
++++ b/internal/vowifi/ims/rtp_media.go
+@@ -11,6 +11,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ )
+ 
+@@ -26,14 +27,22 @@ type rtpMedia struct {
+ 	remote      *net.UDPAddr
+ 	codec       string
+ 	payloadType byte
++	format      voiceFormat
++	direction   string
++	wb          *amrWBCodec
++	modes       wbFormat
++	preferredWB *int
++	origin      int64
++	version     atomic.Int64
+ 
+ 	writeMu   sync.Mutex
+ 	pending   []int16
++	inputWide bool
+ 	sequence  uint16
+ 	timestamp uint32
+ 	ssrc      uint32
+ 
+-	downlink chan []int16
++	downlink chan pcmBlock
+ 	closed   chan struct{}
+ 	close    sync.Once
+ }
+@@ -52,7 +61,7 @@ func newRTPMedia(local net.IP) (*rtpMedia, error) {
+ 	media := &rtpMedia{
+ 		conn: connection, sequence: binary.BigEndian.Uint16(seed[:2]),
+ 		timestamp: binary.BigEndian.Uint32(seed[2:6]), ssrc: binary.BigEndian.Uint32(seed[6:]),
+-		downlink: make(chan []int16, 64), closed: make(chan struct{}),
++		origin: time.Now().UnixNano(), downlink: make(chan pcmBlock, 8), closed: make(chan struct{}),
+ 	}
+ 	go media.receive()
+ 	return media, nil
+@@ -71,32 +80,47 @@ func (media *rtpMedia) ready() bool {
+ }
+ 
+ func (media *rtpMedia) offerSDP(local net.IP) []byte {
+-	return media.buildSDP(local, "8 0 104 102 100", []string{
++	if widebandEnabled() {
++		return media.buildSDP(local, "104 105 8 0", []string{
++			"a=rtpmap:104 AMR-WB/16000", "a=fmtp:104 octet-align=1;max-red=0",
++			"a=rtpmap:105 AMR-WB/16000", "a=fmtp:105 octet-align=0;max-red=0",
++			"a=rtpmap:8 PCMA/8000", "a=rtpmap:0 PCMU/8000", "a=maxptime:20",
++		})
++	}
++	return media.buildSDP(local, "8 0", []string{
+ 		"a=rtpmap:8 PCMA/8000",
+ 		"a=rtpmap:0 PCMU/8000",
+-		"a=rtpmap:104 AMR-WB/16000",
+-		"a=fmtp:104 mode-change-capability=2;max-red=220",
+-		"a=rtpmap:102 AMR/8000",
+-		"a=fmtp:102 mode-change-capability=2;max-red=220",
+-		"a=rtpmap:100 telephone-event/8000",
+-		"a=fmtp:100 0-15",
+ 	})
+ }
+ 
+ func (media *rtpMedia) answerSDP(local net.IP) []byte {
+ 	media.mu.RLock()
+-	codec, payload := media.codec, media.payloadType
++	format, payload, direction := media.format, media.payloadType, media.direction
++	format.codec = media.codec
+ 	media.mu.RUnlock()
+-	if codec == "" {
++	if format.codec == "" {
+ 		return media.offerSDP(local)
+ 	}
+-	rate := 8000
+-	if codec == "AMR-WB" {
+-		rate = 16000
++	return media.describe(local, format, payload, direction)
++}
++
++func (media *rtpMedia) describe(local net.IP, format voiceFormat, payload byte, direction string) []byte {
++	attributes := []string{fmt.Sprintf("a=rtpmap:%d %s/8000", payload, format.codec)}
++	if format.codec == "AMR-WB" {
++		params := "octet-align=0;max-red=0"
++		if format.octetAligned {
++			params = "octet-align=1;max-red=0"
++		}
++		if format.modeSet != "" {
++			params += ";mode-set=" + format.modeSet
++		}
++		attributes = []string{fmt.Sprintf("a=rtpmap:%d AMR-WB/16000", payload), fmt.Sprintf("a=fmtp:%d %s", payload, params), "a=maxptime:20"}
++	}
++	sdp := media.buildSDP(local, strconv.Itoa(int(payload)), attributes)
++	if direction != "" && direction != "sendrecv" {
++		sdp = []byte(strings.Replace(string(sdp), "a=sendrecv\r\n", "a="+direction+"\r\n", 1))
+ 	}
+-	return media.buildSDP(local, strconv.Itoa(int(payload)), []string{
+-		fmt.Sprintf("a=rtpmap:%d %s/%d", payload, codec, rate),
+-	})
++	return sdp
+ }
+ 
+ func (media *rtpMedia) buildSDP(local net.IP, formats string, attributes []string) []byte {
+@@ -113,79 +137,20 @@ func (media *rtpMedia) buildSDP(local net.IP, formats string, attributes []strin
+ 		family = "IP6"
+ 	}
+ 	port := media.conn.LocalAddr().(*net.UDPAddr).Port
+-	sessionID := time.Now().UnixNano()
++	sessionID := media.origin
+ 	lines := []string{
+ 		"v=0",
+-		fmt.Sprintf("o=- %d %d IN %s %s", sessionID, sessionID, family, local.String()),
++		fmt.Sprintf("o=- %d %d IN %s %s", sessionID, media.version.Add(1), family, local.String()),
+ 		"s=VoCat",
+ 		fmt.Sprintf("c=IN %s %s", family, local.String()),
+ 		"t=0 0",
+ 		fmt.Sprintf("m=audio %d RTP/AVP %s", port, formats),
+ 	}
+-	if attributes == nil {
+-		lines = append(lines,
+-			"a=rtpmap:8 PCMA/8000",
+-			"a=rtpmap:0 PCMU/8000",
+-			"a=rtpmap:104 AMR-WB/16000",
+-			"a=fmtp:104 mode-change-capability=2;max-red=220",
+-			"a=rtpmap:102 AMR/8000",
+-			"a=fmtp:102 mode-change-capability=2;max-red=220",
+-			"a=rtpmap:100 telephone-event/8000",
+-			"a=fmtp:100 0-15",
+-		)
+-	} else {
+-		lines = append(lines, attributes...)
+-	}
++	lines = append(lines, attributes...)
+ 	lines = append(lines, "a=ptime:20", "a=sendrecv", "")
+ 	return []byte(strings.Join(lines, "\r\n"))
+ }
+ 
+-func (media *rtpMedia) configureRemote(body []byte) error {
+-	address, port, formats, mappings, err := parseAudioSDP(body)
+-	if err != nil {
+-		return err
+-	}
+-	var codec string
+-	var payload byte
+-	for _, value := range formats {
+-		parsed, parseErr := strconv.Atoi(value)
+-		if parseErr != nil || parsed < 0 || parsed > 127 {
+-			continue
+-		}
+-		name := strings.ToUpper(mappings[parsed])
+-		if name == "" {
+-			switch parsed {
+-			case 0:
+-				name = "PCMU"
+-			case 8:
+-				name = "PCMA"
+-			case 100:
+-				continue
+-			default:
+-				name = fmt.Sprintf("PAYLOAD-%d", parsed)
+-			}
+-		}
+-		if name != "TELEPHONE-EVENT" {
+-			codec, payload = name, byte(parsed)
+-			break
+-		}
+-	}
+-	if codec == "" && len(formats) > 0 {
+-		if parsed, parseErr := strconv.Atoi(formats[0]); parseErr == nil && parsed >= 0 && parsed <= 127 {
+-			codec, payload = fmt.Sprintf("PAYLOAD-%d", parsed), byte(parsed)
+-		}
+-	}
+-	if codec == "" {
+-		return errors.New("ims: remote SDP has no usable audio format")
+-	}
+-	media.mu.Lock()
+-	media.remote = &net.UDPAddr{IP: address, Port: port}
+-	media.codec = codec
+-	media.payloadType = payload
+-	media.mu.Unlock()
+-	return nil
+-}
+-
+ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
+ 	var sessionIP, mediaIP net.IP
+ 	var port int
+@@ -197,7 +162,7 @@ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
+ 		switch {
+ 		case strings.HasPrefix(line, "m="):
+ 			fields := strings.Fields(strings.TrimPrefix(line, "m="))
+-			inAudio = len(fields) >= 4 && strings.EqualFold(fields[0], "audio") && strings.HasPrefix(strings.ToUpper(fields[2]), "RTP/AVP")
++			inAudio = len(fields) >= 4 && strings.EqualFold(fields[0], "audio") && strings.EqualFold(fields[2], "RTP/AVP")
+ 			if inAudio {
+ 				port, _ = strconv.Atoi(strings.Split(fields[1], "/")[0])
+ 				formats = append([]string(nil), fields[3:]...)
+@@ -213,11 +178,11 @@ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
+ 				}
+ 			}
+ 		case inAudio && strings.HasPrefix(strings.ToLower(line), "a=rtpmap:"):
+-			fields := strings.Fields(strings.TrimPrefix(line, "a=rtpmap:"))
++			fields := strings.Fields(line[len("a=rtpmap:"):])
+ 			if len(fields) == 2 {
+ 				pt, parseErr := strconv.Atoi(fields[0])
+ 				if parseErr == nil {
+-					mappings[pt] = strings.Split(fields[1], "/")[0]
++					mappings[pt] = fields[1]
+ 				}
+ 			}
+ 		}
+@@ -232,50 +197,84 @@ func parseAudioSDP(body []byte) (net.IP, int, []string, map[int]string, error) {
+ }
+ 
+ func (media *rtpMedia) ReadPCM(ctx context.Context) ([]int16, error) {
++	return media.ReadPCMRate(ctx, false)
++}
++
++func (media *rtpMedia) ReadPCMRate(ctx context.Context, wide bool) ([]int16, error) {
+ 	select {
+ 	case <-ctx.Done():
+ 		return nil, ctx.Err()
+ 	case <-media.closed:
+ 		return nil, io.EOF
+-	case samples := <-media.downlink:
+-		return samples, nil
++	case frame := <-media.downlink:
++		return convertRate(frame.samples, frame.wide, wide), nil
+ 	}
+ }
+ 
+ func (media *rtpMedia) WritePCM(samples []int16) error {
++	return media.WritePCMRate(samples, false)
++}
++
++func (media *rtpMedia) WritePCMRate(samples []int16, wide bool) error {
++	media.writeMu.Lock()
++	defer media.writeMu.Unlock()
+ 	media.mu.RLock()
+-	var remote *net.UDPAddr
+-	if media.remote != nil {
+-		copy := *media.remote
+-		remote = &copy
++	if media.remote == nil {
++		media.mu.RUnlock()
++		return errors.New("ims: no writable RTP stream")
+ 	}
+-	codec, payload := media.codec, media.payloadType
++	dir, remote := media.direction, *media.remote
++	codec, payload, wb, aligned := media.codec, media.payloadType, media.wb, media.format.octetAligned
+ 	media.mu.RUnlock()
+-	if remote == nil || codec == "" {
+-		return errors.New("ims: RTP media is not negotiated")
++	if dir == "inactive" || dir == "recvonly" || remote.IP.IsUnspecified() {
++		media.pending = nil
++		return nil
++	}
++	if media.inputWide != wide {
++		media.pending, media.inputWide = nil, wide
++	}
++	inputSize := rtpPacketSamples
++	if wide {
++		inputSize *= 2
+ 	}
+-	media.writeMu.Lock()
+-	defer media.writeMu.Unlock()
+ 	media.pending = append(media.pending, samples...)
+-	for len(media.pending) >= rtpPacketSamples {
+-		packet := make([]byte, 12+rtpPacketSamples)
++	for len(media.pending) >= inputSize {
++		pcm := convertRate(media.pending[:inputSize], wide, codec == "AMR-WB")
++		media.pending = media.pending[inputSize:]
++		var data []byte
++		if codec == "AMR-WB" {
++			if wb == nil {
++				return errWBUnavailable
++			}
++			media.mu.Lock()
++			mode := media.modes.nextMode()
++			media.mu.Unlock()
++			var err error
++			data, err = wb.encode(pcm, mode, aligned)
++			if err != nil {
++				return err
++			}
++		} else {
++			data = make([]byte, len(pcm))
++			for i, sample := range pcm {
++				if codec == "PCMA" {
++					data[i] = linearToALaw(sample)
++				} else {
++					data[i] = linearToMuLaw(sample)
++				}
++			}
++		}
++		packet := make([]byte, 12+len(data))
+ 		packet[0], packet[1] = 0x80, payload
+ 		binary.BigEndian.PutUint16(packet[2:4], media.sequence)
+ 		binary.BigEndian.PutUint32(packet[4:8], media.timestamp)
+ 		binary.BigEndian.PutUint32(packet[8:12], media.ssrc)
+-		for index, sample := range media.pending[:rtpPacketSamples] {
+-			if codec == "PCMA" {
+-				packet[12+index] = linearToALaw(sample)
+-			} else {
+-				packet[12+index] = linearToMuLaw(sample)
+-			}
+-		}
+-		if _, err := media.conn.WriteToUDP(packet, remote); err != nil {
++		copy(packet[12:], data)
++		if _, err := media.conn.WriteToUDP(packet, &remote); err != nil {
+ 			return fmt.Errorf("ims: send RTP: %w", err)
+ 		}
+-		media.pending = media.pending[rtpPacketSamples:]
+ 		media.sequence++
+-		media.timestamp += rtpPacketSamples
++		media.timestamp += uint32(len(pcm))
+ 	}
+ 	return nil
+ }
+@@ -287,45 +286,99 @@ func (media *rtpMedia) receive() {
+ 		if err != nil {
+ 			return
+ 		}
+-		media.mu.Lock()
+-		remote, codec, payload := media.remote, media.codec, media.payloadType
+-		if remote != nil && remote.IP.Equal(source.IP) && remote.Port != source.Port {
+-			remote.Port = source.Port // symmetric RTP/NAT port learning
++		media.receivePacket(source, packet[:count])
++	}
++}
++
++func (media *rtpMedia) receivePacket(source *net.UDPAddr, packet []byte) bool {
++	select {
++	case <-media.closed:
++		return false
++	default:
++	}
++	count := len(packet)
++	media.mu.Lock()
++	remote, codec, payload, format := media.remote, media.codec, media.payloadType, media.format
++	wb, direction := media.wb, media.direction
++	media.mu.Unlock()
++	if direction == "inactive" || direction == "sendonly" {
++		return false
++	}
++	if remote == nil || source == nil || source.Port < 1 || source.IP.IsUnspecified() || source.IP.IsMulticast() ||
++		!remote.IP.Equal(source.IP) {
++		return false
++	}
++	if count < 12 || count > 2048 || packet[0]>>6 != 2 || packet[1]&0x7f != payload {
++		return false
++	}
++	header := 12 + int(packet[0]&0x0f)*4
++	if packet[0]&0x10 != 0 {
++		if count < header+4 {
++			return false
+ 		}
+-		media.mu.Unlock()
+-		if remote == nil || !remote.IP.Equal(source.IP) || count < 12 || packet[0]>>6 != 2 || packet[1]&0x7f != payload {
+-			continue
++		header += 4 + int(binary.BigEndian.Uint16(packet[header+2:header+4]))*4
++	}
++	end := count
++	if packet[0]&0x20 != 0 {
++		padding := int(packet[count-1])
++		if padding == 0 {
++			return false
+ 		}
+-		header := 12 + int(packet[0]&0x0f)*4
+-		if packet[0]&0x10 != 0 {
+-			if count < header+4 {
+-				continue
+-			}
+-			header += 4 + int(binary.BigEndian.Uint16(packet[header+2:header+4]))*4
++		end -= padding
++	}
++	if header >= end {
++		return false
++	}
++	if codec == "AMR-WB" && wb != nil {
++		samples, err := wb.decode(packet[header:end], format.octetAligned)
++		if err != nil {
++			return false
+ 		}
+-		if header >= count {
+-			continue
++		media.mu.Lock()
++		if media.remote != remote {
++			media.mu.Unlock()
++			return false
+ 		}
+-		samples := make([]int16, count-header)
+-		for index, encoded := range packet[header:count] {
+-			if codec == "PCMA" {
+-				samples[index] = aLawToLinear(encoded)
+-			} else {
+-				samples[index] = muLawToLinear(encoded)
+-			}
++		remote.Port = source.Port
++		media.modes.request(int(packet[header] >> 4))
++		media.mu.Unlock()
++		media.enqueuePCM(pcmBlock{samples: samples, wide: true})
++		return true
++	}
++	if codec != "PCMA" && codec != "PCMU" {
++		return false
++	}
++	samples := make([]int16, end-header)
++	for index, encoded := range packet[header:end] {
++		if codec == "PCMA" {
++			samples[index] = aLawToLinear(encoded)
++		} else {
++			samples[index] = muLawToLinear(encoded)
+ 		}
++	}
++	media.mu.Lock()
++	if media.remote != remote {
++		media.mu.Unlock()
++		return false
++	}
++	remote.Port = source.Port
++	media.mu.Unlock()
++	media.enqueuePCM(pcmBlock{samples: samples})
++	return true
++}
++
++func (media *rtpMedia) enqueuePCM(frame pcmBlock) {
++	select {
++	case media.downlink <- frame:
++	default:
++		// Keep real-time behavior by dropping the oldest queued packet.
+ 		select {
+-		case media.downlink <- samples:
++		case <-media.downlink:
++		default:
++		}
++		select {
++		case media.downlink <- frame:
+ 		default:
+-			// Keep real-time behavior by dropping the oldest queued packet.
+-			select {
+-			case <-media.downlink:
+-			default:
+-			}
+-			select {
+-			case media.downlink <- samples:
+-			default:
+-			}
+ 		}
+ 	}
+ }
+@@ -334,6 +387,11 @@ func (media *rtpMedia) Close() error {
+ 	media.close.Do(func() {
+ 		close(media.closed)
+ 		_ = media.conn.Close()
++		media.mu.Lock()
++		wb := media.wb
++		media.wb = nil
++		media.mu.Unlock()
++		wb.close()
+ 	})
+ 	return nil
+ }
+diff --git a/internal/vowifi/ims/wideband_media.go b/internal/vowifi/ims/wideband_media.go
+index 3ad0b86..781ac0c 100644
+--- a/internal/vowifi/ims/wideband_media.go
++++ b/internal/vowifi/ims/wideband_media.go
+@@ -62,9 +62,15 @@ func localAudioDirection(sdp []byte, ip net.IP) string {
+ 	return dir
+ }
+ 
++type voiceFormat struct {
++	codec        string
++	octetAligned bool
++	modeSet      string
++}
++
+ type manualDescription struct {
+ 	remote    *net.UDPAddr
+-	format    recordingFormat
++	format    voiceFormat
+ 	payload   byte
+ 	modes     wbFormat
+ 	direction string
+@@ -73,7 +79,7 @@ type manualDescription struct {
+ func selectManualDescription(body []byte) (manualDescription, error) {
+ 	ip, port, formats, mappings, err := parseAudioSDP(body)
+ 	if err != nil || ip.IsMulticast() {
+-		return manualDescription{}, errIncomingMediaUnsupported
++		return manualDescription{}, errors.New("ims: invalid remote audio endpoint")
+ 	}
+ 	out := manualDescription{remote: &net.UDPAddr{IP: ip, Port: port}, direction: localAudioDirection(body, ip)}
+ 	params := make(map[string]string)
+@@ -103,9 +109,9 @@ func selectManualDescription(body []byte) (manualDescription, error) {
+ 		}
+ 		desc := strings.TrimSuffix(strings.ToUpper(mappings[int(pt)]), "/1")
+ 		if desc == "AMR-WB/16000" && pt >= 96 && widebandEnabled() && !duplicates[value] {
+-			modes, _, valid := parseWBFormat(params[value])
+-			format, ok := parseRecordingAMRFormat("AMR-WB", params[value])
+-			if ok && valid {
++			modes, aligned, valid := parseWBFormat(params[value])
++			if valid {
++				format := voiceFormat{codec: "AMR-WB", octetAligned: aligned, modeSet: modes.modeSet}
+ 				out.format, out.payload, out.modes = format, byte(pt), modes
+ 				return out, nil
+ 			}
+diff --git a/web/src/components/calls/LiveVoice.tsx b/web/src/components/calls/LiveVoice.tsx
+index 7f55622..2fb57c4 100644
+--- a/web/src/components/calls/LiveVoice.tsx
++++ b/web/src/components/calls/LiveVoice.tsx
+@@ -1,8 +1,9 @@
+ import { useEffect, useRef, useState } from "react";
++import { confirmDialog } from "../ui";
+ import { api } from "../../api";
+ import { useI18n } from "../../lib/i18n";
+ 
+-type Call = { id: string; number?: string; state: string; codec?: string; mediaReady?: boolean; startedAt: string };
++type Call = { id: string; direction: string; sipCode?: number; number?: string; state: string; codec?: string; mediaReady?: boolean; startedAt: string };
+ type Calls = { transport: string; calls?: Call[] };
+ type Stream = { stop: () => void };
+ 
+@@ -138,14 +139,18 @@ function LiveCall({ path, label, call }: { path: string; label: string; call: Ca
+       setBusy(false);
+     }
+   }
+-  const ringing = call.state === "ringing";
++  const ringing = call.direction === "incoming" && call.state === "ringing";
++  const active = call.state === "active";
++  const status = ringing ? t("来电") : active
++    ? (call.codec === "AMR-WB" ? "AMR-WB · HD" : call.codec || t("已接通"))
++    : call.state === "dialing" ? t("正在拨号") : t("等待对方接听");
+   return (
+     <section className="ui-card mb-2 flex flex-wrap items-center gap-3 p-3 text-sm" aria-live="polite">
+       <span className="font-medium">{label} · {call.number || t("未知号码")}</span>
+-      <span>{ringing ? t("来电") : (call.codec === "AMR-WB" ? "AMR-WB · HD" : call.codec)}</span>
++      <span>{status}</span>
+       {ringing ? (
+         <button className="rounded-md bg-emerald-700 px-3 py-2 text-white" disabled={busy} onClick={() => void action("answer")}>{t("接听")}</button>
+-      ) : (
++      ) : active && (
+         <button className="rounded-md bg-blue-700 px-3 py-2 text-white" disabled={busy || !call.mediaReady} onClick={audio ? disconnect : connect}>
+           {audio ? t("断开音频") : t("连接音频")}
+         </button>
+@@ -159,31 +164,107 @@ function LiveCall({ path, label, call }: { path: string; label: string; call: Ca
+ }
+ 
+ export function LiveVoice({ device, label }: { device: string; label: string }) {
++  const { t } = useI18n();
+   const [calls, setCalls] = useState<Call[]>([]);
++  const [ready, setReady] = useState(false);
++  const [number, setNumber] = useState("");
++  const [pending, setPending] = useState(false);
++  const [error, setError] = useState("");
++  const [lastId, setLastId] = useState("");
++  const [refresh, setRefresh] = useState(0);
++  const locked = useRef(false);
++  const mounted = useRef(false);
+   const path = "/devices/" + encodeURIComponent(device) + "/calls";
++  const clean = number.replace(/[\s()-]/g, "");
++  const valid = /^\+?[0-9]{2,15}$/.test(clean);
++  const live = calls.filter(c => c.state !== "ended" && c.state !== "failed");
++  const last = calls.find(c => c.id === lastId);
++  const canDial = ready && !live.length && !pending && valid;
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => { mounted.current = false; };
++  }, []);
+   useEffect(() => {
+     let disposed = false;
+-    let pending: AbortController | undefined;
++    let controller: AbortController | undefined;
+     let timer: number | undefined;
+-    async function refresh() {
+-      const abort = new AbortController();
+-      pending = abort;
+-      const timeout = window.setTimeout(() => abort.abort(), 5000);
++    async function poll() {
++      const request = new AbortController();
++      controller = request;
++      const timeout = window.setTimeout(() => request.abort(), 5000);
+       try {
+-        const result = await api<Calls>(path, { signal: abort.signal, cache: "no-store" });
+-        if (!disposed) setCalls(result.transport === "vowifi"
+-          ? (result.calls ?? []).filter((c) => c.state === "ringing" || c.state === "active") : []);
++        const data = await api<Calls>(path, { signal: request.signal, cache: "no-store" });
++        if (disposed) return;
++        setReady(data.transport === "vowifi");
++        setCalls(data.transport === "vowifi" ? data.calls ?? [] : []);
+       } catch {
+-        if (!disposed) setCalls([]);
++        if (disposed) return;
++        setCalls([]);
++        setReady(false);
+       } finally {
+         window.clearTimeout(timeout);
+-        if (!disposed) timer = window.setTimeout(refresh, 1500);
++        if (!disposed) timer = window.setTimeout(poll, 1500);
++      }
++    }
++    void poll();
++    return () => { disposed = true; controller?.abort(); window.clearTimeout(timer); };
++  }, [path, refresh]);
++
++  async function dial() {
++    if (!canDial || locked.current) return;
++    locked.current = true;
++    setPending(true);
++    setError("");
++    try {
++      const ok = await confirmDialog(
++        label + " · " + clean + "\n" + t("运营商可能收取通话费用。"),
++        t("确认拨号"),
++        { confirmText: t("拨打"), cancelText: t("取消"), type: "info" },
++      );
++      if (!ok || !mounted.current) return;
++      const data = await api<{ call: Call }>(path + "/dial", {
++        method: "POST", headers: { "X-VoCat-Manual-Dial": "1" },
++        body: { number: clean },
++      });
++      if (!mounted.current) return;
++      setLastId(data.call.id);
++      setNumber("");
++      setCalls([data.call]);
++    } catch (e) {
++      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
++    } finally {
++      locked.current = false;
++      if (mounted.current) {
++        setPending(false);
++        setRefresh(v => v + 1);
+       }
+     }
+-    void refresh();
+-    return () => { disposed = true; pending?.abort(); window.clearTimeout(timer); };
+-  }, [path]);
+-  return <>{calls.map((call) => (
+-    <LiveCall key={call.id + "/" + call.startedAt} path={path} label={label} call={call} />
+-  ))}</>;
++  }
++  return (
++    <section className="ui-card space-y-3 p-4 text-sm" aria-label={t("Wi-Fi 通话")}>
++      <div className="flex flex-wrap items-center justify-between gap-2">
++        <strong>{t("Wi-Fi 通话")} · {label}</strong>
++        <span aria-live="polite">{ready ? t("IMS 已注册") : t("等待 IMS 注册或恢复连接")}</span>
++      </div>
++      {live.length === 0 && (
++        <form className="flex flex-wrap gap-2" onSubmit={event => { event.preventDefault(); void dial(); }}>
++          <input type="tel" inputMode="tel" autoComplete="off" maxLength={32}
++            className="min-w-0 flex-1 rounded-lg border bg-transparent px-3 py-2 text-base"
++            placeholder={t("输入电话号码")} aria-label={t("电话号码")} value={number} disabled={pending}
++            onChange={event => { setNumber(event.target.value); setError(""); }} />
++          <button type="submit" className="rounded-lg bg-emerald-700 px-5 py-2 text-white disabled:opacity-50" disabled={!canDial}>
++            {pending ? t("请稍候") : t("拨打")}
++          </button>
++        </form>
++      )}
++      {number && !valid && <p role="status">{t("请输入有效号码，可用 + 开头")}</p>}
++      {live.map(call => (
++        <LiveCall key={call.id + "/" + call.startedAt} path={path} label={label} call={call} />
++      ))}
++      {!live.length && last && <p role="status">{last.state === "failed" ? t("呼叫失败") : t("通话已结束")}
++        {last.sipCode ? " · SIP " + last.sipCode : ""}</p>}
++      {error && <p role="alert">{error}</p>}
++    </section>
++  );
+ }
+diff --git a/web/src/pages/DevicesPage.tsx b/web/src/pages/DevicesPage.tsx
+index db5b8cb..56ca52c 100644
+--- a/web/src/pages/DevicesPage.tsx
++++ b/web/src/pages/DevicesPage.tsx
+@@ -7,6 +7,7 @@ import { usePolling } from "../lib/usePolling";
+ import { useMediaQuery } from "../lib/useMediaQuery";
+ import { Button, PageHeader, RefreshButton, ErrorState, ListSkeleton, Tabs, confirmDialog, message } from "../components/ui";
+ import { DeviceListPanel, type StatusFilter, type SortDir, type SortKey } from "../components/devices/DeviceListPanel";
++import { LiveVoice } from "../components/calls/LiveVoice";
+ import { DeviceDetailHeader } from "../components/devices/DeviceDetailHeader";
+ import { DeviceOverviewTab } from "../components/devices/DeviceOverviewTab";
+ import { DeviceEsimTab } from "../components/devices/DeviceEsimTab";
+@@ -776,6 +777,10 @@ export default function DevicesPage() {
+ 				wifiCallingOnly={isReader}
+ 				modemControlOnly={isNative410}
+               />
++              {isReader && (
++                <LiveVoice key={detail.id + "/" + (detail.modem?.iccid ?? "")}
++                  device={detail.id} label={detail.name || detail.id} />
++              )}
+               <div className="device-detail-tabs ui-card p-6">
+                 <Tabs tabs={tabItems} value={activeTab} onChange={handleTabChange} />
+                 <div className="mt-5">

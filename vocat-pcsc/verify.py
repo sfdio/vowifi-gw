@@ -1,10 +1,15 @@
 """Check source alignment, profile schema and conservative MVNO selection."""
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 base = Path(__file__).resolve().parent
-root = base / "source"
+root = base / ("duplex-source" if sys.argv[1:] == ["duplex"] else "source")
+if root.name == "duplex-source":
+    assert "VOCAT_PCSC_MANUAL=1" in (root / "Dockerfile.pcsc-hd").read_text()
+    assert "90c508432acc45e45a580f4ee7cae89b7e624ec7" in (root / "MODIFICATIONS").read_text()
+    assert (root / "internal/vowifi/ims/duplex_dialog_test.go").is_file()
 registry = base.parent / "core/internal/vowifi/carrier/data"
 assert len(list((registry / "profiles").glob("*.yaml"))) == 676
 assert len(list((registry / "selectors").glob("*.yaml"))) == 853

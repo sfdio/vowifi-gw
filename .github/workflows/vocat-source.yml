@@ -7,7 +7,14 @@ permissions:
   contents: read
 jobs:
   verify:
-    name: Patch, profiles, source syntax and Compose
+    name: VoCat ${{ matrix.variant }} NAS
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [duplex, receive]
+    env:
+      VARIANT: ${{ matrix.variant }}
+      SRC: ${{ matrix.variant == 'duplex' && 'duplex-source' || 'source' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -17,17 +24,30 @@ jobs:
       - name: Check out the pinned upstream source and verify the patch
         run: |
           python3 -c 'import yaml' || python3 -m pip install PyYAML==6.0.2
-          sh vocat-pcsc/prepare.sh vocat-pcsc/source
+          sh vocat-pcsc/prepare.sh "vocat-pcsc/$SRC" "$VARIANT"
       - name: Verify carrier data and Go syntax
         run: |
-          python3 vocat-pcsc/verify.py
-          cd vocat-pcsc/source
+          python3 vocat-pcsc/verify.py "$VARIANT"
+          cd "vocat-pcsc/$SRC"
           git diff --cached --name-only -- '*.go' | xargs -n1 gofmt -e > /dev/null
           node --test web/test/hdCapture.test.mjs
       - name: Validate NAS Compose and standalone sing-box configuration
         run: |
-          docker compose -f vocat-pcsc/compose.yaml --profile egress config --quiet
-          docker build -t local/vocat-pcsc-singbox:1.14.10 vocat-pcsc/egress
+          if [ "$VARIANT" = duplex ]; then
+            sh vocat-pcsc/duplex.sh --profile egress config --format json | python3 -c '
+          import json, sys
+          spec = json.load(sys.stdin)
+          app = spec["services"]["vocat"]
+          assert spec["name"] == "vocat-pcsc-duplex"
+          assert spec["volumes"]["lab-data"]["name"] == "vocat-pcsc-duplex_lab-data"
+          assert app["build"]["context"].endswith("/duplex-source")
+          assert app["environment"]["VOCAT_PCSC_MANUAL"] == "1"
+          assert app["ports"][0]["host_ip"] == "127.0.0.1"
+          assert str(app["ports"][0]["published"]) == "17576"'
+          else
+            docker compose -f vocat-pcsc/compose.yaml --profile egress config --quiet
+            docker build -t local/vocat-pcsc-singbox:1.14.10 vocat-pcsc/egress
+          fi
 
       - name: Limit the temporary research build to a US runner
         id: location
@@ -39,7 +59,7 @@ jobs:
           fi
       - name: Build and test VoCat locally without SIMs or publishing an image
         if: steps.location.outputs.us_build == 'true'
-        working-directory: vocat-pcsc/source
+        working-directory: vocat-pcsc/${{ env.SRC }}
         run: |
-          docker build --progress=plain -f Dockerfile.pcsc-hd -t local/vocat-pcsc:hd-research .
-          docker image rm local/vocat-pcsc:hd-research
+          docker build --progress=plain -f Dockerfile.pcsc-hd -t local/vocat-pcsc:${VARIANT}-research .
+          docker image rm local/vocat-pcsc:${VARIANT}-research
