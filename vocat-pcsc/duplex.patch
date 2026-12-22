@@ -1688,10 +1688,10 @@ index db5b8cb..56ca52c 100644
                  <div className="mt-5">
 diff --git a/web/test/duplex-browser.mjs b/web/test/duplex-browser.mjs
 new file mode 100644
-index 0000000..7b870ce
+index 0000000..4399312
 --- /dev/null
 +++ b/web/test/duplex-browser.mjs
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,86 @@
 +// Run only in CI with intercepted HTTP. No network account, microphone or reader.
 +import assert from "node:assert/strict";
 +import { build } from "vite";
@@ -1699,6 +1699,9 @@ index 0000000..7b870ce
 +
 +const [result] = await build({
 +  configFile: false,
++  // Mirror the production Vite app when bundling the component in isolation.
++  // Library mode otherwise leaves React's Node environment reads unresolved.
++  define: { "process.env.NODE_ENV": JSON.stringify("production") },
 +  esbuild: { jsx: "automatic" },
 +  build: {
 +    lib: { entry: "test/duplex-panel.tsx", name: "PanelTest", formats: ["iife"] },
@@ -1741,7 +1744,7 @@ index 0000000..7b870ce
 +  });
 +  await page.goto("https://panel.test/");
 +  await page.addScriptTag({ content: code });
-+  await page.locator('html[lang="zh-CN"]').waitFor();
++  await page.locator('html[lang="zh-CN"]').waitFor({ state: "attached" });
 +  const number = page.getByRole("textbox");
 +  const dial = page.locator("form button");
 +  await number.fill("+1 (202) 555-0123");
