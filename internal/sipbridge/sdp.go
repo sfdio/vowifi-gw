@@ -1,0 +1,152 @@
+package sipbridge
+
+import (
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+)
+
+type SDPInfo struct {
+	IP          string
+	Port        int
+	PayloadType byte
+	Codec       string // PCMU | PCMA
+	DTMFPT      byte
+	HasDTMF     bool
+}
+
+// ParseSDP extracts audio connection IP, port, preferred G.711 codec, and DTMF PT.
+func ParseSDP(raw []byte) (SDPInfo, error) {
+	var info SDPInfo
+	info.DTMFPT = DefaultDTMFPT
+	var globalIP, mediaIP string
+	var inAudio bool
+	var offered []byte
+
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if len(line) < 2 || line[1] != '=' {
+			continue
+		}
+		key, val := line[0], strings.TrimSpace(line[2:])
+		switch key {
+		case 'c':
+			fields := strings.Fields(val)
+			if len(fields) >= 3 && (fields[1] == "IP4" || fields[1] == "IP6") {
+				ip := strings.Split(fields[2], "/")[0]
+				if inAudio {
+					mediaIP = ip
+				} else {
+					globalIP = ip
+				}
+			}
+		case 'm':
+			fields := strings.Fields(val)
+			if len(fields) >= 4 && fields[0] == "audio" {
+				inAudio = true
+				p, err := strconv.Atoi(fields[1])
+				if err == nil {
+					info.Port = p
+				}
+				for _, ptStr := range fields[3:] {
+					if pt, err := strconv.Atoi(ptStr); err == nil && pt >= 0 && pt <= 127 {
+						offered = append(offered, byte(pt))
+					}
+				}
+			} else {
+				inAudio = false
+			}
+		case 'a':
+			if !inAudio || !strings.HasPrefix(val, "rtpmap:") {
+				continue
+			}
+			rest := strings.TrimPrefix(val, "rtpmap:")
+			parts := strings.Fields(rest)
+			if len(parts) < 2 {
+				continue
+			}
+			pt, err := strconv.Atoi(parts[0])
+			if err != nil {
+				continue
+			}
+			enc := strings.ToLower(parts[1])
+			if strings.HasPrefix(enc, "telephone-event/8000") {
+				info.DTMFPT = byte(pt)
+				info.HasDTMF = true
+			}
+		}
+	}
+
+	info.IP = mediaIP
+	if info.IP == "" {
+		info.IP = globalIP
+	}
+	if info.IP == "" || info.Port <= 0 {
+		return info, fmt.Errorf("sdp: missing audio IP or port")
+	}
+	// Prefer PCMA (common for IMS) or fall back to PCMU.
+	hasPCMA, hasPCMU := false, false
+	for _, pt := range offered {
+		if pt == PayloadPCMA {
+			hasPCMA = true
+		} else if pt == PayloadPCMU {
+			hasPCMU = true
+		}
+	}
+	switch {
+	case hasPCMA:
+		info.PayloadType = PayloadPCMA
+		info.Codec = "PCMA"
+	case hasPCMU:
+		info.PayloadType = PayloadPCMU
+		info.Codec = "PCMU"
+	default:
+		return info, fmt.Errorf("sdp: remote did not offer PCMA or PCMU")
+	}
+	return info, nil
+}
+
+// BuildSDPOffer builds an SDP offering PCMA, PCMU, and RFC 4733 telephone-event.
+func BuildSDPOffer(ip string, port int, sessionID uint32) []byte {
+	family := "IP4"
+	if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
+		family = "IP6"
+	}
+	s := fmt.Sprintf(
+		"v=0\r\no=vowifi-gw %d %d IN %s %s\r\ns=vowifi-gw\r\nc=IN %s %s\r\nt=0 0\r\n"+
+			"m=audio %d RTP/AVP 8 0 101\r\n"+
+			"a=rtpmap:8 PCMA/8000\r\n"+
+			"a=rtpmap:0 PCMU/8000\r\n"+
+			"a=rtpmap:101 telephone-event/8000\r\n"+
+			"a=fmtp:101 0-15\r\n"+
+			"a=ptime:20\r\na=sendrecv\r\n",
+		sessionID, sessionID, family, ip, family, ip, port,
+	)
+	return []byte(s)
+}
+
+// BuildSDPAnswer builds an SDP answering with the chosen G.711 codec.
+func BuildSDPAnswer(ip string, port int, sessionID uint32, codecPT byte, dtmfPT byte, includeDTMF bool) []byte {
+	family := "IP4"
+	if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
+		family = "IP6"
+	}
+	codecName := "PCMA/8000"
+	if codecPT == PayloadPCMU {
+		codecName = "PCMU/8000"
+	}
+	payloads := strconv.Itoa(int(codecPT))
+	attrs := fmt.Sprintf("a=rtpmap:%d %s\r\n", codecPT, codecName)
+	if includeDTMF {
+		payloads += " " + strconv.Itoa(int(dtmfPT))
+		attrs += fmt.Sprintf("a=rtpmap:%d telephone-event/8000\r\na=fmtp:%d 0-15\r\n", dtmfPT, dtmfPT)
+	}
+	s := fmt.Sprintf(
+		"v=0\r\no=vowifi-gw %d %d IN %s %s\r\ns=vowifi-gw\r\nc=IN %s %s\r\nt=0 0\r\n"+
+			"m=audio %d RTP/AVP %s\r\n%sa=ptime:20\r\na=sendrecv\r\n",
+		sessionID, sessionID, family, ip, family, ip, port, payloads, attrs,
+	)
+	return []byte(s)
+}

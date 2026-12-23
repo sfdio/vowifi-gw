@@ -1,0 +1,121 @@
+package proxy
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sfdio/vowifi-gw/internal/store"
+)
+
+func TestParseShareURIsAndRedaction(t *testing.T) {
+	// IPv6 VLESS Reality
+	vlessURI := "vless://4d9abae1-aeba-4c77-99d2-a72fdd5e4773@[2404:3881:114:2038::1]:15509/?type=tcp&encryption=none&flow=xtls-rprx-vision&sni=www.analog.com&fp=chrome&security=reality&pbk=lsJRdcczdY025TqA-M2yd5YQ_xaHlbtUizyX6fhgTAk&sid=2e87b418061570f8&packetEncoding=xudp#%F0%9F%87%AD%F0%9F%87%B0%20HKBN"
+	v, err := ParseShareURI(vlessURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Protocol != "vless" || v.Outbound["server"] != "2404:3881:114:2038::1" || v.Outbound["server_port"] != 15509 || v.CountryHint != "hk" {
+		t.Fatalf("unexpected vless parse: %+v", v)
+	}
+	red := RedactURI(vlessURI)
+	if strings.Contains(red, "4d9abae1") || strings.Contains(red, "lsJRdcczd") {
+		t.Fatalf("RedactURI leaked secrets: %s", red)
+	}
+
+	// Hysteria2
+	hy, err := ParseShareURI("hy2://secretpass@us.example.net:8443/?sni=us.example.net&insecure=1&obfs=salamander&obfs-password=obfspw#US-LA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hy.Protocol != "hysteria2" || hy.CountryHint != "us" || hy.Outbound["password"] != "secretpass" {
+		t.Fatalf("unexpected hy2 parse: %+v", hy)
+	}
+
+	// Shadowsocks SIP002
+	ss, err := ParseShareURI("ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388#SG-Node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ss.Protocol != "shadowsocks" || ss.Outbound["method"] != "aes-256-gcm" || ss.CountryHint != "sg" {
+		t.Fatalf("unexpected ss parse: %+v", ss)
+	}
+
+	// Trojan
+	tr, err := ParseShareURI("trojan://mypass@uk.example.net:443?type=ws&path=/ws&host=uk.example.net&sni=uk.example.net#London-GB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Protocol != "trojan" || tr.CountryHint != "gb" {
+		t.Fatalf("unexpected trojan parse: %+v", tr)
+	}
+
+	// SOCKS5
+	sk, err := ParseShareURI("socks5://user:pass@127.0.0.1:1080#Local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sk.Protocol != "socks" || sk.Outbound["username"] != "user" {
+		t.Fatalf("unexpected socks parse: %+v", sk)
+	}
+}
+
+func TestBuildConfigAndLineResolutionPrecedence(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "p.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := NewManager(st, t.TempDir(), "nonexistent-sing-box", nil)
+
+	usNode, _ := ParseShareURI("socks5://10.0.0.1:1080#US-Exit")
+	pUS, err := st.CreateProxy(store.Proxy{
+		Name: usNode.Name, Protocol: usNode.Protocol, RawURI: usNode.RawURI,
+		ServerDisplay: usNode.ServerDisplay, OutboundJSON: usNode.OutboundJSON,
+		Country: "us", LocalPort: 24001, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gbNode, _ := ParseShareURI("socks5://10.0.0.2:1080#GB-Exit")
+	pGB, err := st.CreateProxy(store.Proxy{
+		Name: gbNode.Name, Protocol: gbNode.Protocol, RawURI: gbNode.RawURI,
+		ServerDisplay: gbNode.ServerDisplay, OutboundJSON: gbNode.OutboundJSON,
+		Country: "gb", LocalPort: 24002, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetCountryExits(map[string]string{"us": pUS.ID})
+
+	cfg, count, err := BuildConfig([]store.Proxy{pUS, pGB})
+	if err != nil || count != 2 {
+		t.Fatalf("BuildConfig failed: count=%d err=%v", count, err)
+	}
+	raw, _ := json.Marshal(cfg)
+	if !strings.Contains(string(raw), `"listen_port":24001`) || !strings.Contains(string(raw), `"out-`+pGB.ID+`"`) {
+		t.Fatalf("unexpected sing-box config: %s", string(raw))
+	}
+
+	// auto -> matches country exit (310 -> us)
+	addr, _, mode, err := m.ResolveForLine(store.Line{MCC: "310", ProxyMode: "auto"})
+	if err != nil || addr != "127.0.0.1:24001" || mode != "country:us" {
+		t.Fatalf("auto resolve failed: addr=%s mode=%s err=%v", addr, mode, err)
+	}
+	// explicit proxy overrides country exit
+	addr, _, mode, err = m.ResolveForLine(store.Line{MCC: "310", ProxyMode: "proxy", ProxyID: pGB.ID})
+	if err != nil || addr != "127.0.0.1:24002" || mode != "proxy" {
+		t.Fatalf("explicit resolve failed: addr=%s mode=%s err=%v", addr, mode, err)
+	}
+	// direct bypasses country exit
+	addr, _, mode, err = m.ResolveForLine(store.Line{MCC: "310", ProxyMode: "direct"})
+	if err != nil || addr != "" || mode != "direct" {
+		t.Fatalf("direct resolve failed: addr=%s mode=%s err=%v", addr, mode, err)
+	}
+	// unmapped country falls back to direct
+	addr, _, mode, err = m.ResolveForLine(store.Line{MCC: "454", ProxyMode: "auto"})
+	if err != nil || addr != "" || mode != "direct" {
+		t.Fatalf("unmapped resolve failed: addr=%s mode=%s err=%v", addr, mode, err)
+	}
+}

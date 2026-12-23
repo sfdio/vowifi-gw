@@ -1,0 +1,217 @@
+package pcsc
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+type fakeCard struct {
+	queue  [][]byte
+	cmds   [][]byte
+	txOpen int
+	txEnd  int
+}
+
+func (f *fakeCard) BeginTransaction() error { f.txOpen++; return nil }
+func (f *fakeCard) EndTransaction() error   { f.txEnd++; return nil }
+func (f *fakeCard) Close() error            { return nil }
+func (f *fakeCard) Transmit(cmd []byte) ([]byte, error) {
+	f.cmds = append(f.cmds, append([]byte(nil), cmd...))
+	if len(f.queue) == 0 {
+		return []byte{0x6A, 0x82}, nil
+	}
+	resp := f.queue[0]
+	f.queue = f.queue[1:]
+	return resp, nil
+}
+
+type fakeBackend struct {
+	readers []RawReader
+	card    Card
+}
+
+func (b *fakeBackend) Available() bool                                    { return true }
+func (b *fakeBackend) ListReaders(_ context.Context) ([]RawReader, error) { return b.readers, nil }
+func (b *fakeBackend) Open(_ context.Context, _ string) (Card, error)     { return b.card, nil }
+
+func TestTransmitNormalized(t *testing.T) {
+	// 61xx GET RESPONSE
+	c1 := &fakeCard{queue: [][]byte{
+		{0x61, 0x03},
+		{0xAA, 0xBB, 0xCC, 0x90, 0x00},
+	}}
+	data, sw1, sw2, err := TransmitNormalized(c1, []byte{0x00, 0xA4, 0x04, 0x04, 0x02, 0x01, 0x02})
+	if err != nil || sw1 != 0x90 || sw2 != 0x00 || hex.EncodeToString(data) != "aabbcc" {
+		t.Fatalf("61xx failed: data=%x sw=%02x%02x err=%v", data, sw1, sw2, err)
+	}
+	// 6Cxx wrong Le preserving Case 4 Lc + data
+	c2 := &fakeCard{queue: [][]byte{
+		{0x6C, 0x04},
+		{0x01, 0x02, 0x03, 0x04, 0x90, 0x00},
+	}}
+	data, sw1, sw2, err = TransmitNormalized(c2, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, 0x6F, 0x07, 0x00})
+	if err != nil || sw1 != 0x90 || sw2 != 0x00 || len(data) != 4 {
+		t.Fatalf("6Cxx failed: len=%d sw=%02x%02x err=%v", len(data), sw1, sw2, err)
+	}
+	if len(c2.cmds[1]) != 8 || c2.cmds[1][7] != 0x04 || c2.cmds[1][5] != 0x6F {
+		t.Fatalf("6Cxx retry malformed: %x", c2.cmds[1])
+	}
+}
+
+func TestResolveUSBPortReadOnly(t *testing.T) {
+	root := t.TempDir()
+	dev := filepath.Join(root, "bus", "usb", "devices", "1-9")
+	if err := os.MkdirAll(dev, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dev, "busnum"), []byte("1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dev, "devnum"), []byte("14\n"), 0o644)
+	if got := ResolveUSBPort(root, 1, 14); got != "1-9" {
+		t.Fatalf("expected 1-9, got %q", got)
+	}
+	if got := ResolveUSBPort(root, 2, 14); got != "" {
+		t.Fatalf("expected empty, got %q", got)
+	}
+}
+
+func TestBatchExchangeAndICCIDGuard(t *testing.T) {
+	// ICCID 89012804332291776577 in swapped BCD
+	iccidBytes, _ := hex.DecodeString("98108240332219775677")
+	c := &fakeCard{queue: [][]byte{
+		{0x90, 0x00}, // SELECT MF
+		{0x90, 0x00}, // SELECT 2FE2
+		append(append([]byte(nil), iccidBytes...), 0x90, 0x00), // READ ICCID
+		{0xDB, 0x01, 0xAA, 0x90, 0x00},
+	}}
+	svc := NewWithBackend(&fakeBackend{
+		readers: []RawReader{{Name: "Reader 0", Index: 0, USBPath: "1-9", CardPresent: true}},
+		card:    c,
+	})
+	idx := 0
+	resp, err := svc.BatchExchange(context.Background(), Selector{Index: &idx}, "89012804332291776577", `{"commands":["0088008100"],"generation":1}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Responses []string `json:"responses"`
+	}
+	if err := json.Unmarshal([]byte(resp), &parsed); err != nil || len(parsed.Responses) != 1 || parsed.Responses[0] != "DB01AA9000" {
+		t.Fatalf("unexpected BatchExchange resp: %s err=%v", resp, err)
+	}
+	if c.txOpen != 1 || c.txEnd != 1 {
+		t.Fatalf("expected single transaction, got open=%d end=%d", c.txOpen, c.txEnd)
+	}
+
+	// Mismatch ICCID
+	c2 := &fakeCard{queue: [][]byte{
+		{0x90, 0x00},
+		{0x90, 0x00},
+		append(append([]byte(nil), iccidBytes...), 0x90, 0x00),
+	}}
+	svc2 := NewWithBackend(&fakeBackend{
+		readers: []RawReader{{Name: "Reader 0", Index: 0, USBPath: "1-9", CardPresent: true}},
+		card:    c2,
+	})
+	if _, err := svc2.BatchExchange(context.Background(), Selector{USBPath: "1-9"}, "89441600001002992396", `{"commands":["0088008100"]}`); !errors.Is(err, ErrCardChanged) {
+		t.Fatalf("expected ErrCardChanged, got %v", err)
+	}
+}
+
+type simMockCard struct {
+	selectedADF string
+	selectedEF  uint16
+}
+
+func (m *simMockCard) BeginTransaction() error { return nil }
+func (m *simMockCard) EndTransaction() error   { return nil }
+func (m *simMockCard) Close() error            { return nil }
+func (m *simMockCard) Transmit(cmd []byte) ([]byte, error) {
+	usim := "A0000000871002FFFFFFFF8903020000"
+	isim := "A0000000871004FFFFFFFF8903020000"
+	switch cmd[1] {
+	case 0xA4:
+		if cmd[2] == 0x00 {
+			fid := (uint16(cmd[5]) << 8) | uint16(cmd[6])
+			m.selectedEF = fid
+			if fid == 0x3F00 {
+				m.selectedADF = ""
+				return []byte{0x90, 0x00}, nil
+			}
+			if fid == 0x2F00 {
+				return append(mustHex("621a8205422100260383022f008a01058b032f0607800200728801f0"), 0x90, 0x00), nil
+			}
+			return []byte{0x90, 0x00}, nil
+		}
+		aid := hex.EncodeToString(cmd[5 : 5+int(cmd[4])])
+		if aid == "a0000000871002ffffffff8903020000" {
+			m.selectedADF = usim
+			return []byte{0x90, 0x00}, nil
+		}
+		if aid == "a0000000871004ffffffff8903020000" {
+			m.selectedADF = isim
+			return []byte{0x90, 0x00}, nil
+		}
+	case 0x20:
+		return []byte{0x90, 0x00}, nil
+	case 0xB0:
+		switch m.selectedEF {
+		case 0x2FE2:
+			return append(mustHex("98108240332219775677"), 0x90, 0x00), nil
+		case 0x6F07:
+			// IMSI 310280229159884 -> length 8, parity 09, 31 02 80 22 91 59 88 4f
+			return append(mustHex("083901822092518948"), 0x90, 0x00), nil
+		case 0x6FAD:
+			return []byte{0x00, 0x00, 0x00, 0x03, 0x90, 0x00}, nil
+		case 0x6F02:
+			return append(tlvText("310280229159884@private.att.net"), 0x90, 0x00), nil
+		case 0x6F03:
+			return append(tlvText("one.att.net"), 0x90, 0x00), nil
+		}
+	case 0xB2:
+		rec := cmd[2]
+		if m.selectedEF == 0x2F00 {
+			if rec == 1 {
+				b := mustHex(usim)
+				return append(append([]byte{0x61, byte(len(b) + 2), 0x4F, byte(len(b))}, b...), 0x90, 0x00), nil
+			}
+			if rec == 2 {
+				b := mustHex(isim)
+				return append(append([]byte{0x61, byte(len(b) + 2), 0x4F, byte(len(b))}, b...), 0x90, 0x00), nil
+			}
+		}
+		if m.selectedEF == 0x6F04 && rec == 1 {
+			return append(tlvText("sip:310280229159884@one.att.net"), 0x90, 0x00), nil
+		}
+	}
+	return []byte{0x6A, 0x82}, nil
+}
+
+func mustHex(s string) []byte { b, _ := hex.DecodeString(s); return b }
+func tlvText(s string) []byte {
+	raw := []byte(s)
+	return append([]byte{0x80, byte(len(raw))}, raw...)
+}
+
+func TestProbeReaderUSIMAndISIM(t *testing.T) {
+	mock := &simMockCard{}
+	svc := NewWithBackend(&fakeBackend{
+		readers: []RawReader{{Name: "Alcor", Index: 0, USBPath: "1-9", CardPresent: true}},
+		card:    mock,
+	})
+	info, err := svc.ProbeReader(context.Background(), Selector{USBPath: "1-9"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.ICCID != "89012804332291776577" || info.MCC != "310" || info.MNC != "280" || !info.HasISIM ||
+		info.ISIMDomain != "one.att.net" || info.ISIMIMPI != "310280229159884@private.att.net" || info.ISIMIMPU != "sip:310280229159884@one.att.net" {
+		t.Fatalf("unexpected probe info: %+v", info)
+	}
+	if mock.selectedADF != "A0000000871002FFFFFFFF8903020000" {
+		t.Fatalf("expected ADF.USIM restored, got %s", mock.selectedADF)
+	}
+}

@@ -1,452 +1,885 @@
-// Package web serves the vowifid panel (embedded static page) and JSON API.
 package web
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
-	"crypto/tls"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"io/fs"
 	"log/slog"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
-
-	"github.com/sfdio/vowifi-gw/internal/config"
-	"github.com/sfdio/vowifi-gw/internal/notify"
+	mobilecore "github.com/sfdio/vowifi-gw/core"
+	"github.com/sfdio/vowifi-gw/internal/gateway"
+	"github.com/sfdio/vowifi-gw/internal/pcsc"
+	"github.com/sfdio/vowifi-gw/internal/proxy"
+	"github.com/sfdio/vowifi-gw/internal/sipbridge"
 	"github.com/sfdio/vowifi-gw/internal/store"
 )
 
-//go:embed static
-var staticFiles embed.FS
+//go:embed static/*
+var staticFS embed.FS
 
-// PCMFrameBytes is one 20 ms frame of 8 kHz mono s16le.
-const PCMFrameBytes = 320
-
-// SIM is what the server needs from a gateway session.
-type SIM interface {
-	Status() json.RawMessage
-	Start() error
-	Stop() error
-	CallAction(action, peer, digit string) (json.RawMessage, error)
-	SendSMS(ctx context.Context, to, text string) (json.RawMessage, error)
-	TestEgress(ctx context.Context) (json.RawMessage, error)
-	AcquireAudio() (func(), bool)
-	ReadPCM() []byte
-	WritePCM([]byte) error
+type Config struct {
+	ListenAddr    string
+	Version       string
+	AdminPassword string
+	SIPPort       int
+	SIPAdvertise  string
+	RTPStart      int
+	RTPEnd        int
 }
 
-// Notifications is the notification outbox as the API sees it.
-type Notifications interface {
-	List(ctx context.Context, status string, limit int) ([]notify.Item, error)
-	Stats(ctx context.Context) (map[string]int, error)
-	Retry(ctx context.Context, id int64) (int64, error)
-}
-
-// Server is the HTTP handler.
 type Server struct {
-	cfg    config.Web
-	sims   map[string]SIM
-	order  []string
-	store  *store.Store
-	notify Notifications
-	log    *slog.Logger
-	mux    *http.ServeMux
+	cfg     Config
+	store   *store.Store
+	pcsc    *pcsc.Service
+	proxies *proxy.Manager
+	gw      *gateway.Manager
+	sip     *sipbridge.Server
+	logger  *slog.Logger
+	httpSrv *http.Server
+
+	mu       sync.RWMutex
+	sessions map[string]time.Time
 }
 
-// WithNotifications enables the /api/notifications endpoints.
-func (s *Server) WithNotifications(n Notifications) *Server {
-	s.notify = n
-	return s
-}
-
-// New builds the handler. order lists SIM ids in configuration order.
-func New(cfg config.Web, sims map[string]SIM, order []string, st *store.Store, log *slog.Logger) *Server {
-	s := &Server{cfg: cfg, sims: sims, order: order, store: st, log: log, mux: http.NewServeMux()}
-	static, _ := fs.Sub(staticFiles, "static")
-	s.mux.Handle("GET /", http.FileServerFS(static))
-	s.mux.HandleFunc("GET /api/sims", s.auth(s.handleSIMs))
-	s.mux.HandleFunc("GET /api/status", s.auth(s.handleStatus))
-	s.mux.HandleFunc("POST /api/start", s.auth(s.handleStartStop(true)))
-	s.mux.HandleFunc("POST /api/stop", s.auth(s.handleStartStop(false)))
-	s.mux.HandleFunc("GET /api/sms", s.auth(s.handleListSMS))
-	s.mux.HandleFunc("POST /api/sms", s.auth(s.handleSendSMS))
-	s.mux.HandleFunc("GET /api/calls", s.auth(s.handleListCalls))
-	s.mux.HandleFunc("POST /api/call", s.auth(s.handleCall))
-	s.mux.HandleFunc("GET /api/audio", s.auth(s.handleAudio))
-	s.mux.HandleFunc("POST /api/egress/test", s.auth(s.handleTestEgress))
-	s.mux.HandleFunc("GET /api/notifications", s.auth(s.handleNotifications))
-	s.mux.HandleFunc("POST /api/notifications/retry", s.auth(s.handleNotificationRetry))
-	return s
-}
-
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("X-Frame-Options", "DENY")
-	s.mux.ServeHTTP(w, r)
-}
-
-// auth accepts a bearer token (header, or ?token= for WebSocket) or HTTP
-// Basic credentials. With neither configured (loopback only, enforced by
-// config validation) requests pass.
-func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if s.authorized(r) {
-			next(w, r)
-			return
-		}
-		if s.cfg.Username != "" {
-			w.Header().Set("WWW-Authenticate", `Basic realm="vowifid", charset="UTF-8"`)
-		}
-		writeError(w, http.StatusUnauthorized, errors.New("unauthorized"))
+func NewServer(
+	cfg Config,
+	st *store.Store,
+	pcscSvc *pcsc.Service,
+	pxMgr *proxy.Manager,
+	gwMgr *gateway.Manager,
+	sipSrv *sipbridge.Server,
+	logger *slog.Logger,
+) *Server {
+	if logger == nil {
+		logger = slog.Default()
 	}
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = ":8090"
+	}
+	if cfg.Version == "" {
+		cfg.Version = "0.1.0"
+	}
+	s := &Server{
+		cfg:      cfg,
+		store:    st,
+		pcsc:     pcscSvc,
+		proxies:  pxMgr,
+		gw:       gwMgr,
+		sip:      sipSrv,
+		logger:   logger,
+		sessions: make(map[string]time.Time),
+	}
+	s.httpSrv = &http.Server{
+		Addr:    cfg.ListenAddr,
+		Handler: s.Handler(),
+	}
+	return s
 }
 
-func equal(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+func (s *Server) Start() error {
+	go func() {
+		s.logger.Info("Web UI listening", "addr", s.cfg.ListenAddr)
+		if err := s.httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Error("Web server error", "error", err)
+		}
+	}()
+	return nil
+}
 
-func (s *Server) authorized(r *http.Request) bool {
-	if s.cfg.Token == "" && s.cfg.Username == "" {
+func (s *Server) Close(ctx context.Context) error {
+	return s.httpSrv.Shutdown(ctx)
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	// Public endpoints
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+
+	// Protected API endpoints
+	api := http.NewServeMux()
+	api.HandleFunc("GET /api/readers", s.handleListReaders)
+	api.HandleFunc("POST /api/readers/probe", s.handleProbeReader)
+
+	api.HandleFunc("GET /api/lines", s.handleListLines)
+	api.HandleFunc("POST /api/lines", s.handleCreateLine)
+	api.HandleFunc("PUT /api/lines/{id}", s.handleUpdateLine)
+	api.HandleFunc("DELETE /api/lines/{id}", s.handleDeleteLine)
+	api.HandleFunc("POST /api/lines/{id}/start", s.handleStartLine)
+	api.HandleFunc("POST /api/lines/{id}/stop", s.handleStopLine)
+	api.HandleFunc("POST /api/lines/{id}/reconnect", s.handleReconnectLine)
+	api.HandleFunc("POST /api/lines/{id}/sms", s.handleSendSMS)
+	api.HandleFunc("POST /api/lines/{id}/dial", s.handleDial)
+	api.HandleFunc("POST /api/lines/{id}/hangup", s.handleHangup)
+
+	api.HandleFunc("GET /api/proxies", s.handleListProxies)
+	api.HandleFunc("POST /api/proxies", s.handleCreateProxy)
+	api.HandleFunc("POST /api/proxies/import", s.handleImportProxies)
+	api.HandleFunc("PUT /api/proxies/{id}", s.handleUpdateProxy)
+	api.HandleFunc("DELETE /api/proxies/{id}", s.handleDeleteProxy)
+	api.HandleFunc("POST /api/proxies/{id}/probe", s.handleProbeProxy)
+
+	api.HandleFunc("GET /api/country-exits", s.handleGetCountryExits)
+	api.HandleFunc("PUT /api/country-exits", s.handlePutCountryExits)
+
+	api.HandleFunc("GET /api/messages", s.handleListMessages)
+	api.HandleFunc("POST /api/messages/mark-read", s.handleMarkMessagesRead)
+
+	api.HandleFunc("GET /api/calls", s.handleListCalls)
+	api.HandleFunc("GET /api/sip/status", s.handleSIPStatus)
+	api.HandleFunc("GET /api/logs", s.handleLogs)
+	api.HandleFunc("GET /api/events", s.handleEvents)
+	api.HandleFunc("GET /api/settings", s.handleGetSettings)
+	api.HandleFunc("PUT /api/settings", s.handlePutSettings)
+
+	mux.Handle("/api/", s.requireAuth(api))
+
+	sub, _ := fs.Sub(staticFS, "static")
+	mux.Handle("/", http.FileServer(http.FS(sub)))
+	return mux
+}
+
+func (s *Server) authRequired() bool {
+	return s.cfg.AdminPassword != ""
+}
+
+func (s *Server) isAuthed(r *http.Request) bool {
+	if !s.authRequired() {
 		return true
 	}
-	if s.cfg.Token != "" {
-		if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && equal(bearer, s.cfg.Token) {
-			return true
-		}
-		if q := r.URL.Query().Get("token"); q != "" && equal(q, s.cfg.Token) {
-			return true
-		}
+	c, err := r.Cookie("vgw_session")
+	if err != nil || c.Value == "" {
+		return false
 	}
-	if s.cfg.Username != "" {
-		if user, pass, ok := r.BasicAuth(); ok && equal(user, s.cfg.Username) && equal(pass, s.cfg.Password) {
-			return true
-		}
-	}
-	return false
+	s.mu.RLock()
+	exp, ok := s.sessions[c.Value]
+	s.mu.RUnlock()
+	return ok && time.Now().UTC().Before(exp)
 }
 
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
-}
-
-func writeError(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, map[string]string{"error": err.Error()})
-}
-
-func (s *Server) sim(r *http.Request) (string, SIM, error) {
-	id := r.URL.Query().Get("sim")
-	if id == "" && len(s.order) > 0 {
-		id = s.order[0]
-	}
-	sim, ok := s.sims[id]
-	if !ok {
-		return "", nil, errors.New("unknown sim")
-	}
-	return id, sim, nil
-}
-
-func (s *Server) handleSIMs(w http.ResponseWriter, _ *http.Request) {
-	out := make([]json.RawMessage, 0, len(s.order))
-	for _, id := range s.order {
-		out = append(out, s.sims[id].Status())
-	}
-	writeJSON(w, http.StatusOK, out)
-}
-
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	_, sim, err := s.sim(r)
-	if err != nil {
-		writeError(w, http.StatusNotFound, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(sim.Status())
-}
-
-func (s *Server) handleStartStop(start bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		_, sim, err := s.sim(r)
-		if err != nil {
-			writeError(w, http.StatusNotFound, err)
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAuthed(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
 			return
 		}
-		if start {
-			err = sim.Start()
-		} else {
-			err = sim.Stop()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func readJSON(r *http.Request, dst any) error {
+	defer func() { _ = r.Body.Close() }()
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	return dec.Decode(dst)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	ps := s.proxies.Status()
+	lines, _ := s.store.ListLines()
+	proxies, _ := s.store.ListProxies()
+	unread, _ := s.store.CountUnreadMessages()
+	regCount := 0
+	if s.sip != nil {
+		regCount = len(s.sip.Registrations())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"version":            s.cfg.Version,
+		"amr_nb":             mobilecore.AMRNBAvailable(),
+		"pcsc_available":     s.pcsc != nil && s.pcsc.Available(),
+		"sing_box_available": ps.Available,
+		"sing_box_version":   ps.Version,
+		"sing_box_running":   ps.Running,
+		"sing_box_active":    ps.ActiveCount,
+		"sip_port":           s.cfg.SIPPort,
+		"sip_advertise_ip":   s.cfg.SIPAdvertise,
+		"rtp_start":          s.cfg.RTPStart,
+		"rtp_end":            s.cfg.RTPEnd,
+		"lines_count":        len(lines),
+		"proxies_count":      len(proxies),
+		"unread_sms":         unread,
+		"sip_registrations":  regCount,
+	})
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"required":      s.authRequired(),
+		"authenticated": s.isAuthed(r),
+	})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.authRequired() {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body"})
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(req.Password), []byte(s.cfg.AdminPassword)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid password"})
+		return
+	}
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	tok := hex.EncodeToString(b)
+	s.mu.Lock()
+	s.sessions[tok] = time.Now().UTC().Add(7 * 24 * time.Hour)
+	s.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{
+		Name:     "vgw_session",
+		Value:    tok,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   7 * 24 * 3600,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie("vgw_session"); err == nil && c.Value != "" {
+		s.mu.Lock()
+		delete(s.sessions, c.Value)
+		s.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{Name: "vgw_session", Value: "", Path: "/", MaxAge: -1})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListReaders(w http.ResponseWriter, r *http.Request) {
+	if s.pcsc == nil {
+		writeJSON(w, http.StatusOK, []pcsc.ReaderInfo{})
+		return
+	}
+	readers, err := s.pcsc.ListReaders(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"readers": []pcsc.ReaderInfo{}, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"readers": readers})
+}
+
+func (s *Server) handleProbeReader(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		USBPath string `json:"usb_path"`
+		Name    string `json:"name"`
+		Index   *int   `json:"index"`
+		PIN     string `json:"pin"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	info, err := s.pcsc.ProbeReader(r.Context(), pcsc.Selector{USBPath: req.USBPath, Name: req.Name, Index: req.Index}, req.PIN)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "reader": info})
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func sanitizeLineForAPI(l store.Line) store.Line {
+	l.PIN = ""
+	return l
+}
+
+func (s *Server) handleListLines(w http.ResponseWriter, _ *http.Request) {
+	lines, err := s.store.ListLines()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	statuses := make(map[string]gateway.LineStatus)
+	if s.gw != nil {
+		for _, st := range s.gw.LineStatuses() {
+			statuses[st.LineID] = st
 		}
-		if err != nil {
-			writeError(w, http.StatusConflict, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, json.RawMessage(sim.Status()))
 	}
+	out := make([]map[string]any, 0, len(lines))
+	for _, l := range lines {
+		out = append(out, map[string]any{
+			"line":   sanitizeLineForAPI(l),
+			"status": statuses[l.ID],
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
 
-// handleTestEgress runs a UDP health check through the SIM's egress now
-// (bringing it up if needed) and returns the egress state.
-func (s *Server) handleTestEgress(w http.ResponseWriter, r *http.Request) {
-	_, sim, err := s.sim(r)
-	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+func (s *Server) handleCreateLine(w http.ResponseWriter, r *http.Request) {
+	var req store.Line
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	out, err := sim.TestEgress(r.Context())
+	created, err := s.store.CreateLine(req)
 	if err != nil {
-		writeError(w, http.StatusConflict, err)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	if created.Enabled && s.gw != nil {
+		go func(id string) { _ = s.gw.StartLine(context.Background(), id) }(created.ID)
+	}
+	writeJSON(w, http.StatusCreated, sanitizeLineForAPI(created))
 }
 
-func limit(r *http.Request) int {
-	n, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	return n
+func (s *Server) handleUpdateLine(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetLine(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	var req struct {
+		Name                 *string `json:"name"`
+		Enabled              *bool   `json:"enabled"`
+		ReaderPort           *string `json:"reader_port"`
+		ReaderName           *string `json:"reader_name"`
+		ICCID                *string `json:"iccid"`
+		IMSI                 *string `json:"imsi"`
+		MCC                  *string `json:"mcc"`
+		MNC                  *string `json:"mnc"`
+		MSISDN               *string `json:"msisdn"`
+		SMSC                 *string `json:"smsc"`
+		IMEI                 *string `json:"imei"`
+		PIN                  *string `json:"pin"`
+		EPDGOverride         *string `json:"epdg_override"`
+		APNOverride          *string `json:"apn_override"`
+		CarrierOverridesYAML *string `json:"carrier_overrides_yaml"`
+		ProxyMode            *string `json:"proxy_mode"`
+		ProxyID              *string `json:"proxy_id"`
+		SIPUsername          *string `json:"sip_username"`
+		SIPPassword          *string `json:"sip_password"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if req.Name != nil {
+		existing.Name = *req.Name
+	}
+	if req.Enabled != nil {
+		existing.Enabled = *req.Enabled
+	}
+	if req.ReaderPort != nil {
+		existing.ReaderPort = *req.ReaderPort
+	}
+	if req.ReaderName != nil {
+		existing.ReaderName = *req.ReaderName
+	}
+	if req.ICCID != nil {
+		existing.ICCID = *req.ICCID
+	}
+	if req.IMSI != nil {
+		existing.IMSI = *req.IMSI
+	}
+	if req.MCC != nil {
+		existing.MCC = *req.MCC
+	}
+	if req.MNC != nil {
+		existing.MNC = *req.MNC
+	}
+	if req.MSISDN != nil {
+		existing.MSISDN = *req.MSISDN
+	}
+	if req.SMSC != nil {
+		existing.SMSC = *req.SMSC
+	}
+	if req.IMEI != nil {
+		existing.IMEI = *req.IMEI
+	}
+	if req.PIN != nil {
+		existing.PIN = *req.PIN
+	}
+	if req.EPDGOverride != nil {
+		existing.EPDGOverride = *req.EPDGOverride
+	}
+	if req.APNOverride != nil {
+		existing.APNOverride = *req.APNOverride
+	}
+	if req.CarrierOverridesYAML != nil {
+		existing.CarrierOverridesYAML = *req.CarrierOverridesYAML
+	}
+	if req.ProxyMode != nil {
+		existing.ProxyMode = *req.ProxyMode
+	}
+	if req.ProxyID != nil {
+		existing.ProxyID = *req.ProxyID
+	}
+	if req.SIPUsername != nil {
+		existing.SIPUsername = *req.SIPUsername
+	}
+	if req.SIPPassword != nil {
+		existing.SIPPassword = *req.SIPPassword
+	}
+	updated, err := s.store.UpdateLine(existing)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, sanitizeLineForAPI(updated))
 }
 
-func (s *Server) handleListSMS(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.ListSMS(r.Context(), r.URL.Query().Get("sim"), limit(r))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+func (s *Server) handleDeleteLine(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.gw != nil {
+		_ = s.gw.StopLine(id)
+	}
+	if err := s.store.DeleteLine(id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.ListCalls(r.Context(), r.URL.Query().Get("sim"), limit(r))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+func (s *Server) handleStartLine(w http.ResponseWriter, r *http.Request) {
+	if err := s.gw.StartLine(r.Context(), r.PathValue("id")); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// handleNotifications lists the outbox (?status=pending|failed|sent) with
-// per-status counts.
-func (s *Server) handleNotifications(w http.ResponseWriter, r *http.Request) {
-	if s.notify == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"stats": map[string]int{}, "items": []notify.Item{}})
+func (s *Server) handleStopLine(w http.ResponseWriter, r *http.Request) {
+	if err := s.gw.DisableLine(r.PathValue("id")); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	status := r.URL.Query().Get("status")
-	switch status {
-	case "", notify.StatusPending, notify.StatusFailed, notify.StatusSent:
-	default:
-		writeError(w, http.StatusBadRequest, errors.New("status must be pending, failed or sent"))
-		return
-	}
-	items, err := s.notify.List(r.Context(), status, limit(r))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	stats, err := s.notify.Stats(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "items": items})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// handleNotificationRetry re-queues one row ({"id":N}) or every failed row
-// ({"all":true}) now.
-func (s *Server) handleNotificationRetry(w http.ResponseWriter, r *http.Request) {
-	if s.notify == nil {
-		writeError(w, http.StatusNotFound, errors.New("notifications are not configured"))
+func (s *Server) handleReconnectLine(w http.ResponseWriter, r *http.Request) {
+	if err := s.gw.ReconnectLine(r.Context(), r.PathValue("id")); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	var body struct {
-		ID  int64 `json:"id"`
-		All bool  `json:"all"`
-	}
-	if err := decodeBody(r, &body); err != nil || (body.ID <= 0) == !body.All {
-		writeError(w, http.StatusBadRequest, errors.New(`send {"id":N} or {"all":true}`))
-		return
-	}
-	moved, err := s.notify.Retry(r.Context(), body.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]int64{"requeued": moved})
-}
-
-func decodeBody(r *http.Request, into any) error {
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
-	decoder.DisallowUnknownFields()
-	return decoder.Decode(into)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleSendSMS(w http.ResponseWriter, r *http.Request) {
-	_, sim, err := s.sim(r)
-	if err != nil {
-		writeError(w, http.StatusNotFound, err)
-		return
-	}
-	var body struct {
+	var req struct {
 		To   string `json:"to"`
 		Text string `json:"text"`
 	}
-	if err := decodeBody(r, &body); err != nil || strings.TrimSpace(body.To) == "" || body.Text == "" {
-		writeError(w, http.StatusBadRequest, errors.New("to and text are required"))
+	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.To) == "" || req.Text == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "recipient and text are required"})
 		return
 	}
-	out, err := sim.SendSMS(r.Context(), strings.TrimSpace(body.To), body.Text)
+	msg, err := s.gw.SendSMS(r.Context(), r.PathValue("id"), req.To, req.Text)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "message": msg})
 		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, msg)
 }
 
-func (s *Server) handleCall(w http.ResponseWriter, r *http.Request) {
-	_, sim, err := s.sim(r)
-	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+func (s *Server) handleDial(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Peer string `json:"peer"`
+	}
+	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Peer) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "peer is required"})
 		return
 	}
-	var body struct {
-		Action string `json:"action"`
-		Peer   string `json:"peer"`
-		Digit  string `json:"digit"`
-	}
-	if err := decodeBody(r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := s.gw.ManualDial(r.Context(), r.PathValue("id"), req.Peer); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	out, err := sim.CallAction(body.Action, strings.TrimSpace(body.Peer), body.Digit)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// lockedWriter serializes WebSocket frame writes from the PCM pump and the
-// control-frame handler.
-type lockedWriter struct {
-	mu sync.Mutex
-	w  io.Writer
-}
-
-func (l *lockedWriter) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.w.Write(p)
-}
-
-// handleAudio bridges call audio over a WebSocket: binary messages in both
-// directions are 8 kHz mono s16le PCM, 320 bytes (20 ms) per frame. Only one
-// client may hold the audio bridge at a time.
-func (s *Server) handleAudio(w http.ResponseWriter, r *http.Request) {
-	_, sim, err := s.sim(r)
-	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+func (s *Server) handleHangup(w http.ResponseWriter, r *http.Request) {
+	if err := s.gw.Hangup(r.Context(), r.PathValue("id")); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	release, ok := sim.AcquireAudio()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func sanitizeProxyForAPI(p store.Proxy) map[string]any {
+	return map[string]any{
+		"id":              p.ID,
+		"name":            p.Name,
+		"protocol":        p.Protocol,
+		"redacted_uri":    proxy.RedactURI(p.RawURI),
+		"server_display":  p.ServerDisplay,
+		"country":         p.Country,
+		"local_port":      p.LocalPort,
+		"enabled":         p.Enabled,
+		"last_latency_ms": p.LastLatencyMs,
+		"last_exit_ip":    p.LastExitIP,
+		"last_error":      p.LastError,
+		"last_checked_at": p.LastCheckedAt,
+		"created_at":      p.CreatedAt,
+		"updated_at":      p.UpdatedAt,
+	}
+}
+
+func (s *Server) handleListProxies(w http.ResponseWriter, _ *http.Request) {
+	list, err := s.store.ListProxies()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	items := make([]map[string]any, 0, len(list))
+	for _, p := range list {
+		items = append(items, sanitizeProxyForAPI(p))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": s.proxies.Status(),
+		"items":  items,
+	})
+}
+
+func (s *Server) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name    string `json:"name"`
+		URI     string `json:"uri"`
+		Country string `json:"country"`
+		Enabled *bool  `json:"enabled"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	parsed, err := proxy.ParseShareURI(req.URI)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = parsed.Name
+	}
+	country := strings.TrimSpace(req.Country)
+	if country == "" {
+		country = parsed.CountryHint
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	created, err := s.store.CreateProxy(store.Proxy{
+		Name:          name,
+		Protocol:      parsed.Protocol,
+		RawURI:        parsed.RawURI,
+		ServerDisplay: parsed.ServerDisplay,
+		OutboundJSON:  parsed.OutboundJSON,
+		Country:       country,
+		Enabled:       enabled,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	reloadErr := s.proxies.Reload()
+	created, _ = s.store.GetProxy(created.ID)
+	resp := sanitizeProxyForAPI(created)
+	if reloadErr != nil {
+		resp["reload_warning"] = reloadErr.Error()
+	}
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (s *Server) handleImportProxies(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	lines := strings.Split(req.Text, "\n")
+	imported := make([]map[string]any, 0)
+	var errs []string
+	for idx, raw := range lines {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || strings.HasPrefix(raw, "#") {
+			continue
+		}
+		parsed, err := proxy.ParseShareURI(raw)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("line %d: %v", idx+1, err))
+			continue
+		}
+		created, err := s.store.CreateProxy(store.Proxy{
+			Name:          parsed.Name,
+			Protocol:      parsed.Protocol,
+			RawURI:        parsed.RawURI,
+			ServerDisplay: parsed.ServerDisplay,
+			OutboundJSON:  parsed.OutboundJSON,
+			Country:       parsed.CountryHint,
+			Enabled:       true,
+		})
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("line %d: %v", idx+1, err))
+			continue
+		}
+		imported = append(imported, sanitizeProxyForAPI(created))
+	}
+	reloadErr := s.proxies.Reload()
+	res := map[string]any{
+		"imported": len(imported),
+		"items":    imported,
+		"errors":   errs,
+	}
+	if reloadErr != nil {
+		res["reload_warning"] = reloadErr.Error()
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetProxy(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	var req struct {
+		Name    *string `json:"name"`
+		URI     *string `json:"uri"`
+		Country *string `json:"country"`
+		Enabled *bool   `json:"enabled"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if req.Name != nil {
+		existing.Name = *req.Name
+	}
+	if req.Country != nil {
+		existing.Country = *req.Country
+	}
+	if req.Enabled != nil {
+		existing.Enabled = *req.Enabled
+	}
+	if req.URI != nil && strings.TrimSpace(*req.URI) != "" {
+		parsed, err := proxy.ParseShareURI(*req.URI)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		existing.Protocol = parsed.Protocol
+		existing.RawURI = parsed.RawURI
+		existing.ServerDisplay = parsed.ServerDisplay
+		existing.OutboundJSON = parsed.OutboundJSON
+	}
+	updated, err := s.store.UpdateProxy(existing)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	reloadErr := s.proxies.Reload()
+	updated, _ = s.store.GetProxy(updated.ID)
+	resp := sanitizeProxyForAPI(updated)
+	if reloadErr != nil {
+		resp["reload_warning"] = reloadErr.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteProxy(r.PathValue("id")); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	_ = s.proxies.Reload()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleProbeProxy(w http.ResponseWriter, r *http.Request) {
+	res, err := s.proxies.ProbeProxy(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetCountryExits(w http.ResponseWriter, _ *http.Request) {
+	exits, err := s.store.ListCountryExits()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	m := make(map[string]string, len(exits))
+	for _, ce := range exits {
+		m[ce.CountryCode] = ce.ProxyID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"exits": m})
+}
+
+func (s *Server) handlePutCountryExits(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Exits map[string]string `json:"exits"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := s.store.SetCountryExits(req.Exits); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
+	lineID := r.URL.Query().Get("line_id")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	msgs, err := s.store.ListMessages(lineID, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": msgs})
+}
+
+func (s *Server) handleMarkMessagesRead(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		LineID string `json:"line_id"`
+	}
+	_ = readJSON(r, &req)
+	if err := s.store.MarkMessagesRead(req.LineID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request) {
+	lineID := r.URL.Query().Get("line_id")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	calls, err := s.store.ListCalls(lineID, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": calls})
+}
+
+func (s *Server) handleSIPStatus(w http.ResponseWriter, _ *http.Request) {
+	lines, _ := s.store.ListLines()
+	exts := make([]map[string]any, 0, len(lines))
+	for _, l := range lines {
+		exts = append(exts, map[string]any{
+			"line_id":      l.ID,
+			"name":         l.Name,
+			"msisdn":       l.MSISDN,
+			"sip_username": l.SIPUsername,
+			"sip_password": l.SIPPassword,
+		})
+	}
+	regs := []sipbridge.Registration{}
+	if s.sip != nil {
+		regs = s.sip.Registrations()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"port":          s.cfg.SIPPort,
+		"advertise_ip":  s.cfg.SIPAdvertise,
+		"rtp_range":     fmt.Sprintf("%d-%d", s.cfg.RTPStart, s.cfg.RTPEnd),
+		"extensions":    exts,
+		"registrations": regs,
+	})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 150
+	}
+	items := []gateway.LogEntry{}
+	if s.gw != nil {
+		items = s.gw.Logs(limit)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeError(w, http.StatusConflict, errors.New("audio is in use by another client"))
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	defer release()
-	conn, _, _, err := ws.UpgradeHTTP(r, w)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-	out := &lockedWriter{w: conn}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-
-	go func() { // downlink: core -> browser
-		defer cancel()
-		for ctx.Err() == nil {
-			frame := sim.ReadPCM()
-			if frame == nil {
-				continue
-			}
-			out.mu.Lock()
-			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			err := wsutil.WriteServerMessage(conn, ws.OpBinary, frame)
-			out.mu.Unlock()
-			if err != nil {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	ch, unsub := s.gw.Subscribe()
+	defer unsub()
+	_, _ = fmt.Fprintf(w, ": connected\n\n")
+	flusher.Flush()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, open := <-ch:
+			if !open {
 				return
 			}
-		}
-	}()
-
-	reader := &wsutil.Reader{Source: conn, State: ws.StateServerSide}
-	control := wsutil.ControlFrameHandler(out, ws.StateServerSide)
-	var pending []byte
-	for ctx.Err() == nil {
-		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		header, err := reader.NextFrame()
-		if err != nil {
-			return
-		}
-		if header.OpCode.IsControl() {
-			if err := control(header, reader); err != nil {
-				return
-			}
-			continue
-		}
-		data, err := io.ReadAll(io.LimitReader(reader, 64<<10))
-		if err != nil {
-			return
-		}
-		if header.OpCode != ws.OpBinary && header.OpCode != ws.OpContinuation {
-			continue
-		}
-		pending = append(pending, data...)
-		for len(pending) >= PCMFrameBytes {
-			// Errors (no active call yet) are expected; keep the socket.
-			_ = sim.WritePCM(append([]byte(nil), pending[:PCMFrameBytes]...))
-			pending = pending[PCMFrameBytes:]
+			b, _ := json.Marshal(ev)
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, string(b))
+			flusher.Flush()
 		}
 	}
 }
 
-// ListenAndServe runs the server until ctx ends.
-func ListenAndServe(ctx context.Context, cfg config.Web, handler http.Handler, log *slog.Logger) error {
-	srv := &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 10 * time.Second,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
-	listener, err := net.Listen("tcp", cfg.Listen)
+func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	all, err := s.store.AllSettings()
 	if err != nil {
-		return err
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
 	}
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdown)
-	}()
-	scheme := "http"
-	if cfg.TLSCert != "" {
-		scheme = "https"
+	if all["sip_advertise_ip"] == "" {
+		all["sip_advertise_ip"] = s.cfg.SIPAdvertise
 	}
-	log.Info("web panel listening", "url", scheme+"://"+listener.Addr().String()+"/", "tls", cfg.TLSCert != "")
-	if cfg.TLSCert != "" {
-		err = srv.ServeTLS(listener, cfg.TLSCert, cfg.TLSKey)
-	} else {
-		err = srv.Serve(listener)
+	writeJSON(w, http.StatusOK, map[string]any{"settings": all})
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Settings map[string]string `json:"settings"`
 	}
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
 	}
-	return err
+	for k, v := range req.Settings {
+		k = strings.TrimSpace(k)
+		if k == "sip_advertise_ip" {
+			s.cfg.SIPAdvertise = strings.TrimSpace(v)
+		}
+		if k != "" {
+			if err := s.store.SetSetting(k, strings.TrimSpace(v)); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

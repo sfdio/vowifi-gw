@@ -1,123 +1,74 @@
-name: ci
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
+    branches: [main]
 
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  packages: write
 
 jobs:
-  lint:
-    name: gofmt / go vet
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Ensure a C/C++ toolchain (AMR-NB is cgo C/C++)
-        run: command -v g++ >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++)
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            core/third_party/swu-go/go.sum
-      - name: gofmt
+          go-version: "1.26.x"
+          cache: true
+      - name: Install PC/SC dev headers
         run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "These files need gofmt:"
-            echo "$unformatted"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ libpcsclite-dev pkg-config
+      - name: Check gofmt
+        run: |
+          UNFMT=$(gofmt -l ./cmd ./internal)
+          if [ -n "$UNFMT" ]; then
+            echo "Unformatted files:"
+            echo "$UNFMT"
             exit 1
           fi
-      - name: go vet (CGO_ENABLED=0)
-        run: CGO_ENABLED=0 go vet ./...
-      - name: go vet (CGO_ENABLED=1)
-        run: CGO_ENABLED=1 go vet ./...
-      - name: go vet -tags strictconcat (known-limitation tests must keep compiling; they are expected to fail when run)
-        run: CGO_ENABLED=0 go vet -tags strictconcat ./internal/store/ ./internal/gateway/
-      - name: go vet (vendored swu-go module)
-        working-directory: core/third_party/swu-go
-        run: CGO_ENABLED=0 go vet ./...
+      - name: Vet and test (CGO=0)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go test ./...
+      - name: Vet, race test, and build (CGO=1, pcsc + built-in AMR-NB)
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go vet -tags pcsc ./...
+          go test -race -tags pcsc ./internal/... ./cmd/...
+          go test ./core/internal/vowifi/imscore -run "TestAMR"
+          go test ./core -run "TestEffective|TestSubscriber"
+          go build -tags pcsc -o /tmp/vowifi-gw ./cmd/vowifi-gw
 
-  test:
-    name: test (${{ matrix.runner }}, CGO_ENABLED=${{ matrix.cgo }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-        cgo: ["0", "1"]
-    runs-on: ${{ matrix.runner }}
-    env:
-      CGO_ENABLED: ${{ matrix.cgo }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Ensure a C/C++ toolchain (AMR-NB is cgo C/C++)
-        if: env.CGO_ENABLED == '1'
-        run: command -v g++ >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++)
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            core/third_party/swu-go/go.sum
-      - name: go build
-        run: go build ./...
-      - name: go test
-        run: go test -count=1 ./...
-      - name: go test (vendored swu-go module)
-        working-directory: core/third_party/swu-go
-        run: go test -count=1 ./...
-
-  pcsc:
-    name: PC/SC build (-tags pcsc, ${{ matrix.runner }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
-    env:
-      CGO_ENABLED: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - name: Ensure a C/C++ toolchain (AMR-NB is cgo C/C++)
-        if: env.CGO_ENABLED == '1'
-        run: command -v g++ >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++)
-      - name: Install libpcsclite-dev
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcsclite-dev pkg-config
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            core/third_party/swu-go/go.sum
-      - name: go vet -tags pcsc
-        run: go vet -tags pcsc ./...
-      - name: go build -tags pcsc
-        run: go build -tags pcsc -o /tmp/vowifid ./cmd/vowifid
-      - name: go test -tags pcsc
-        run: go test -count=1 -tags pcsc ./internal/...
-
-  race:
-    name: race detector (internal/...)
+  docker:
+    needs: test
     runs-on: ubuntu-latest
-    env:
-      CGO_ENABLED: "1"
     steps:
       - uses: actions/checkout@v4
-      - name: Ensure a C/C++ toolchain (AMR-NB is cgo C/C++)
-        if: env.CGO_ENABLED == '1'
-        run: command -v g++ >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends g++)
-      - uses: actions/setup-go@v5
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
         with:
-          go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            core/third_party/swu-go/go.sum
-      - name: go test -race
-        run: go test -count=1 -race ./internal/... ./core/internal/vowifi/imscore/
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ghcr.io/sfdio/vowifi-gw:latest
+            ghcr.io/sfdio/vowifi-gw:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

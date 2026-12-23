@@ -1,376 +1,177 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>vowifid</title>
-<style>
-  :root { --bg:#f6f7f9; --card:#fff; --fg:#1d2330; --muted:#6b7280; --ok:#15803d; --bad:#b91c1c; --acc:#2563eb; }
-  * { box-sizing: border-box; }
-  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background:var(--bg); color:var(--fg); }
-  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 16px; background:#111827; color:#fff; }
-  header h1 { font-size:16px; margin:0 12px 0 0; }
-  header input, header select { padding:4px 6px; }
-  main { display:grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap:12px; padding:12px; }
-  section { background:var(--card); border-radius:8px; padding:12px; box-shadow:0 1px 2px rgba(0,0,0,.08); }
-  h2 { font-size:15px; margin:0 0 8px; }
-  .row { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0; align-items:center; }
-  input[type=text], textarea { flex:1; min-width:120px; padding:6px; border:1px solid #d1d5db; border-radius:6px; font:inherit; }
-  textarea { width:100%; min-height:60px; }
-  button { padding:6px 10px; border:0; border-radius:6px; background:var(--acc); color:#fff; cursor:pointer; font:inherit; }
-  button.secondary { background:#4b5563; } button.danger { background:var(--bad); } button.ok { background:var(--ok); }
-  button:disabled { opacity:.45; cursor:not-allowed; }
-  .kv { display:grid; grid-template-columns: 130px 1fr; gap:2px 8px; }
-  .kv div:nth-child(odd) { color:var(--muted); }
-  .yes { color:var(--ok); font-weight:600; } .no { color:var(--bad); font-weight:600; }
-  .pad { display:grid; grid-template-columns: repeat(4, 44px); gap:4px; }
-  .pad button { padding:8px 0; background:#374151; }
-  .list { max-height:360px; overflow:auto; border-top:1px solid #eee; }
-  .item { padding:6px 0; border-bottom:1px solid #eee; white-space:pre-wrap; word-break:break-word; }
-  .meta { color:var(--muted); font-size:12px; }
-  #msg { padding:6px 16px; color:#fff; background:var(--bad); display:none; }
-  table { width:100%; border-collapse:collapse; font-size:13px; } td, th { text-align:left; padding:4px; border-bottom:1px solid #eee; }
-</style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>VoWiFi SIP Gateway</title>
+  <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-<header>
-  <h1>vowifid</h1>
-  <label>SIM <select id="sim"></select></label>
-  <label>Token <input id="token" type="password" size="14" placeholder="(Basic 认证可留空)"></label>
-  <button class="secondary" id="saveToken">保存</button>
-  <span id="phase"></span>
-</header>
-<div id="msg"></div>
-<main>
-  <section>
-    <h2>状态</h2>
-    <div class="kv" id="status"></div>
-    <div class="row">
-      <button class="ok" id="start">启动</button>
-      <button class="danger" id="stop">停止</button>
+  <div id="login-screen" class="login-screen hidden">
+    <div class="login-card">
+      <h1>VoWiFi SIP 网关</h1>
+      <p class="muted">请输入管理员密码解锁管理台</p>
+      <input id="login-password" type="password" placeholder="管理员密码" />
+      <button id="login-btn" class="btn primary">登录</button>
+      <div id="login-error" class="error-text"></div>
     </div>
-  </section>
-  <section>
-    <h2>出口（Egress）</h2>
-    <div class="kv" id="egress"></div>
-    <div class="row">
-      <button class="secondary" id="egressTest">测试出口</button>
-      <span class="meta" id="egressMsg"></span>
+  </div>
+
+  <div id="app" class="app hidden">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot"></span>
+        <div>
+          <div class="brand-title">VoWiFi SIP 网关</div>
+          <div id="health-summary" class="brand-sub">正在连接后端…</div>
+        </div>
+      </div>
+      <nav class="tabs">
+        <button class="tab active" data-tab="lines">概览与线路</button>
+        <button class="tab" data-tab="sms">短信中心</button>
+        <button class="tab" data-tab="proxies">代理与国家出口</button>
+        <button class="tab" data-tab="sip">SIP 分机与通话</button>
+        <button class="tab" data-tab="logs">日志与设置</button>
+      </nav>
+      <button id="logout-btn" class="btn ghost hidden">退出</button>
+    </header>
+
+    <main class="container">
+      <section id="tab-lines" class="panel">
+        <div class="stats-grid" id="stats-grid"></div>
+        <div class="card">
+          <div class="card-head">
+            <h2>物理读卡器 (PC/SC)</h2>
+            <button id="refresh-readers" class="btn">刷新读卡器</button>
+          </div>
+          <div id="readers-list" class="list-grid"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>SIM 线路</h2>
+            <button id="open-add-line" class="btn primary">+ 添加线路</button>
+          </div>
+          <div id="lines-list" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <section id="tab-sms" class="panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h2>发送短信</h2>
+            <button id="mark-read-btn" class="btn">全部标为已读</button>
+          </div>
+          <div class="form-row">
+            <select id="sms-line"></select>
+            <input id="sms-to" placeholder="目标号码，如 +18005550199" />
+            <input id="sms-text" placeholder="短信内容" class="flex-2" />
+            <button id="sms-send-btn" class="btn primary">发送</button>
+          </div>
+          <div id="sms-feedback" class="muted"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>短信记录</h2>
+            <button id="refresh-sms" class="btn">刷新</button>
+          </div>
+          <div id="sms-list" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <section id="tab-proxies" class="panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h2>批量导入节点（sing-box）</h2>
+          </div>
+          <p class="muted">每行一条链接，支持 VLESS / Reality、Hysteria2、Shadowsocks、Trojan、SOCKS5 或 sing-box outbound JSON。</p>
+          <textarea id="proxy-import-text" rows="4" placeholder="vless://...&#10;hy2://...&#10;ss://..."></textarea>
+          <div class="form-row mt-8">
+            <button id="proxy-import-btn" class="btn primary">导入并重载 sing-box</button>
+            <span id="singbox-status" class="muted"></span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>按国家自动出口（根据 SIM MCC 匹配）</h2></div>
+          <div id="country-exits-form" class="form-grid"></div>
+          <button id="save-country-exits" class="btn primary mt-8">保存国家出口映射</button>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>节点列表</h2>
+            <button id="refresh-proxies" class="btn">刷新</button>
+          </div>
+          <div id="proxies-list" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <section id="tab-sip" class="panel hidden">
+        <div class="card">
+          <h2>SIP 软电话接入指南（推荐 Linphone / Groundwire / Zoiper）</h2>
+          <p class="muted">本网关直接将 NekokoLPA 2 Go 内核桥接为标准 SIP/RTP (G.711 PCMA/PCMU + RFC4733 DTMF)，免除浏览器 WebRTC 转码与抖动。</p>
+          <div id="sip-server-info" class="kv-grid"></div>
+        </div>
+        <div class="card">
+          <h2>分机账号与在线客户端</h2>
+          <div id="sip-extensions-list" class="table-wrap"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>通话记录 (CDR)</h2><button id="refresh-calls" class="btn">刷新</button></div>
+          <div id="calls-list" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <section id="tab-logs" class="panel hidden">
+        <div class="card">
+          <h2>网关设置</h2>
+          <div class="form-row">
+            <label class="field">
+              <span>SIP 公告 IP（填 NAS 局域网/VPN IP）</span>
+              <input id="setting-adv-ip" placeholder="192.168.0.108" />
+            </label>
+            <button id="save-settings-btn" class="btn primary">保存</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>实时日志</h2>
+            <button id="refresh-logs" class="btn">刷新</button>
+          </div>
+          <pre id="logs-view" class="logs"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="line-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="line-modal-title">添加 SIM 线路</h2>
+        <button id="close-line-modal" class="btn ghost">关闭</button>
+      </div>
+      <div class="form-grid">
+        <label class="field"><span>线路名称</span><input id="l-name" placeholder="例如 RedPocket US" /></label>
+        <label class="field"><span>USB 物理端口</span><input id="l-port" placeholder="例如 1-9" /></label>
+        <label class="field"><span>MCC</span><input id="l-mcc" placeholder="310" /></label>
+        <label class="field"><span>MNC</span><input id="l-mnc" placeholder="280" /></label>
+        <label class="field"><span>SIM PIN（可选）</span><input id="l-pin" type="password" placeholder="留空表示不变/无 PIN" /></label>
+        <label class="field"><span>自定义 ePDG（留空自动）</span><input id="l-epdg" placeholder="自动匹配 Nekoko 运营商库" /></label>
+        <label class="field">
+          <span>代理模式</span>
+          <select id="l-proxy-mode">
+            <option value="auto">按国家自动出口</option>
+            <option value="proxy">指定代理节点</option>
+            <option value="direct">直连（不走代理）</option>
+          </select>
+        </label>
+        <label class="field"><span>指定代理节点</span><select id="l-proxy-id"></select></label>
+        <label class="field full"><span>高级：carrier_overrides_yaml（可选，ISIM 卡会自动生成）</span><textarea id="l-overrides" rows="3" placeholder="留空自动启用 ISIM 识别"></textarea></label>
+      </div>
+      <div class="form-row mt-8">
+        <button id="save-line-btn" class="btn primary">保存线路</button>
+      </div>
     </div>
-  </section>
-  <section>
-    <h2>通话</h2>
-    <div class="kv" id="callinfo"></div>
-    <div class="row">
-      <input type="text" id="peer" placeholder="号码，例如 +15550100001" autocomplete="off">
-      <button class="ok" id="dial">拨打</button>
-    </div>
-    <div class="row">
-      <button class="ok" id="answer">接听</button>
-      <button class="secondary" id="reject">拒接</button>
-      <button class="danger" id="hangup">挂断</button>
-    </div>
-    <div class="row">
-      <div class="pad" id="pad"></div>
-    </div>
-    <div class="row">
-      <button id="audio">🎧 连接音频</button>
-      <span class="meta" id="audiostate">未连接（需 HTTPS 或 localhost 才能使用麦克风）</span>
-    </div>
-  </section>
-  <section>
-    <h2>短信</h2>
-    <div class="row"><input type="text" id="smsTo" placeholder="收件人号码"></div>
-    <textarea id="smsText" placeholder="内容"></textarea>
-    <div class="row"><button id="smsSend">发送</button></div>
-    <div class="list" id="smsList"></div>
-  </section>
-  <section>
-    <h2>通话记录</h2>
-    <div class="list"><table><thead><tr><th>时间</th><th>方向</th><th>号码</th><th>状态</th></tr></thead><tbody id="callList"></tbody></table></div>
-  </section>
-  <section>
-    <h2>通知</h2>
-    <div class="row">
-      <span class="meta" id="notifyStats"></span>
-      <button class="secondary" id="notifyRetryAll">重试全部失败</button>
-    </div>
-    <div class="list"><table><thead><tr><th>时间</th><th>渠道</th><th>类型</th><th>状态</th><th>次数</th><th>下次重试 / 错误</th><th></th></tr></thead><tbody id="notifyList"></tbody></table></div>
-  </section>
-</main>
-<script>
-"use strict";
-const $ = (id) => document.getElementById(id);
-let token = localStorage.getItem("vowifid.token") || "";
-$("token").value = token;
-$("saveToken").onclick = () => { token = $("token").value.trim(); localStorage.setItem("vowifid.token", token); refreshAll(); };
+  </div>
 
-function showError(text) {
-  const m = $("msg");
-  if (!text) { m.style.display = "none"; return; }
-  m.textContent = text; m.style.display = "block";
-}
-
-async function api(path, options = {}) {
-  const headers = Object.assign({}, options.headers || {});
-  if (token) headers["Authorization"] = "Bearer " + token;
-  if (options.body) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, Object.assign({}, options, { headers, credentials: "same-origin" }));
-  let data = null;
-  try { data = await response.json(); } catch (_) {}
-  if (!response.ok) throw new Error((data && data.error) || ("HTTP " + response.status));
-  return data;
-}
-
-const sim = () => $("sim").value;
-const q = (path) => path + (path.includes("?") ? "&" : "?") + "sim=" + encodeURIComponent(sim());
-
-function kv(target, pairs) {
-  target.replaceChildren();
-  for (const [key, value] of pairs) {
-    const k = document.createElement("div"); k.textContent = key;
-    const v = document.createElement("div");
-    if (typeof value === "boolean") { v.textContent = value ? "是" : "否"; v.className = value ? "yes" : "no"; }
-    else v.textContent = value === undefined || value === null || value === "" ? "—" : String(value);
-    target.append(k, v);
-  }
-}
-
-async function loadSIMs() {
-  const sims = await api("/api/sims");
-  const select = $("sim"); const current = select.value;
-  select.replaceChildren();
-  for (const s of sims) { const o = document.createElement("option"); o.value = s.sim; o.textContent = s.sim; select.append(o); }
-  if (current) select.value = current;
-}
-
-const recoveryStates = { "": "正常", waiting: "等待重启", waiting_device: "等待设备/读卡器", gave_up: "已放弃（请手动启动）", config_error: "配置错误（不自动重试）" };
-function recoveryText(r) {
-  if (!r) return "";
-  if (!r.enabled) return "已关闭";
-  let text = (recoveryStates[r.state] ?? r.state) + " · 重启 " + r.restarts + " 次";
-  if (r.consecutive_failures) text += " · 连续失败 " + r.consecutive_failures;
-  if (r.next_retry_at) text += " · 下次 " + fmtTime(r.next_retry_at);
-  if (r.state && r.last_error) text += " · " + r.last_error;
-  return text;
-}
-
-const healthStates = { healthy: "正常", unhealthy: "异常", stopped: "未运行" };
-function healthText(h) {
-  if (!h) return "";
-  let text = (healthStates[h.state] ?? h.state);
-  if (h.since) text += " · 自 " + fmtTime(h.since);
-  if (h.reason) text += " · " + h.reason;
-  if (h.alert && h.alert.sent) text += " · 已告警";
-  return text;
-}
-function healthRows(h) {
-  if (!h) return [];
-  const sc = h.self_check;
-  return [
-    ["服务健康", healthText(h)], ["IMS 注册", !!h.ims_registered],
-    ["上次注册成功", h.last_register_at ? fmtTime(h.last_register_at) : ""], ["注册到期", h.registration_expires_at ? fmtTime(h.registration_expires_at) : ""],
-    ["IKE/IPsec 隧道", h.ike_sa_up ? "已建立" + (h.ike_up_since ? "（" + fmtTime(h.ike_up_since) + " 起）" : "") : "未建立"],
-    ["P-CSCF 可达", !!h.pcscf_reachable], ["P-CSCF 上次正常", h.pcscf_last_ok_at ? fmtTime(h.pcscf_last_ok_at) : ""],
-    ["P-CSCF 错误", h.pcscf_error ? h.pcscf_error + (h.pcscf_error_at ? "（" + fmtTime(h.pcscf_error_at) + "）" : "") : ""],
-    ["最近收短信", h.last_sms_in_at ? fmtTime(h.last_sms_in_at) : ""], ["最近发短信", h.last_sms_out_at ? fmtTime(h.last_sms_out_at) : ""],
-    ["最近通话", h.last_call_at ? fmtTime(h.last_call_at) : ""], ["连续失败", h.consecutive_failures || 0],
-    ["自检", sc ? "每 " + sc.interval + (sc.last_at ? " · 上次 " + fmtTime(sc.last_at) : "") + (sc.last_error ? " · " + sc.last_error : "") : "未开启"],
-  ];
-}
-
-let lastCallState = "";
-async function refreshStatus() {
-  const s = await api(q("/api/status"));
-  $("phase").textContent = "phase: " + s.phase;
-  kv($("status"), [
-    ["phase", s.phase], ["运行中", !!s.running], ["已注册", !!s.registered], ["可收发短信", !!s.messaging_ready],
-    ["可通话", !!s.call_ready], ["运营商", s.carrier], ["ePDG", s.epdg], ["本机号码", s.msisdn],
-    ["IKE 阶段", s.ike_stage], ["错误", s.error], ["自动恢复", recoveryText(s.recovery)],
-    ...healthRows(s.health),
-  ]);
-  renderEgress(s);
-  const c = s.call || {};
-  kv($("callinfo"), [
-    ["状态", c.state || "idle"], ["方向", c.direction], ["对方", c.peer], ["编码", c.codec],
-    ["保持", c.hold], ["媒体就绪", !!c.media_ready], ["会话定时器", c.session_expires ? c.session_expires + "s" + (c.session_refresher ? "（本端刷新）" : "") : ""],
-    ["RTP 收/发", (c.rtp_received || 0) + " / " + (c.rtp_transmitted || 0)], ["最近错误", c.last_error],
-  ]);
-  const state = c.state || "idle";
-  const live = !["idle", "ended", "failed", ""].includes(state);
-  $("dial").disabled = !s.call_ready || live;
-  $("answer").disabled = state !== "incoming";
-  $("reject").disabled = state !== "incoming";
-  $("hangup").disabled = !live;
-  if (state !== lastCallState) { lastCallState = state; refreshCalls().catch(() => {}); }
-}
-
-const egressStates = { idle: "未启动", starting: "启动中", up: "正常", down: "异常", error: "不可用（已阻断）", unchecked: "未检测" };
-function renderEgress(s) {
-  const e = s.egress;
-  if (!e) { kv($("egress"), [["出口", "直连（未配置代理）"]]); $("egressTest").disabled = true; return; }
-  $("egressTest").disabled = false;
-  const last = e.last_check || null;
-  let check = "";
-  if (last) check = fmtTime(last.at) + " · " + (last.ok ? "通过" : "失败");
-  kv($("egress"), [
-    ["代理", e.proxy + (e.kind ? "（" + e.kind + "）" : "")], ["节点", e.node || (e.node_select && e.node_select !== "auto" ? e.node_select : "")],
-    ["选择", e.node_select], ["协议", e.protocol], ["国家/地区", e.country], ["方式", e.mode],
-    ["本地端口", e.local_port || ""], ["SOCKS 地址", e.socks_addr], ["状态", egressStates[e.state] || e.state],
-    ["已阻断启动", s.egress_blocked === undefined ? "" : !!s.egress_blocked],
-    ["上次检测", check], ["延迟", last && last.ok ? last.latency_ms + " ms" : ""], ["重启次数", e.restarts],
-    ["订阅", e.subscription ? (e.subscription.nodes + " 个节点" + (e.subscription.fetched_at ? " · " + fmtTime(e.subscription.fetched_at) : "") + (e.subscription.error ? " · " + e.subscription.error : "")) : ""],
-    ["错误", e.error || (last && !last.ok ? last.error : "")],
-  ]);
-}
-$("egressTest").onclick = async () => {
-  $("egressTest").disabled = true; $("egressMsg").textContent = "检测中…";
-  try {
-    const e = await api(q("/api/egress/test"), { method: "POST" });
-    const last = e.last_check || {};
-    $("egressMsg").textContent = last.ok ? "UDP 正常，" + last.latency_ms + " ms" : "失败：" + (e.error || last.error || "未知");
-    showError("");
-  } catch (err) { $("egressMsg").textContent = "失败：" + err.message; }
-  $("egressTest").disabled = false; refreshStatus().catch(() => {});
-};
-
-function fmtTime(iso) { if (!iso) return ""; const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(); }
-
-async function refreshSMS() {
-  const list = await api(q("/api/sms"));
-  const box = $("smsList"); box.replaceChildren();
-  for (const m of list) {
-    const item = document.createElement("div"); item.className = "item";
-    const meta = document.createElement("div"); meta.className = "meta";
-    meta.textContent = (m.direction === "in" ? "← 来自 " : "→ 发往 ") + m.peer + " · " + fmtTime(m.at) + (m.state ? " · " + m.state : "");
-    const body = document.createElement("div"); body.textContent = m.content;
-    item.append(meta, body); box.append(item);
-  }
-}
-
-async function refreshCalls() {
-  const list = await api(q("/api/calls"));
-  const body = $("callList"); body.replaceChildren();
-  for (const c of list) {
-    const tr = document.createElement("tr");
-    for (const value of [fmtTime(c.started_at), c.direction === "incoming" ? "呼入" : "呼出", c.peer, c.state + (c.error ? "（" + c.error + "）" : "")]) {
-      const td = document.createElement("td"); td.textContent = value; tr.append(td);
-    }
-    body.append(tr);
-  }
-}
-
-const notifyStates = { pending: "待发送", failed: "失败", sent: "已发送" };
-async function refreshNotifications() {
-  const [pending, failed] = await Promise.all([api("/api/notifications?status=pending&limit=50"), api("/api/notifications?status=failed&limit=50")]);
-  const st = pending.stats || {};
-  $("notifyStats").textContent = "待发送 " + (st.pending || 0) + " · 失败 " + (st.failed || 0) + " · 已发送 " + (st.sent || 0);
-  $("notifyRetryAll").disabled = !(st.failed > 0);
-  const body = $("notifyList"); body.replaceChildren();
-  for (const n of [...failed.items, ...pending.items]) {
-    const tr = document.createElement("tr");
-    const detail = n.status === "pending" ? fmtTime(n.next_attempt_at) + (n.last_error ? " · " + n.last_error : "") : n.last_error;
-    for (const value of [fmtTime(n.created_at), n.channel, n.type + " · " + n.sim, notifyStates[n.status] || n.status, n.attempts, detail]) {
-      const td = document.createElement("td"); td.textContent = value; tr.append(td);
-    }
-    const td = document.createElement("td");
-    const b = document.createElement("button"); b.className = "secondary"; b.textContent = "重试";
-    b.onclick = () => retryNotification({ id: n.id });
-    td.append(b); tr.append(td); body.append(tr);
-  }
-}
-async function retryNotification(body) {
-  try { await api("/api/notifications/retry", { method: "POST", body: JSON.stringify(body) }); showError(""); }
-  catch (e) { showError("重试失败：" + e.message); }
-  refreshNotifications().catch(() => {});
-}
-$("notifyRetryAll").onclick = () => retryNotification({ all: true });
-
-async function call(action, extra = {}) {
-  try { await api(q("/api/call"), { method: "POST", body: JSON.stringify(Object.assign({ action }, extra)) }); showError(""); refreshStatus(); }
-  catch (e) { showError(action + "：" + e.message); }
-}
-$("dial").onclick = () => call("dial", { peer: $("peer").value.trim() });
-$("answer").onclick = () => call("answer");
-$("reject").onclick = () => call("reject");
-$("hangup").onclick = () => call("hangup");
-for (const d of "123A456B789C*0#D") {
-  const b = document.createElement("button"); b.textContent = d; b.onclick = () => call("dtmf", { digit: d }); $("pad").append(b);
-}
-$("start").onclick = async () => { try { await api(q("/api/start"), { method: "POST" }); showError(""); } catch (e) { showError(e.message); } refreshStatus(); };
-$("stop").onclick = async () => { try { await api(q("/api/stop"), { method: "POST" }); showError(""); } catch (e) { showError(e.message); } refreshStatus(); };
-$("smsSend").onclick = async () => {
-  try {
-    await api(q("/api/sms"), { method: "POST", body: JSON.stringify({ to: $("smsTo").value.trim(), text: $("smsText").value }) });
-    $("smsText").value = ""; showError(""); refreshSMS();
-  } catch (e) { showError("发送失败：" + e.message); }
-};
-$("sim").onchange = () => refreshAll();
-
-// ---- call audio: 8 kHz mono s16le, 320-byte (20 ms) frames over WebSocket ----
-let audio = null;
-async function audioStart() {
-  const ctx = new AudioContext({ sampleRate: 8000 });
-  const proto = location.protocol === "https:" ? "wss://" : "ws://";
-  const socket = new WebSocket(proto + location.host + q("/api/audio") + (token ? "&token=" + encodeURIComponent(token) : ""));
-  socket.binaryType = "arraybuffer";
-  const state = { ctx, socket, playAt: 0, stream: null, node: null };
-  socket.onmessage = (event) => {
-    if (!(event.data instanceof ArrayBuffer)) return;
-    const view = new DataView(event.data); const n = view.byteLength >> 1;
-    const buffer = ctx.createBuffer(1, n, 8000); const channel = buffer.getChannelData(0);
-    for (let i = 0; i < n; i++) channel[i] = view.getInt16(i * 2, true) / 32768;
-    const source = ctx.createBufferSource(); source.buffer = buffer; source.connect(ctx.destination);
-    const now = ctx.currentTime;
-    if (state.playAt < now + 0.02 || state.playAt > now + 0.4) state.playAt = now + 0.06; // jitter buffer ~60 ms
-    source.start(state.playAt); state.playAt += buffer.duration;
-  };
-  socket.onclose = () => audioStop("已断开");
-  socket.onopen = () => { $("audiostate").textContent = "已连接"; };
-  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-    try {
-      state.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-      const input = ctx.createMediaStreamSource(state.stream);
-      const node = ctx.createScriptProcessor(1024, 1, 1);
-      let pending = new Float32Array(0);
-      node.onaudioprocess = (event) => {
-        const data = event.inputBuffer.getChannelData(0);
-        const joined = new Float32Array(pending.length + data.length); joined.set(pending); joined.set(data, pending.length);
-        let offset = 0;
-        while (joined.length - offset >= 160) {
-          const frame = new ArrayBuffer(320); const view = new DataView(frame);
-          for (let i = 0; i < 160; i++) { const s = Math.max(-1, Math.min(1, joined[offset + i])); view.setInt16(i * 2, s < 0 ? s * 32768 : s * 32767, true); }
-          if (socket.readyState === WebSocket.OPEN) socket.send(frame);
-          offset += 160;
-        }
-        pending = joined.slice(offset);
-        event.outputBuffer.getChannelData(0).fill(0);
-      };
-      input.connect(node); node.connect(ctx.destination); state.node = node;
-    } catch (e) { $("audiostate").textContent = "仅收听（麦克风不可用：" + e.message + "）"; }
-  } else {
-    $("audiostate").textContent = "仅收听（非安全上下文无法使用麦克风）";
-  }
-  audio = state; $("audio").textContent = "🔇 断开音频";
-}
-function audioStop(text) {
-  if (!audio) return;
-  const a = audio; audio = null;
-  try { a.socket.close(); } catch (_) {}
-  if (a.node) a.node.disconnect();
-  if (a.stream) a.stream.getTracks().forEach((t) => t.stop());
-  a.ctx.close();
-  $("audio").textContent = "🎧 连接音频"; $("audiostate").textContent = text || "未连接";
-}
-$("audio").onclick = () => { if (audio) audioStop(); else audioStart().catch((e) => showError("音频：" + e.message)); };
-
-async function refreshAll() {
-  try { await loadSIMs(); await Promise.all([refreshStatus(), refreshSMS(), refreshCalls(), refreshNotifications()]); showError(""); }
-  catch (e) { showError(e.message === "unauthorized" ? "未授权：请填写 Token 或刷新页面进行 Basic 认证" : e.message); }
-}
-refreshAll();
-setInterval(() => { refreshStatus().catch(() => {}); }, 1000);
-setInterval(() => { refreshSMS().catch(() => {}); refreshNotifications().catch(() => {}); }, 5000);
-</script>
+  <script src="/app.js"></script>
 </body>
 </html>

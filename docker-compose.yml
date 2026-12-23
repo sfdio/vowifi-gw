@@ -1,0 +1,25 @@
+services:
+  vowifi-gw:
+    build: .
+    image: ghcr.io/sfdio/vowifi-gw:latest
+    container_name: vowifi-gw
+    restart: unless-stopped
+    # Host networking avoids Docker NAT issues on SIP/RTP UDP ports.
+    network_mode: host
+    environment:
+      VOWIFI_LISTEN_ADDR: "0.0.0.0:8090"
+      VOWIFI_DATA_DIR: "/data"
+      VOWIFI_SIP_PORT: "5068"
+      # Set this to your NAS LAN or VPN IP so SIP softphones receive reachable SDP.
+      VOWIFI_SIP_ADVERTISE_IP: "192.168.0.108"
+      VOWIFI_RTP_START: "20000"
+      VOWIFI_RTP_END: "20099"
+      # Optional: leave empty to disable WebUI login on trusted LAN/VPN.
+      VOWIFI_ADMIN_PASSWORD: ""
+    volumes:
+      - ./data:/data
+      # Option A (standalone USB reader): uncomment devices below and let entrypoint start pcscd.
+      # - /dev/bus/usb:/dev/bus/usb
+      # Option B (reuse an existing pcscd socket, e.g. host /run/pcscd or another container volume):
+      - /run/pcscd:/run/pcscd
+      - /sys/bus/usb:/sys/bus/usb:ro

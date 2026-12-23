@@ -1,26 +1,56 @@
-# syntax=docker/dockerfile:1
-# Build: docker build -t vowifid .   (cgo: PC/SC + AMR-NB compiled from core/third_party/opencore-amr)
-# Run (AT modem):  docker run -d --name vowifid --device /dev/ttyUSB2 \
-#   -v /etc/vowifid:/etc/vowifid:ro -v vowifid-data:/var/lib/vowifid -p 127.0.0.1:7575:7575 vowifid
-# Run (PC/SC): add -v /run/pcscd:/run/pcscd (host pcscd) .
-FROM golang:1.26-bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ libpcsclite-dev pkg-config && rm -rf /var/lib/apt/lists/*
+# ---- Stage 0: fetch sing-box musl binary for target architecture ----
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS singbox-fetcher
+ARG SING_BOX_VERSION=1.14.11
+ARG TARGETARCH=amd64
+RUN apk add --no-cache ca-certificates curl tar && \
+    case "${TARGETARCH}" in \
+      amd64) SB_ARCH="amd64" ;; \
+      arm64) SB_ARCH="arm64" ;; \
+      *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    mkdir -p /tmp/sb && \
+    curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-${SB_ARCH}-musl.tar.gz" -o /tmp/sing-box.tar.gz && \
+    tar -xzf /tmp/sing-box.tar.gz -C /tmp/sb && \
+    mv /tmp/sb/*/sing-box /out-sing-box && \
+    chmod 0755 /out-sing-box
+
+# ---- Stage 1: build Go binary with CGO AMR-NB + PC/SC ----
+FROM golang:1.26-trixie AS go-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      gcc g++ libpcsclite-dev pkg-config ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+
+ARG VERSION=0.1.0
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 COPY go.mod go.sum ./
-COPY core/third_party/swu-go/go.mod core/third_party/swu-go/go.sum core/third_party/swu-go/
+COPY core ./core
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=1 go build -tags pcsc -trimpath -ldflags "-s -w" -o /out/vowifid ./cmd/vowifid
+RUN CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -tags pcsc -trimpath -ldflags "-s -w" \
+    -o /out/vowifi-gw ./cmd/vowifi-gw
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends libpcsclite1 libstdc++6 ca-certificates && rm -rf /var/lib/apt/lists/* \
- && useradd --system --home /var/lib/vowifid --shell /usr/sbin/nologin vowifid \
- && mkdir -p /var/lib/vowifid /etc/vowifid && chown vowifid:vowifid /var/lib/vowifid && chmod 700 /var/lib/vowifid
-COPY --from=build /out/vowifid /usr/local/bin/vowifid
-COPY deploy/config.example.yaml /etc/vowifid/config.example.yaml
-# The serial device must be readable by this user (e.g. --group-add dialout's GID).
-USER vowifid
-VOLUME ["/var/lib/vowifid"]
-EXPOSE 7575
-ENTRYPOINT ["/usr/local/bin/vowifid"]
-CMD ["-config", "/etc/vowifid/config.yaml"]
+# ---- Stage 2: minimal runtime (Debian Trixie ships pcsc-lite 2.3.x) ----
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates tzdata pcscd libpcsclite1 libccid && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /data /run/pcscd
+
+COPY --from=go-builder /out/vowifi-gw /usr/local/bin/vowifi-gw
+COPY --from=singbox-fetcher /out-sing-box /usr/local/bin/sing-box
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/vowifi-gw /usr/local/bin/sing-box /usr/local/bin/entrypoint.sh
+
+ENV VOWIFI_LISTEN_ADDR=0.0.0.0:8090 \
+    VOWIFI_DATA_DIR=/data \
+    VOWIFI_SIP_PORT=5068 \
+    VOWIFI_RTP_START=20000 \
+    VOWIFI_RTP_END=20099 \
+    VOWIFI_SING_BOX_BIN=/usr/local/bin/sing-box
+
+VOLUME ["/data"]
+EXPOSE 8090/tcp 5068/udp 5068/tcp 20000-20099/udp
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

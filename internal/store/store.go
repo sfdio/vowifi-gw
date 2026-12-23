@@ -1,242 +1,790 @@
-// Package store persists SMS and the call log in SQLite (modernc.org/sqlite,
-// pure Go, no cgo).
 package store
 
 import (
-	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
-// Store wraps the SQLite database.
+var ErrNotFound = errors.New("store: not found")
+
 type Store struct {
 	db *sql.DB
 }
 
-// SMS is one stored message.
-type SMS struct {
-	ID        int64  `json:"id"`
-	SIM       string `json:"sim"`
-	MessageID string `json:"message_id"`
-	Direction string `json:"direction"` // "in" or "out"
-	Peer      string `json:"peer"`
-	Content   string `json:"content"`
-	At        string `json:"at"`
-	State     string `json:"state,omitempty"`
+type Line struct {
+	ID                   string    `json:"id"`
+	Name                 string    `json:"name"`
+	Enabled              bool      `json:"enabled"`
+	ReaderPort           string    `json:"reader_port"`
+	ReaderName           string    `json:"reader_name"`
+	ICCID                string    `json:"iccid"`
+	IMSI                 string    `json:"imsi"`
+	MCC                  string    `json:"mcc"`
+	MNC                  string    `json:"mnc"`
+	MSISDN               string    `json:"msisdn"`
+	SMSC                 string    `json:"smsc"`
+	IMEI                 string    `json:"imei"`
+	PIN                  string    `json:"pin,omitempty"`
+	HasPIN               bool      `json:"has_pin"`
+	EPDGOverride         string    `json:"epdg_override"`
+	APNOverride          string    `json:"apn_override"`
+	CarrierOverridesYAML string    `json:"carrier_overrides_yaml"`
+	ProxyMode            string    `json:"proxy_mode"` // auto | proxy | direct
+	ProxyID              string    `json:"proxy_id"`
+	SIPUsername          string    `json:"sip_username"`
+	SIPPassword          string    `json:"sip_password"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
-// Call is one call-log row.
-type Call struct {
-	ID         int64  `json:"id"`
-	SIM        string `json:"sim"`
-	CallID     string `json:"call_id"`
-	Direction  string `json:"direction"`
-	Peer       string `json:"peer"`
-	State      string `json:"state"`
-	StartedAt  string `json:"started_at"`
-	AnsweredAt string `json:"answered_at,omitempty"`
-	EndedAt    string `json:"ended_at,omitempty"`
-	Error      string `json:"error,omitempty"`
+type Proxy struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	Protocol      string     `json:"protocol"`
+	RawURI        string     `json:"raw_uri,omitempty"`
+	ServerDisplay string     `json:"server_display"`
+	OutboundJSON  string     `json:"outbound_json,omitempty"`
+	Country       string     `json:"country"`
+	LocalPort     int        `json:"local_port"`
+	Enabled       bool       `json:"enabled"`
+	LastLatencyMs int        `json:"last_latency_ms"`
+	LastExitIP    string     `json:"last_exit_ip"`
+	LastError     string     `json:"last_error"`
+	LastCheckedAt *time.Time `json:"last_checked_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
-const schema = `
-PRAGMA journal_mode=WAL;
-PRAGMA busy_timeout=5000;
-CREATE TABLE IF NOT EXISTS sms (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  sim TEXT NOT NULL,
-  message_id TEXT NOT NULL,
-  direction TEXT NOT NULL CHECK (direction IN ('in','out')),
-  peer TEXT NOT NULL,
-  content TEXT NOT NULL,
-  at TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT '',
-  incomplete INTEGER NOT NULL DEFAULT 0,
-  UNIQUE (sim, direction, message_id)
-);
-CREATE TABLE IF NOT EXISTS calls (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  sim TEXT NOT NULL,
-  call_id TEXT NOT NULL,
-  direction TEXT NOT NULL,
-  peer TEXT NOT NULL,
-  state TEXT NOT NULL,
-  started_at TEXT NOT NULL,
-  answered_at TEXT NOT NULL DEFAULT '',
-  ended_at TEXT NOT NULL DEFAULT '',
-  error TEXT NOT NULL DEFAULT '',
-  UNIQUE (sim, call_id)
-);
-CREATE INDEX IF NOT EXISTS sms_at ON sms(at);
-CREATE INDEX IF NOT EXISTS calls_started ON calls(started_at);
-`
+type CountryExit struct {
+	CountryCode string    `json:"country_code"`
+	ProxyID     string    `json:"proxy_id"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
 
-// Open opens (and migrates) the database at path.
+type Message struct {
+	ID        string    `json:"id"`
+	LineID    string    `json:"line_id"`
+	Direction string    `json:"direction"` // in | out
+	Peer      string    `json:"peer"`
+	Body      string    `json:"body"`
+	Status    string    `json:"status"` // received | sent | failed
+	DedupKey  string    `json:"dedup_key,omitempty"`
+	Read      bool      `json:"read"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type CallRecord struct {
+	ID          string     `json:"id"`
+	LineID      string     `json:"line_id"`
+	CallID      string     `json:"call_id"`
+	Direction   string     `json:"direction"` // in | out
+	Peer        string     `json:"peer"`
+	State       string     `json:"state"`
+	Codec       string     `json:"codec"`
+	Reason      string     `json:"reason"`
+	StartedAt   time.Time  `json:"started_at"`
+	AnsweredAt  *time.Time `json:"answered_at,omitempty"`
+	EndedAt     *time.Time `json:"ended_at,omitempty"`
+	DurationSec int        `json:"duration_sec"`
+}
+
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	if path == "" {
+		return nil, errors.New("store: database path is empty")
+	}
+	if path != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			return nil, fmt.Errorf("store: mkdir %s: %w", filepath.Dir(path), err)
+		}
+	}
+	dsn := path
+	if path != ":memory:" {
+		dsn = path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
+		return nil, fmt.Errorf("store: open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	if path == ":memory:" {
+		if _, err := db.Exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
-	db.SetMaxOpenConns(1) // serialize writers; SQLite is single-writer anyway.
-	if _, err := db.Exec(schema + concatSchema + healthSchema); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("store: migrate: %w", err)
-	}
-	if err := migrateConcat(context.Background(), db); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("store: migrate sms_parts: %w", err)
-	}
-	// Messages are private: keep the database owner-only.
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		_ = os.Chmod(path+suffix, 0o600)
-	}
-	return &Store{db: db}, nil
+	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
-
-// DB exposes the database to packages that keep their own tables in it
-// (the notification outbox).
-func (s *Store) DB() *sql.DB { return s.db }
-
-// ErrEmptyMessageID guards the uniqueness contract of the core ABI.
-var ErrEmptyMessageID = errors.New("store: message_id is required")
-
-// SaveSMS stores a message idempotently: a duplicate message_id is not an
-// error and reports inserted=false. It returns only after the commit.
-func (s *Store) SaveSMS(ctx context.Context, m SMS) (inserted bool, err error) {
-	if m.MessageID == "" {
-		return false, ErrEmptyMessageID
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
 	}
-	if m.At == "" {
-		m.At = time.Now().UTC().Format(time.RFC3339)
-	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO sms (sim, message_id, direction, peer, content, at, state) VALUES (?,?,?,?,?,?,?) ON CONFLICT (sim, direction, message_id) DO NOTHING`,
-		m.SIM, m.MessageID, m.Direction, m.Peer, m.Content, m.At, m.State)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	return s.db.Close()
 }
 
-// SaveInboundSMS stores a received message and runs hook (the notification
-// outbox insert) in the same transaction. hook also runs when the message
-// is a duplicate: its outbox insert is idempotent, and this re-queues a
-// notification lost by an earlier crash between storing and queuing.
-// The caller acknowledges the SMS to the network only after a nil return.
-func (s *Store) SaveInboundSMS(ctx context.Context, m SMS, hook OutboxHook) (inserted bool, err error) {
-	if m.MessageID == "" {
-		return false, ErrEmptyMessageID
+func (s *Store) migrate() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS proxies (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			protocol TEXT NOT NULL,
+			raw_uri TEXT NOT NULL DEFAULT '',
+			server_display TEXT NOT NULL DEFAULT '',
+			outbound_json TEXT NOT NULL,
+			country TEXT NOT NULL DEFAULT '',
+			local_port INTEGER NOT NULL DEFAULT 0,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			last_latency_ms INTEGER NOT NULL DEFAULT 0,
+			last_exit_ip TEXT NOT NULL DEFAULT '',
+			last_error TEXT NOT NULL DEFAULT '',
+			last_checked_at INTEGER,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS country_exits (
+			country_code TEXT PRIMARY KEY,
+			proxy_id TEXT NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS lines (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 0,
+			reader_port TEXT NOT NULL DEFAULT '',
+			reader_name TEXT NOT NULL DEFAULT '',
+			iccid TEXT NOT NULL DEFAULT '',
+			imsi TEXT NOT NULL DEFAULT '',
+			mcc TEXT NOT NULL DEFAULT '',
+			mnc TEXT NOT NULL DEFAULT '',
+			msisdn TEXT NOT NULL DEFAULT '',
+			smsc TEXT NOT NULL DEFAULT '',
+			imei TEXT NOT NULL DEFAULT '',
+			pin TEXT NOT NULL DEFAULT '',
+			epdg_override TEXT NOT NULL DEFAULT '',
+			apn_override TEXT NOT NULL DEFAULT '',
+			carrier_overrides_yaml TEXT NOT NULL DEFAULT '',
+			proxy_mode TEXT NOT NULL DEFAULT 'auto',
+			proxy_id TEXT NOT NULL DEFAULT '',
+			sip_username TEXT NOT NULL UNIQUE,
+			sip_password TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS messages (
+			id TEXT PRIMARY KEY,
+			line_id TEXT NOT NULL REFERENCES lines(id) ON DELETE CASCADE,
+			direction TEXT NOT NULL,
+			peer TEXT NOT NULL,
+			body TEXT NOT NULL,
+			status TEXT NOT NULL,
+			dedup_key TEXT UNIQUE,
+			read INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_line_created ON messages(line_id, created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS calls (
+			id TEXT PRIMARY KEY,
+			line_id TEXT NOT NULL REFERENCES lines(id) ON DELETE CASCADE,
+			call_id TEXT NOT NULL,
+			direction TEXT NOT NULL,
+			peer TEXT NOT NULL,
+			state TEXT NOT NULL,
+			codec TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			started_at INTEGER NOT NULL,
+			answered_at INTEGER,
+			ended_at INTEGER,
+			duration_sec INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(line_id, call_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_calls_line_started ON calls(line_id, started_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
 	}
-	if m.At == "" {
-		m.At = time.Now().UTC().Format(time.RFC3339)
-	}
-	m.Direction = "in"
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `INSERT INTO sms (sim, message_id, direction, peer, content, at, state) VALUES (?,?,?,?,?,?,?) ON CONFLICT (sim, direction, message_id) DO NOTHING`,
-		m.SIM, m.MessageID, m.Direction, m.Peer, m.Content, m.At, m.State)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	if err := runHook(ctx, tx, hook, []SMS{m}); err != nil {
-		return false, err
-	}
-	return n == 1, tx.Commit()
-}
-
-// InboundSMSContent returns the text of a stored received message.
-func (s *Store) InboundSMSContent(ctx context.Context, sim, messageID string) (string, bool) {
-	var content string
-	err := s.db.QueryRowContext(ctx, `SELECT content FROM sms WHERE sim=? AND direction='in' AND message_id=?`, sim, messageID).Scan(&content)
-	return content, err == nil
-}
-
-// LastActivity returns the newest received SMS, sent SMS and call times
-// stored for sim (zero when none or unparsable).
-func (s *Store) LastActivity(ctx context.Context, sim string) (smsIn, smsOut, call time.Time, err error) {
-	parse := func(v sql.NullString) time.Time {
-		if !v.Valid {
-			return time.Time{}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("store: migrate: %w", err)
 		}
-		t, _ := time.Parse(time.RFC3339Nano, v.String)
-		return t
 	}
-	var in, out, c sql.NullString
-	if err = s.db.QueryRowContext(ctx, `SELECT (SELECT MAX(at) FROM sms WHERE sim=? AND direction='in'), (SELECT MAX(at) FROM sms WHERE sim=? AND direction='out'), (SELECT MAX(started_at) FROM calls WHERE sim=?)`, sim, sim, sim).Scan(&in, &out, &c); err != nil {
-		return
-	}
-	return parse(in), parse(out), parse(c), nil
+	return nil
 }
 
-// ListSMS returns newest first.
-func (s *Store) ListSMS(ctx context.Context, sim string, limit int) ([]SMS, error) {
-	if limit <= 0 || limit > 1000 {
-		limit = 200
+func randomToken(bytesLen int) string {
+	b := make([]byte, bytesLen)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, sim, message_id, direction, peer, content, at, state FROM sms WHERE (?='' OR sim=?) ORDER BY at DESC, id DESC LIMIT ?`, sim, sim, limit)
+	return 0
+}
+
+func normalizeProxyMode(m string) string {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case "proxy", "direct", "auto":
+		return strings.ToLower(strings.TrimSpace(m))
+	default:
+		return "auto"
+	}
+}
+
+func (s *Store) CreateLine(l Line) (Line, error) {
+	now := time.Now().UTC()
+	if l.ID == "" {
+		l.ID = "line-" + uuid.NewString()[:8]
+	}
+	if l.Name == "" {
+		l.Name = l.ID
+	}
+	l.ProxyMode = normalizeProxyMode(l.ProxyMode)
+	if l.SIPUsername == "" {
+		l.SIPUsername = "sim_" + randomToken(3)
+	}
+	if l.SIPPassword == "" {
+		l.SIPPassword = randomToken(10)
+	}
+	l.CreatedAt = now
+	l.UpdatedAt = now
+	_, err := s.db.Exec(`INSERT INTO lines (
+		id, name, enabled, reader_port, reader_name, iccid, imsi, mcc, mnc, msisdn, smsc,
+		imei, pin, epdg_override, apn_override, carrier_overrides_yaml,
+		proxy_mode, proxy_id, sip_username, sip_password, created_at, updated_at
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		l.ID, l.Name, boolInt(l.Enabled), strings.TrimSpace(l.ReaderPort), strings.TrimSpace(l.ReaderName),
+		strings.TrimSpace(l.ICCID), strings.TrimSpace(l.IMSI), strings.TrimSpace(l.MCC), strings.TrimSpace(l.MNC),
+		strings.TrimSpace(l.MSISDN), strings.TrimSpace(l.SMSC), strings.TrimSpace(l.IMEI), l.PIN,
+		strings.TrimSpace(l.EPDGOverride), strings.TrimSpace(l.APNOverride), l.CarrierOverridesYAML,
+		l.ProxyMode, strings.TrimSpace(l.ProxyID), strings.TrimSpace(l.SIPUsername), l.SIPPassword,
+		now.UnixMilli(), now.UnixMilli(),
+	)
+	if err != nil {
+		return Line{}, err
+	}
+	l.HasPIN = l.PIN != ""
+	return l, nil
+}
+
+func scanLine(row interface{ Scan(...any) error }) (Line, error) {
+	var l Line
+	var enabled int
+	var createdMs, updatedMs int64
+	err := row.Scan(
+		&l.ID, &l.Name, &enabled, &l.ReaderPort, &l.ReaderName, &l.ICCID, &l.IMSI, &l.MCC, &l.MNC,
+		&l.MSISDN, &l.SMSC, &l.IMEI, &l.PIN, &l.EPDGOverride, &l.APNOverride, &l.CarrierOverridesYAML,
+		&l.ProxyMode, &l.ProxyID, &l.SIPUsername, &l.SIPPassword, &createdMs, &updatedMs,
+	)
+	if err != nil {
+		return Line{}, err
+	}
+	l.Enabled = enabled != 0
+	l.HasPIN = l.PIN != ""
+	l.CreatedAt = time.UnixMilli(createdMs).UTC()
+	l.UpdatedAt = time.UnixMilli(updatedMs).UTC()
+	return l, nil
+}
+
+const lineSelectCols = `id, name, enabled, reader_port, reader_name, iccid, imsi, mcc, mnc, msisdn, smsc,
+	imei, pin, epdg_override, apn_override, carrier_overrides_yaml,
+	proxy_mode, proxy_id, sip_username, sip_password, created_at, updated_at`
+
+func (s *Store) ListLines() ([]Line, error) {
+	rows, err := s.db.Query(`SELECT ` + lineSelectCols + ` FROM lines ORDER BY created_at ASC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []SMS{}
+	out := make([]Line, 0)
 	for rows.Next() {
-		var m SMS
-		if err := rows.Scan(&m.ID, &m.SIM, &m.MessageID, &m.Direction, &m.Peer, &m.Content, &m.At, &m.State); err != nil {
+		l, err := scanLine(rows)
+		if err != nil {
 			return nil, err
 		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetLine(id string) (Line, error) {
+	row := s.db.QueryRow(`SELECT `+lineSelectCols+` FROM lines WHERE id = ?`, id)
+	l, err := scanLine(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Line{}, ErrNotFound
+	}
+	return l, err
+}
+
+func (s *Store) GetLineBySIPUsername(username string) (Line, error) {
+	row := s.db.QueryRow(`SELECT `+lineSelectCols+` FROM lines WHERE sip_username = ?`, strings.TrimSpace(username))
+	l, err := scanLine(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Line{}, ErrNotFound
+	}
+	return l, err
+}
+
+func (s *Store) UpdateLine(l Line) (Line, error) {
+	existing, err := s.GetLine(l.ID)
+	if err != nil {
+		return Line{}, err
+	}
+	now := time.Now().UTC()
+	if l.Name == "" {
+		l.Name = existing.Name
+	}
+	l.ProxyMode = normalizeProxyMode(l.ProxyMode)
+	if l.SIPUsername == "" {
+		l.SIPUsername = existing.SIPUsername
+	}
+	if l.SIPPassword == "" {
+		l.SIPPassword = existing.SIPPassword
+	}
+	l.CreatedAt = existing.CreatedAt
+	l.UpdatedAt = now
+	_, err = s.db.Exec(`UPDATE lines SET
+		name=?, enabled=?, reader_port=?, reader_name=?, iccid=?, imsi=?, mcc=?, mnc=?,
+		msisdn=?, smsc=?, imei=?, pin=?, epdg_override=?, apn_override=?, carrier_overrides_yaml=?,
+		proxy_mode=?, proxy_id=?, sip_username=?, sip_password=?, updated_at=?
+		WHERE id=?`,
+		l.Name, boolInt(l.Enabled), strings.TrimSpace(l.ReaderPort), strings.TrimSpace(l.ReaderName),
+		strings.TrimSpace(l.ICCID), strings.TrimSpace(l.IMSI), strings.TrimSpace(l.MCC), strings.TrimSpace(l.MNC),
+		strings.TrimSpace(l.MSISDN), strings.TrimSpace(l.SMSC), strings.TrimSpace(l.IMEI), l.PIN,
+		strings.TrimSpace(l.EPDGOverride), strings.TrimSpace(l.APNOverride), l.CarrierOverridesYAML,
+		l.ProxyMode, strings.TrimSpace(l.ProxyID), strings.TrimSpace(l.SIPUsername), l.SIPPassword,
+		now.UnixMilli(), l.ID,
+	)
+	if err != nil {
+		return Line{}, err
+	}
+	l.HasPIN = l.PIN != ""
+	return l, nil
+}
+
+func (s *Store) SetLineEnabled(id string, enabled bool) error {
+	res, err := s.db.Exec(`UPDATE lines SET enabled=?, updated_at=? WHERE id=?`, boolInt(enabled), time.Now().UTC().UnixMilli(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateLineIdentity(id, iccid, imsi, mcc, mnc, msisdn, smsc string) error {
+	_, err := s.db.Exec(`UPDATE lines SET
+		iccid=CASE WHEN ?!='' THEN ? ELSE iccid END,
+		imsi=CASE WHEN ?!='' THEN ? ELSE imsi END,
+		mcc=CASE WHEN ?!='' THEN ? ELSE mcc END,
+		mnc=CASE WHEN ?!='' THEN ? ELSE mnc END,
+		msisdn=CASE WHEN ?!='' THEN ? ELSE msisdn END,
+		smsc=CASE WHEN ?!='' THEN ? ELSE smsc END,
+		updated_at=?
+		WHERE id=?`,
+		iccid, iccid, imsi, imsi, mcc, mcc, mnc, mnc, msisdn, msisdn, smsc, smsc,
+		time.Now().UTC().UnixMilli(), id,
+	)
+	return err
+}
+
+func (s *Store) DeleteLine(id string) error {
+	res, err := s.db.Exec(`DELETE FROM lines WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreateProxy(p Proxy) (Proxy, error) {
+	now := time.Now().UTC()
+	if p.ID == "" {
+		p.ID = "px-" + uuid.NewString()[:8]
+	}
+	if p.Name == "" {
+		p.Name = p.ServerDisplay
+		if p.Name == "" {
+			p.Name = p.ID
+		}
+	}
+	p.Country = strings.ToLower(strings.TrimSpace(p.Country))
+	p.CreatedAt = now
+	p.UpdatedAt = now
+	_, err := s.db.Exec(`INSERT INTO proxies (
+		id, name, protocol, raw_uri, server_display, outbound_json, country,
+		local_port, enabled, last_latency_ms, last_exit_ip, last_error, last_checked_at, created_at, updated_at
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Name, p.Protocol, p.RawURI, p.ServerDisplay, p.OutboundJSON, p.Country,
+		p.LocalPort, boolInt(p.Enabled), 0, "", "", nil, now.UnixMilli(), now.UnixMilli(),
+	)
+	if err != nil {
+		return Proxy{}, err
+	}
+	return p, nil
+}
+
+func scanProxy(row interface{ Scan(...any) error }) (Proxy, error) {
+	var p Proxy
+	var enabled int
+	var checkedMs sql.NullInt64
+	var createdMs, updatedMs int64
+	err := row.Scan(
+		&p.ID, &p.Name, &p.Protocol, &p.RawURI, &p.ServerDisplay, &p.OutboundJSON, &p.Country,
+		&p.LocalPort, &enabled, &p.LastLatencyMs, &p.LastExitIP, &p.LastError, &checkedMs, &createdMs, &updatedMs,
+	)
+	if err != nil {
+		return Proxy{}, err
+	}
+	p.Enabled = enabled != 0
+	if checkedMs.Valid {
+		t := time.UnixMilli(checkedMs.Int64).UTC()
+		p.LastCheckedAt = &t
+	}
+	p.CreatedAt = time.UnixMilli(createdMs).UTC()
+	p.UpdatedAt = time.UnixMilli(updatedMs).UTC()
+	return p, nil
+}
+
+const proxySelectCols = `id, name, protocol, raw_uri, server_display, outbound_json, country,
+	local_port, enabled, last_latency_ms, last_exit_ip, last_error, last_checked_at, created_at, updated_at`
+
+func (s *Store) ListProxies() ([]Proxy, error) {
+	rows, err := s.db.Query(`SELECT ` + proxySelectCols + ` FROM proxies ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Proxy, 0)
+	for rows.Next() {
+		p, err := scanProxy(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetProxy(id string) (Proxy, error) {
+	row := s.db.QueryRow(`SELECT `+proxySelectCols+` FROM proxies WHERE id=?`, id)
+	p, err := scanProxy(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Proxy{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) UpdateProxy(p Proxy) (Proxy, error) {
+	existing, err := s.GetProxy(p.ID)
+	if err != nil {
+		return Proxy{}, err
+	}
+	now := time.Now().UTC()
+	p.Country = strings.ToLower(strings.TrimSpace(p.Country))
+	if p.Name == "" {
+		p.Name = existing.Name
+	}
+	if p.OutboundJSON == "" {
+		p.OutboundJSON = existing.OutboundJSON
+		p.Protocol = existing.Protocol
+		p.RawURI = existing.RawURI
+		p.ServerDisplay = existing.ServerDisplay
+	}
+	p.CreatedAt = existing.CreatedAt
+	p.UpdatedAt = now
+	_, err = s.db.Exec(`UPDATE proxies SET
+		name=?, protocol=?, raw_uri=?, server_display=?, outbound_json=?, country=?,
+		local_port=?, enabled=?, updated_at=? WHERE id=?`,
+		p.Name, p.Protocol, p.RawURI, p.ServerDisplay, p.OutboundJSON, p.Country,
+		p.LocalPort, boolInt(p.Enabled), now.UnixMilli(), p.ID,
+	)
+	if err != nil {
+		return Proxy{}, err
+	}
+	return s.GetProxy(p.ID)
+}
+
+func (s *Store) UpdateProxyPort(id string, port int) error {
+	_, err := s.db.Exec(`UPDATE proxies SET local_port=?, updated_at=? WHERE id=?`, port, time.Now().UTC().UnixMilli(), id)
+	return err
+}
+
+func (s *Store) UpdateProxyHealth(id string, latencyMs int, exitIP, lastErr string) error {
+	now := time.Now().UTC().UnixMilli()
+	_, err := s.db.Exec(`UPDATE proxies SET last_latency_ms=?, last_exit_ip=?, last_error=?, last_checked_at=?, updated_at=? WHERE id=?`,
+		latencyMs, exitIP, lastErr, now, now, id)
+	return err
+}
+
+func (s *Store) DeleteProxy(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, _ = tx.Exec(`UPDATE lines SET proxy_id='', proxy_mode='auto' WHERE proxy_id=? AND proxy_mode='proxy'`, id)
+	res, err := tx.Exec(`DELETE FROM proxies WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListCountryExits() ([]CountryExit, error) {
+	rows, err := s.db.Query(`SELECT country_code, proxy_id, updated_at FROM country_exits ORDER BY country_code ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CountryExit, 0)
+	for rows.Next() {
+		var ce CountryExit
+		var ms int64
+		if err := rows.Scan(&ce.CountryCode, &ce.ProxyID, &ms); err != nil {
+			return nil, err
+		}
+		ce.UpdatedAt = time.UnixMilli(ms).UTC()
+		out = append(out, ce)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetCountryExits(mapping map[string]string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM country_exits`); err != nil {
+		return err
+	}
+	now := time.Now().UTC().UnixMilli()
+	for code, proxyID := range mapping {
+		c := strings.ToLower(strings.TrimSpace(code))
+		p := strings.TrimSpace(proxyID)
+		if c == "" || p == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO country_exits (country_code, proxy_id, updated_at) VALUES (?,?,?)`, c, p, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SaveMessage(m Message) (Message, bool, error) {
+	if m.ID == "" {
+		m.ID = "msg-" + uuid.NewString()
+	}
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = time.Now().UTC()
+	}
+	var dedup any
+	if strings.TrimSpace(m.DedupKey) != "" {
+		dedup = strings.TrimSpace(m.DedupKey)
+	}
+	res, err := s.db.Exec(`INSERT OR IGNORE INTO messages
+		(id, line_id, direction, peer, body, status, dedup_key, read, created_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		m.ID, m.LineID, m.Direction, m.Peer, m.Body, m.Status, dedup, boolInt(m.Read), m.CreatedAt.UnixMilli(),
+	)
+	if err != nil {
+		return Message{}, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 && dedup != nil {
+		row := s.db.QueryRow(`SELECT id, line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, created_at FROM messages WHERE dedup_key=?`, dedup)
+		var existing Message
+		var readInt int
+		var ms int64
+		if err := row.Scan(&existing.ID, &existing.LineID, &existing.Direction, &existing.Peer, &existing.Body, &existing.Status, &existing.DedupKey, &readInt, &ms); err == nil {
+			existing.Read = readInt != 0
+			existing.CreatedAt = time.UnixMilli(ms).UTC()
+			return existing, false, nil
+		}
+		return m, false, nil
+	}
+	return m, true, nil
+}
+
+func (s *Store) ListMessages(lineID string, limit int) ([]Message, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var rows *sql.Rows
+	var err error
+	if strings.TrimSpace(lineID) != "" {
+		rows, err = s.db.Query(`SELECT id, line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, created_at
+			FROM messages WHERE line_id=? ORDER BY created_at DESC, id DESC LIMIT ?`, lineID, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT id, line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, created_at
+			FROM messages ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Message, 0)
+	for rows.Next() {
+		var m Message
+		var readInt int
+		var ms int64
+		if err := rows.Scan(&m.ID, &m.LineID, &m.Direction, &m.Peer, &m.Body, &m.Status, &m.DedupKey, &readInt, &ms); err != nil {
+			return nil, err
+		}
+		m.Read = readInt != 0
+		m.CreatedAt = time.UnixMilli(ms).UTC()
 		out = append(out, m)
 	}
 	return out, rows.Err()
 }
 
-// UpsertCall records a call-state observation. The first observation creates
-// the row; later ones update state, answer and end times.
-func (s *Store) UpsertCall(ctx context.Context, c Call) error {
-	if c.CallID == "" {
-		return errors.New("store: call_id is required")
+func (s *Store) MarkMessagesRead(lineID string) error {
+	if strings.TrimSpace(lineID) != "" {
+		_, err := s.db.Exec(`UPDATE messages SET read=1 WHERE line_id=? AND read=0`, lineID)
+		return err
 	}
-	if c.StartedAt == "" {
-		c.StartedAt = time.Now().UTC().Format(time.RFC3339)
-	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO calls (sim, call_id, direction, peer, state, started_at, answered_at, ended_at, error) VALUES (?,?,?,?,?,?,?,?,?)
-ON CONFLICT (sim, call_id) DO UPDATE SET
-  state=excluded.state,
-  peer=CASE WHEN excluded.peer<>'' THEN excluded.peer ELSE calls.peer END,
-  answered_at=CASE WHEN calls.answered_at='' THEN excluded.answered_at ELSE calls.answered_at END,
-  ended_at=CASE WHEN calls.ended_at='' THEN excluded.ended_at ELSE calls.ended_at END,
-  error=CASE WHEN excluded.error<>'' THEN excluded.error ELSE calls.error END`,
-		c.SIM, c.CallID, c.Direction, c.Peer, c.State, c.StartedAt, c.AnsweredAt, c.EndedAt, c.Error)
+	_, err := s.db.Exec(`UPDATE messages SET read=1 WHERE read=0`)
 	return err
 }
 
-// ListCalls returns newest first.
-func (s *Store) ListCalls(ctx context.Context, sim string, limit int) ([]Call, error) {
-	if limit <= 0 || limit > 1000 {
-		limit = 200
+func (s *Store) CountUnreadMessages() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0`).Scan(&n)
+	return n, err
+}
+
+func (s *Store) UpsertCall(c CallRecord) (CallRecord, error) {
+	if c.ID == "" {
+		c.ID = "call-" + uuid.NewString()[:8]
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, sim, call_id, direction, peer, state, started_at, answered_at, ended_at, error FROM calls WHERE (?='' OR sim=?) ORDER BY started_at DESC, id DESC LIMIT ?`, sim, sim, limit)
+	if c.StartedAt.IsZero() {
+		c.StartedAt = time.Now().UTC()
+	}
+	var ansMs, endMs any
+	if c.AnsweredAt != nil {
+		ansMs = c.AnsweredAt.UnixMilli()
+	}
+	if c.EndedAt != nil {
+		endMs = c.EndedAt.UnixMilli()
+		if c.AnsweredAt != nil && c.DurationSec == 0 {
+			dur := int(c.EndedAt.Sub(*c.AnsweredAt).Seconds())
+			if dur > 0 {
+				c.DurationSec = dur
+			}
+		}
+	}
+	_, err := s.db.Exec(`INSERT INTO calls
+		(id, line_id, call_id, direction, peer, state, codec, reason, started_at, answered_at, ended_at, duration_sec)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(line_id, call_id) DO UPDATE SET
+			peer=CASE WHEN excluded.peer!='' THEN excluded.peer ELSE calls.peer END,
+			state=excluded.state,
+			codec=CASE WHEN excluded.codec!='' THEN excluded.codec ELSE calls.codec END,
+			reason=CASE WHEN excluded.reason!='' THEN excluded.reason ELSE calls.reason END,
+			answered_at=COALESCE(calls.answered_at, excluded.answered_at),
+			ended_at=COALESCE(calls.ended_at, excluded.ended_at),
+			duration_sec=CASE WHEN excluded.duration_sec>0 THEN excluded.duration_sec ELSE calls.duration_sec END`,
+		c.ID, c.LineID, c.CallID, c.Direction, c.Peer, c.State, c.Codec, c.Reason,
+		c.StartedAt.UnixMilli(), ansMs, endMs, c.DurationSec,
+	)
+	return c, err
+}
+
+func (s *Store) ListCalls(lineID string, limit int) ([]CallRecord, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var rows *sql.Rows
+	var err error
+	if strings.TrimSpace(lineID) != "" {
+		rows, err = s.db.Query(`SELECT id, line_id, call_id, direction, peer, state, codec, reason, started_at, answered_at, ended_at, duration_sec
+			FROM calls WHERE line_id=? ORDER BY started_at DESC LIMIT ?`, lineID, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT id, line_id, call_id, direction, peer, state, codec, reason, started_at, answered_at, ended_at, duration_sec
+			FROM calls ORDER BY started_at DESC LIMIT ?`, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []Call{}
+	out := make([]CallRecord, 0)
 	for rows.Next() {
-		var c Call
-		if err := rows.Scan(&c.ID, &c.SIM, &c.CallID, &c.Direction, &c.Peer, &c.State, &c.StartedAt, &c.AnsweredAt, &c.EndedAt, &c.Error); err != nil {
+		var c CallRecord
+		var startMs int64
+		var ansMs, endMs sql.NullInt64
+		if err := rows.Scan(&c.ID, &c.LineID, &c.CallID, &c.Direction, &c.Peer, &c.State, &c.Codec, &c.Reason, &startMs, &ansMs, &endMs, &c.DurationSec); err != nil {
 			return nil, err
 		}
+		c.StartedAt = time.UnixMilli(startMs).UTC()
+		if ansMs.Valid {
+			t := time.UnixMilli(ansMs.Int64).UTC()
+			c.AnsweredAt = &t
+		}
+		if endMs.Valid {
+			t := time.UnixMilli(endMs.Int64).UTC()
+			c.EndedAt = &t
+		}
 		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetSetting(key string) (string, error) {
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return val, err
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings (key, value, updated_at) VALUES (?,?,?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+		key, value, time.Now().UTC().UnixMilli(),
+	)
+	return err
+}
+
+func (s *Store) AllSettings() (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT key, value FROM settings ORDER BY key ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
 	}
 	return out, rows.Err()
 }

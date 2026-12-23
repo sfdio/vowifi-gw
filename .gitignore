@@ -1,6 +1,18 @@
-/bin/
-/data/
+# Binaries & build outputs
+vowifi-gw
+*.exe
+*.out
+*.test
+
+# Local runtime data & databases
+data/
 *.db
-*.db-journal
-/vowifid
-/core/third_party/opencore-amr/prebuilt/
+*.db-wal
+*.db-shm
+singbox_runtime.json
+
+# OS / IDE files
+.DS_Store
+.idea/
+.vscode/
+*.swp

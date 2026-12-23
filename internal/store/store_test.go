@@ -1,68 +1,170 @@
 package store
 
 import (
-	"context"
+	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
-func open(t *testing.T) *Store {
-	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+func TestStoreCRUDAndIdempotency(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s
-}
+	defer st.Close()
 
-func TestSMSIdempotent(t *testing.T) {
-	s := open(t)
-	ctx := context.Background()
-	m := SMS{SIM: "sim1", MessageID: "msg-1", Direction: "in", Peer: "+15550100001", Content: "hello 你好", At: "2026-01-02T03:04:05Z"}
-	for i, want := range []bool{true, false, false} {
-		inserted, err := s.SaveSMS(ctx, m)
-		if err != nil || inserted != want {
-			t.Fatalf("save #%d inserted=%v err=%v", i, inserted, err)
-		}
+	// Proxies & country exits
+	px, err := st.CreateProxy(Proxy{
+		Name:          "US-Node",
+		Protocol:      "vless",
+		RawURI:        "vless://uuid@1.2.3.4:443#US",
+		ServerDisplay: "1.2.3.4:443",
+		OutboundJSON:  `{"type":"vless","tag":"px-1","server":"1.2.3.4","server_port":443}`,
+		Country:       "US",
+		Enabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Same message_id on another SIM or direction is a different message.
-	if ok, _ := s.SaveSMS(ctx, SMS{SIM: "sim2", MessageID: "msg-1", Direction: "in", Peer: "x", Content: "y"}); !ok {
-		t.Fatal("per-SIM uniqueness too broad")
+	if px.Country != "us" {
+		t.Fatalf("expected lowercase country, got %q", px.Country)
 	}
-	if _, err := s.SaveSMS(ctx, SMS{SIM: "sim1", Direction: "in"}); err != ErrEmptyMessageID {
-		t.Fatalf("empty id err=%v", err)
+	if err := st.UpdateProxyPort(px.ID, 24001); err != nil {
+		t.Fatal(err)
 	}
-	list, err := s.ListSMS(ctx, "sim1", 0)
-	if err != nil || len(list) != 1 || list[0].Content != "hello 你好" {
-		t.Fatalf("list=%+v err=%v", list, err)
+	if err := st.UpdateProxyHealth(px.ID, 42, "1.2.3.4", ""); err != nil {
+		t.Fatal(err)
 	}
-	all, _ := s.ListSMS(ctx, "", 0)
-	if len(all) != 2 {
-		t.Fatalf("all=%d", len(all))
+	gotPx, err := st.GetProxy(px.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
+	if gotPx.LocalPort != 24001 || gotPx.LastLatencyMs != 42 || gotPx.LastExitIP != "1.2.3.4" || gotPx.LastCheckedAt == nil {
+		t.Fatalf("unexpected proxy state: %+v", gotPx)
+	}
+	if err := st.SetCountryExits(map[string]string{"US": px.ID}); err != nil {
+		t.Fatal(err)
+	}
+	exits, err := st.ListCountryExits()
+	if err != nil || len(exits) != 1 || exits[0].CountryCode != "us" || exits[0].ProxyID != px.ID {
+		t.Fatalf("unexpected exits: %+v %v", exits, err)
+	}
 
-func TestCallLogUpsert(t *testing.T) {
-	s := open(t)
-	ctx := context.Background()
-	steps := []Call{
-		{SIM: "sim1", CallID: "c1", Direction: "incoming", Peer: "+15550100002", State: "incoming", StartedAt: "2026-01-02T03:04:05Z"},
-		{SIM: "sim1", CallID: "c1", Direction: "incoming", State: "active", AnsweredAt: "2026-01-02T03:04:10Z"},
-		{SIM: "sim1", CallID: "c1", Direction: "incoming", State: "active", AnsweredAt: "2026-01-02T03:09:00Z"},
-		{SIM: "sim1", CallID: "c1", Direction: "incoming", State: "ended", EndedAt: "2026-01-02T03:05:00Z"},
+	// Lines
+	line, err := st.CreateLine(Line{
+		Name:       "RedPocket",
+		Enabled:    true,
+		ReaderPort: "1-9",
+		MCC:        "310",
+		MNC:        "280",
+		ProxyMode:  "proxy",
+		ProxyID:    px.ID,
+		PIN:        "1234",
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range steps {
-		if err := s.UpsertCall(ctx, c); err != nil {
-			t.Fatal(err)
-		}
+	if line.SIPUsername == "" || line.SIPPassword == "" || !line.HasPIN {
+		t.Fatalf("missing generated SIP credentials or HasPIN: %+v", line)
 	}
-	calls, err := s.ListCalls(ctx, "sim1", 10)
-	if err != nil || len(calls) != 1 {
-		t.Fatalf("calls=%+v err=%v", calls, err)
+	byUser, err := st.GetLineBySIPUsername(line.SIPUsername)
+	if err != nil || byUser.ID != line.ID {
+		t.Fatalf("GetLineBySIPUsername failed: %+v %v", byUser, err)
 	}
-	c := calls[0]
-	if c.State != "ended" || c.Peer != "+15550100002" || c.AnsweredAt != "2026-01-02T03:04:10Z" || c.EndedAt != "2026-01-02T03:05:00Z" || c.StartedAt != "2026-01-02T03:04:05Z" {
-		t.Fatalf("call=%+v", c)
+	if err := st.UpdateLineIdentity(line.ID, "8901280", "3102801", "", "", "+12132810184", "+13123149810"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := st.GetLine(line.ID)
+	if err != nil || updated.ICCID != "8901280" || updated.MCC != "310" || updated.MSISDN != "+12132810184" {
+		t.Fatalf("UpdateLineIdentity failed: %+v %v", updated, err)
+	}
+
+	// Messages dedup
+	m1, inserted, err := st.SaveMessage(Message{
+		LineID:    line.ID,
+		Direction: "in",
+		Peer:      "+18005550199",
+		Body:      "Code 123456",
+		Status:    "received",
+		DedupKey:  "dedup-1",
+	})
+	if err != nil || !inserted {
+		t.Fatalf("SaveMessage 1 failed: %v inserted=%v", err, inserted)
+	}
+	m2, inserted, err := st.SaveMessage(Message{
+		LineID:    line.ID,
+		Direction: "in",
+		Peer:      "+18005550199",
+		Body:      "Code 123456",
+		Status:    "received",
+		DedupKey:  "dedup-1",
+	})
+	if err != nil || inserted || m2.ID != m1.ID {
+		t.Fatalf("expected idempotent dedup: m1=%s m2=%s inserted=%v err=%v", m1.ID, m2.ID, inserted, err)
+	}
+	unread, err := st.CountUnreadMessages()
+	if err != nil || unread != 1 {
+		t.Fatalf("expected 1 unread, got %d %v", unread, err)
+	}
+	if err := st.MarkMessagesRead(line.ID); err != nil {
+		t.Fatal(err)
+	}
+	unread, _ = st.CountUnreadMessages()
+	if unread != 0 {
+		t.Fatalf("expected 0 unread after mark read, got %d", unread)
+	}
+
+	// Calls upsert
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	ans := now.Add(3 * time.Second)
+	end := ans.Add(15 * time.Second)
+	if _, err := st.UpsertCall(CallRecord{
+		LineID: line.ID, CallID: "cid-1", Direction: "out", Peer: "+18002428478", State: "dialing", StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertCall(CallRecord{
+		LineID: line.ID, CallID: "cid-1", Direction: "out", Peer: "+18002428478", State: "ended", Codec: "AMR", StartedAt: now, AnsweredAt: &ans, EndedAt: &end,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := st.ListCalls(line.ID, 10)
+	if err != nil || len(calls) != 1 || calls[0].DurationSec != 15 || calls[0].Codec != "AMR" {
+		t.Fatalf("unexpected calls: %+v %v", calls, err)
+	}
+
+	// DeleteProxy resets line proxy_mode to auto and cascades country_exits
+	if err := st.DeleteProxy(px.ID); err != nil {
+		t.Fatal(err)
+	}
+	afterDel, _ := st.GetLine(line.ID)
+	if afterDel.ProxyMode != "auto" || afterDel.ProxyID != "" {
+		t.Fatalf("expected line reset to auto on proxy delete: %+v", afterDel)
+	}
+	exits, _ = st.ListCountryExits()
+	if len(exits) != 0 {
+		t.Fatalf("expected country_exits cascaded delete, got %+v", exits)
+	}
+
+	// Settings
+	if err := st.SetSetting("sip_advertise_ip", "192.168.0.108"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := st.GetSetting("sip_advertise_ip")
+	if err != nil || v != "192.168.0.108" {
+		t.Fatalf("unexpected setting: %q %v", v, err)
+	}
+
+	// DeleteLine cascades messages & calls
+	if err := st.DeleteLine(line.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetLine(line.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	msgs, _ := st.ListMessages("", 10)
+	if len(msgs) != 0 {
+		t.Fatalf("expected messages cascaded delete, got %d", len(msgs))
 	}
 }

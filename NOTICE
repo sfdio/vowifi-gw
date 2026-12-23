@@ -1,76 +1,17 @@
-vowifi-gw — third-party notices
-================================
+Third-Party Notices
+===================
 
-This project is licensed under the MIT License (see LICENSE). It contains or
-depends on the following third-party work, each under its own license:
+1. core/ (NekokoLPA2 mobilecore)
+   - Source: https://github.com/iebb/NekokoLPA2
+   - License: MIT (see core/LICENSE and core/LICENSE.NekokoLPA2)
+   - Includes vendored swu-go (core/third_party/swu-go), opencore-amr
+     (core/internal/amrnb), and Apple Carrier Bundle metadata
+     (core/internal/vowifi/carrier/data).
 
-1. NekokoLPA2 mobilecore (MIT)
-   Upstream: https://github.com/iebb/NekokoLPA2 (directory mobilecore/)
-   Imported at commit ef0673a5e3e939d941b8e068cc33636787e9c809 into core/.
-   License texts: core/LICENSE (mobilecore, Copyright (c) 2026 Nekoko) and
-   core/LICENSE.NekokoLPA2 (repository root license, Copyright (c) 2026
-   Gigassss and contributors). Original notices: core/NOTICE.md.
-   The NekokoLPA cat mascot artwork is NOT included and is not licensed for use
-   as this project's logo (see upstream NOTICE).
-   Modifications made here: module path renamed, Linux host added, SIP
-   in-dialog handling (re-INVITE / UPDATE / PRACK / session timers) changed in
-   core/internal/vowifi/imscore. See git history for exact changes.
-
-2. swu-go (core/third_party/swu-go), MIT, Copyright (c) 2026 iniwex5 — see core/third_party/swu-go/LICENSE and
-   core/third_party/swu-go/PATCHES.md.
-
-3. opencore-amr (core/third_party/opencore-amr) — Apache License 2.0, see
-   core/third_party/opencore-amr/LICENSE and UPSTREAM.txt. The AMR-NB encoder and
-   decoder are compiled from these unmodified sources by cgo on Linux
-   (core/internal/amrnb) when CGO_ENABLED=1; CGO_ENABLED=0 or -tags noamrcodec
-   builds use the PCMA-only stub.
-
-4. Android Open Source Project, frameworks/opt/telephony (Apache License 2.0)
-   Upstream: https://android.googlesource.com/platform/frameworks/opt/telephony/
-   Files: src/java/com/android/internal/telephony/InboundSmsHandler.java,
-   InboundSmsTracker.java, SmsBroadcastUndelivered.java
-   (Copyright (C) 2013 The Android Open Source Project).
-   The multipart SMS reassembly model in internal/store/concat.go (raw part
-   table keyed by address, reference number, count and sequence; exact
-   duplicate dropped; conflicting segment replaced; assembly once all parts
-   are present; expiry of orphan segments) is ported from the behaviour of
-   these files. The Go code was written for this project and is not a
-   translation of the Java source; this project changes the expiry to store
-   orphan segments as an incomplete message instead of deleting them.
-   Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
-
-5. Carrier profile data (core/internal/vowifi/carrier/data) — MIT, see
-   core/internal/vowifi/carrier/data/LICENSE and UPSTREAM.md.
-
-6. Go module dependencies are resolved via go.mod/go.sum and keep their
-   upstream licenses, notably: emiago/sipgo (BSD-2-Clause), gVisor
-   (Apache-2.0), modernc.org/sqlite (BSD-3-Clause), github.com/ebfe/scard
-   (BSD-2-Clause, only with -tags pcsc; links libpcsclite), gobwas/ws (MIT),
-   golang.org/x/* (BSD-3-Clause), go.yaml.in/yaml/v3 (MIT/Apache-2.0).
-
-7. chenpinetree/SimCallHub (MIT) was reviewed; no code from it is included.
-
-8. sing-box (GPL-3.0-or-later, https://github.com/SagerNet/sing-box) and
-   Xray-core (MPL-2.0, https://github.com/XTLS/Xray-core) are NOT included,
-   linked, vendored or copied. internal/egress only writes JSON configuration
-   files and starts these programs as separate, user-installed executables
-   that it talks to over a local SOCKS5 port (an "aggregate", not a derived
-   work). Each keeps its own license. The share-link parsers and the
-   configuration generator in internal/egress are original MIT code.
-
-No code from GPL-licensed projects (e.g. gsm-sip-bridge, mdd-sim-gateway) or
-from projects with restrictive/proprietary licenses was copied into this tree.
-Some ideas (e.g. per-SIM SOCKS5 egress) were inspired by reading their public
-documentation/design only.
-
-
-Projects consulted for design ideas only (no code copied):
-- selvakn/gsm-sip-bridge (GPL) - in-dialog re-INVITE/UPDATE and session timer handling
-- MddIdd/mdd-sim-gateway (GPL) - per-SIM egress proxy that fails closed;
-  external sing-box child process per line, DNS+STUN UDP probes through
-  SOCKS5, REALITY/XHTTP chained through Xray-core (design only, from reading
-  control/app/egress.py, egress_contract.py and install.sh; no code or text
-  copied)
-- MengMengCode/VoCat (Vocat Research & Evaluation License) - single binary + SQLite + embedded UI layout, test/CI practice
-- yibaiba/hideck (PolyForm Noncommercial) - notification channels and call recording feature design
-- chenpinetree/SimCallHub (MIT) - lightweight Go SIP gateway design
+2. Runtime & Library Dependencies
+   - github.com/emiago/sipgo (BSD-2-Clause)
+   - github.com/ebfe/scard (MIT)
+   - modernc.org/sqlite (BSD-3-Clause)
+   - gvisor.dev/gvisor (Apache-2.0)
+   - sing-box runtime binary fetched at Docker build time (GPL-3.0+,
+     invoked as a separate subprocess).
