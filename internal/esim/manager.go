@@ -36,6 +36,7 @@ type Status struct {
 type Target struct {
 	ReaderPort string `json:"reader_port"`
 	ReaderName string `json:"reader_name"`
+	ISDRAID    string `json:"isdr_aid,omitempty"`
 }
 
 type ChipInfo struct {
@@ -269,6 +270,7 @@ func cleanEnv(base []string, extra map[string]string) []string {
 		"LPAC_HTTP":               true,
 		"LPAC_APDU_PCSC_DRV_IFID": true,
 		"LPAC_APDU_PCSC_DRV_NAME": true,
+		"LPAC_CUSTOM_ISD_R_AID":   true,
 		"http_proxy":              true,
 		"https_proxy":             true,
 		"HTTP_PROXY":              true,
@@ -327,6 +329,47 @@ func (m *Manager) resolveReader(ctx context.Context, target Target) (pcsc.Reader
 	}, nil
 }
 
+func (m *Manager) resolveLPACReaderIFID(ctx context.Context, reader pcsc.ReaderInfo) string {
+	fallback := strconv.Itoa(reader.Index)
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, m.binPath, "driver", "apdu", "list")
+	cmd.Env = cleanEnv(os.Environ(), map[string]string{
+		"LPAC_APDU": "pcsc",
+		"LPAC_HTTP": "curl",
+	})
+	out, err := cmd.Output()
+	if err != nil {
+		return fallback
+	}
+	data, _, pErr := parseLPACOutput(out, nil, nil)
+	if pErr != nil {
+		return fallback
+	}
+	var entries []struct {
+		Env  any    `json:"env"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return fallback
+	}
+	targetName := strings.TrimSpace(reader.Name)
+	for _, e := range entries {
+		if strings.TrimSpace(e.Name) != targetName {
+			continue
+		}
+		switch v := e.Env.(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		case float64:
+			return strconv.Itoa(int(v))
+		}
+	}
+	return fallback
+}
+
 func (m *Manager) runLPAC(
 	ctx context.Context,
 	target Target,
@@ -350,10 +393,19 @@ func (m *Manager) runLPAC(
 	rl.Lock()
 	defer rl.Unlock()
 
+	ifid := m.resolveLPACReaderIFID(ctx, reader)
 	extraEnv := map[string]string{
 		"LPAC_APDU":               "pcsc",
 		"LPAC_HTTP":               "curl",
+		"LPAC_APDU_PCSC_DRV_IFID": ifid,
 		"LPAC_APDU_PCSC_DRV_NAME": reader.Name,
+	}
+	if aid := strings.TrimSpace(target.ISDRAID); aid != "" {
+		validAID, err := ValidateHexID(aid)
+		if err != nil {
+			return nil, nil, reader, fmt.Errorf("invalid isdr_aid: %w", err)
+		}
+		extraEnv["LPAC_CUSTOM_ISD_R_AID"] = validAID
 	}
 	if id := strings.TrimSpace(proxyID); id != "" && !strings.EqualFold(id, "direct") && m.proxies != nil {
 		socksURL, _, err := m.proxies.SOCKS5URLByID(id)

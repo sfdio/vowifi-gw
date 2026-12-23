@@ -361,6 +361,33 @@
         <label class="field"><span>MNC</span><input id="l-mnc" placeholder="280" /></label>
         <label class="field"><span>SIM PIN（可选）</span><input id="l-pin" type="password" placeholder="留空表示不变 / 无 PIN" /></label>
         <label class="field"><span>自定义 ePDG（留空自动）</span><input id="l-epdg" placeholder="自动匹配 Nekoko 运营商库" /></label>
+        <div class="field">
+          <span>设备 IMEI（留空自动生成）</span>
+          <div class="inline-edit-row">
+            <input id="l-imei" maxlength="15" inputmode="numeric" placeholder="15 位数字（Luhn 校验）" />
+            <button type="button" id="l-imei-gen" class="btn sm">随机生成</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>设备 User-Agent 预设</span>
+          <select id="l-ua-preset">
+            <option value="">自动（按运营商预设）</option>
+            <option value="iOS/26.6 iPhone18,4">iPhone Air (iOS 26.6 · iPhone18,4)</option>
+            <option value="Apple iPhone18,4/26.6 (18,4; iOS 26.6) Boot/3.0.0 VoIP/1.0">iPhone Air 完整格式 (VoIP/1.0)</option>
+            <option value="iOS/26.6 iPhone18,2">iPhone 17 Pro Max (iOS 26.6 · iPhone18,2)</option>
+            <option value="iOS/26.6 iPhone18,1">iPhone 17 Pro (iOS 26.6 · iPhone18,1)</option>
+            <option value="iOS/26.6 iPhone18,3">iPhone 17 (iOS 26.6 · iPhone18,3)</option>
+            <option value="iOS/26.6 iPhone17,2">iPhone 16 Pro Max (iOS 26.6 · iPhone17,2)</option>
+            <option value="iOS/26.6 iPhone17,1">iPhone 16 Pro (iOS 26.6 · iPhone17,1)</option>
+            <option value="iOS/26.6 iPhone16,2">iPhone 15 Pro Max (iOS 26.6 · iPhone16,2)</option>
+            <option value="iOS/18.6.2 iPhone">iPhone 通用 (iOS 18.6.2)</option>
+            <option value="__custom__">自定义 User-Agent</option>
+          </select>
+        </label>
+        <label class="field full">
+          <span>设备 User-Agent（向运营商上报的设备身份，留空自动）</span>
+          <input id="l-ua" maxlength="128" placeholder="例如 iOS/26.6 iPhone18,4（切换上方预设可自动填充）" />
+        </label>
         <label class="field">
           <span>代理模式</span>
           <select id="l-proxy-mode">
@@ -370,6 +397,12 @@
           </select>
         </label>
         <label class="field"><span>指定代理节点</span><select id="l-proxy-id"></select></label>
+        <div class="field full">
+          <label class="checkbox-inline">
+            <input id="l-skip-cert" type="checkbox" />
+            <span>忽略 ePDG 证书校验（仅排障使用，如部分运营商 Linux 端证书链/EKU 校验失败）</span>
+          </label>
+        </div>
         <label class="field full"><span>高级：carrier_overrides_yaml（ISIM 卡会自动生成）</span><textarea id="l-overrides" rows="3" placeholder="留空自动启用 ISIM 识别"></textarea></label>
       </div>
       <div class="modal-foot">

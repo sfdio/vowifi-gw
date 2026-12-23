@@ -56,6 +56,8 @@ type LineStatus struct {
 	MSISDN         string     `json:"msisdn"`
 	MCC            string     `json:"mcc"`
 	MNC            string     `json:"mnc"`
+	IMEI           string     `json:"imei,omitempty"`
+	UserAgent      string     `json:"user_agent,omitempty"`
 	ProxyMode      string     `json:"proxy_mode"`
 	ProxyResolved  string     `json:"proxy_resolved"`
 	ProxyName      string     `json:"proxy_name"`
@@ -299,6 +301,8 @@ func (m *Manager) StartLine(ctx context.Context, lineID string) error {
 			MCC:           line.MCC,
 			MNC:           line.MNC,
 			MSISDN:        line.MSISDN,
+			IMEI:          imei,
+			UserAgent:     strings.TrimSpace(line.UserAgent),
 			ProxyMode:     line.ProxyMode,
 			ProxyResolved: resolvedMode,
 			ProxyName:     proxyName,
@@ -329,9 +333,13 @@ func (m *Manager) StartLine(ctx context.Context, lineID string) error {
 		"gid2":                   probed.GID2,
 		"spn":                    probed.SPN,
 		"imei":                   imei,
+		"user_agent":             strings.TrimSpace(line.UserAgent),
 		"epdg":                   line.EPDGOverride,
 		"proxy":                  proxyAddr,
 		"carrier_overrides_yaml": overridesYAML,
+	}
+	if line.EPDGSkipCertVerify {
+		cfg["validate_remote_certificate"] = false
 	}
 	rawCfg, _ := json.Marshal(cfg)
 	if err := rt.engine.Start(string(rawCfg)); err != nil {
@@ -455,6 +463,8 @@ func (m *Manager) LineStatuses() []LineStatus {
 			MCC:           l.MCC,
 			MNC:           l.MNC,
 			MSISDN:        l.MSISDN,
+			IMEI:          l.IMEI,
+			UserAgent:     l.UserAgent,
 			ProxyMode:     l.ProxyMode,
 			ProxyResolved: resolved,
 			ProxyName:     pxName,
@@ -658,24 +668,37 @@ func (rt *lineRuntime) StoreSMS(eventJSON string) error {
 
 func (rt *lineRuntime) OnEvent(eventJSON string) {
 	var raw struct {
-		Type           string     `json:"type"`
-		Phase          string     `json:"phase"`
-		Registered     bool       `json:"registered"`
-		MessagingReady bool       `json:"messaging_ready"`
-		CallReady      bool       `json:"call_ready"`
-		Carrier        string     `json:"carrier"`
-		EPDG           string     `json:"epdg"`
-		MSISDN         string     `json:"msisdn"`
-		MCC            string     `json:"mcc"`
-		MNC            string     `json:"mnc"`
-		Error          string     `json:"error"`
-		Call           CallStatus `json:"call"`
+		Type           string `json:"type"`
+		Phase          string `json:"phase"`
+		Registered     bool   `json:"registered"`
+		MessagingReady bool   `json:"messaging_ready"`
+		CallReady      bool   `json:"call_ready"`
+		Carrier        string `json:"carrier"`
+		EPDG           string `json:"epdg"`
+		MSISDN         string `json:"msisdn"`
+		MCC            string `json:"mcc"`
+		MNC            string `json:"mnc"`
+		Error          string `json:"error"`
+		IKEAuthDiag    *struct {
+			FailureCode        string `json:"failure_code"`
+			CertificateFailure string `json:"certificate_failure"`
+			CertCount          int    `json:"cert_count"`
+		} `json:"ike_auth_diagnostic"`
+		Call CallStatus `json:"call"`
 	}
 	if err := json.Unmarshal([]byte(eventJSON), &raw); err != nil {
 		return
 	}
 	if raw.Type != "status" {
 		return
+	}
+	errText := raw.Error
+	if raw.IKEAuthDiag != nil && raw.IKEAuthDiag.CertificateFailure != "" && !strings.Contains(errText, raw.IKEAuthDiag.CertificateFailure) {
+		if errText != "" {
+			errText += " [" + raw.IKEAuthDiag.CertificateFailure + "]"
+		} else {
+			errText = raw.IKEAuthDiag.CertificateFailure
+		}
 	}
 
 	var notifyIncoming *CallStatus
@@ -704,7 +727,7 @@ func (rt *lineRuntime) OnEvent(eventJSON string) {
 	if raw.MNC != "" {
 		rt.status.MNC = raw.MNC
 	}
-	rt.status.LastError = raw.Error
+	rt.status.LastError = errText
 	rt.status.Call = raw.Call
 	rt.status.UpdatedAt = time.Now().UTC()
 
@@ -750,8 +773,8 @@ func (rt *lineRuntime) OnEvent(eventJSON string) {
 			lvl = "error"
 		}
 		msg := fmt.Sprintf("phase: %s -> %s", prevPhase, raw.Phase)
-		if raw.Error != "" {
-			msg += " (" + raw.Error + ")"
+		if errText != "" {
+			msg += " (" + errText + ")"
 		}
 		rt.mgr.addLog(lvl, rt.lineID, msg)
 	}

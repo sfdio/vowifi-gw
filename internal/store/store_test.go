@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -166,5 +167,67 @@ func TestStoreCRUDAndIdempotency(t *testing.T) {
 	msgs, _ := st.ListMessages("", 10)
 	if len(msgs) != 0 {
 		t.Fatalf("expected messages cascaded delete, got %d", len(msgs))
+	}
+}
+
+func TestStoreLegacyLinesMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE lines (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 0,
+		reader_port TEXT NOT NULL DEFAULT '',
+		reader_name TEXT NOT NULL DEFAULT '',
+		iccid TEXT NOT NULL DEFAULT '',
+		imsi TEXT NOT NULL DEFAULT '',
+		mcc TEXT NOT NULL DEFAULT '',
+		mnc TEXT NOT NULL DEFAULT '',
+		msisdn TEXT NOT NULL DEFAULT '',
+		smsc TEXT NOT NULL DEFAULT '',
+		imei TEXT NOT NULL DEFAULT '',
+		pin TEXT NOT NULL DEFAULT '',
+		epdg_override TEXT NOT NULL DEFAULT '',
+		apn_override TEXT NOT NULL DEFAULT '',
+		carrier_overrides_yaml TEXT NOT NULL DEFAULT '',
+		proxy_mode TEXT NOT NULL DEFAULT 'auto',
+		proxy_id TEXT NOT NULL DEFAULT '',
+		sip_username TEXT NOT NULL UNIQUE,
+		sip_password TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	INSERT INTO lines (id, name, enabled, reader_port, sip_username, sip_password, created_at, updated_at)
+	VALUES ('line-old', 'LegacyLine', 1, '1-12', 'sim_old', 'pw_old', 1000, 1000);`)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	got, err := st.GetLine("line-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "LegacyLine" || got.UserAgent != "" || got.EPDGSkipCertVerify {
+		t.Fatalf("unexpected migrated row: %+v", got)
+	}
+	got.UserAgent = "iOS/26.6 iPhone18,4"
+	got.EPDGSkipCertVerify = true
+	if _, err := st.UpdateLine(got); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := st.GetLine("line-old")
+	if err != nil || updated.UserAgent != "iOS/26.6 iPhone18,4" || !updated.EPDGSkipCertVerify {
+		t.Fatalf("unexpected updated migrated row: %+v err=%v", updated, err)
 	}
 }

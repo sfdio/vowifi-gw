@@ -34,6 +34,8 @@ type Line struct {
 	MSISDN               string    `json:"msisdn"`
 	SMSC                 string    `json:"smsc"`
 	IMEI                 string    `json:"imei"`
+	UserAgent            string    `json:"user_agent"`
+	EPDGSkipCertVerify   bool      `json:"epdg_skip_cert_verify"`
 	PIN                  string    `json:"pin,omitempty"`
 	HasPIN               bool      `json:"has_pin"`
 	EPDGOverride         string    `json:"epdg_override"`
@@ -174,6 +176,8 @@ func (s *Store) migrate() error {
 			msisdn TEXT NOT NULL DEFAULT '',
 			smsc TEXT NOT NULL DEFAULT '',
 			imei TEXT NOT NULL DEFAULT '',
+			user_agent TEXT NOT NULL DEFAULT '',
+			epdg_skip_cert_verify INTEGER NOT NULL DEFAULT 0,
 			pin TEXT NOT NULL DEFAULT '',
 			epdg_override TEXT NOT NULL DEFAULT '',
 			apn_override TEXT NOT NULL DEFAULT '',
@@ -224,6 +228,39 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("store: migrate: %w", err)
 		}
 	}
+	if err := s.ensureColumn("lines", "user_agent", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("lines", "epdg_skip_cert_verify", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureColumn(table, column, definition string) error {
+	rows, err := s.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return fmt.Errorf("store: table_info %s: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return fmt.Errorf("store: scan table_info %s: %w", table, err)
+		}
+		if strings.EqualFold(name, column) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition)); err != nil {
+		return fmt.Errorf("store: add column %s.%s: %w", table, column, err)
+	}
 	return nil
 }
 
@@ -268,12 +305,13 @@ func (s *Store) CreateLine(l Line) (Line, error) {
 	l.UpdatedAt = now
 	_, err := s.db.Exec(`INSERT INTO lines (
 		id, name, enabled, reader_port, reader_name, iccid, imsi, mcc, mnc, msisdn, smsc,
-		imei, pin, epdg_override, apn_override, carrier_overrides_yaml,
+		imei, user_agent, epdg_skip_cert_verify, pin, epdg_override, apn_override, carrier_overrides_yaml,
 		proxy_mode, proxy_id, sip_username, sip_password, created_at, updated_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		l.ID, l.Name, boolInt(l.Enabled), strings.TrimSpace(l.ReaderPort), strings.TrimSpace(l.ReaderName),
 		strings.TrimSpace(l.ICCID), strings.TrimSpace(l.IMSI), strings.TrimSpace(l.MCC), strings.TrimSpace(l.MNC),
-		strings.TrimSpace(l.MSISDN), strings.TrimSpace(l.SMSC), strings.TrimSpace(l.IMEI), l.PIN,
+		strings.TrimSpace(l.MSISDN), strings.TrimSpace(l.SMSC), strings.TrimSpace(l.IMEI), strings.TrimSpace(l.UserAgent),
+		boolInt(l.EPDGSkipCertVerify), l.PIN,
 		strings.TrimSpace(l.EPDGOverride), strings.TrimSpace(l.APNOverride), l.CarrierOverridesYAML,
 		l.ProxyMode, strings.TrimSpace(l.ProxyID), strings.TrimSpace(l.SIPUsername), l.SIPPassword,
 		now.UnixMilli(), now.UnixMilli(),
@@ -287,17 +325,18 @@ func (s *Store) CreateLine(l Line) (Line, error) {
 
 func scanLine(row interface{ Scan(...any) error }) (Line, error) {
 	var l Line
-	var enabled int
+	var enabled, skipCert int
 	var createdMs, updatedMs int64
 	err := row.Scan(
 		&l.ID, &l.Name, &enabled, &l.ReaderPort, &l.ReaderName, &l.ICCID, &l.IMSI, &l.MCC, &l.MNC,
-		&l.MSISDN, &l.SMSC, &l.IMEI, &l.PIN, &l.EPDGOverride, &l.APNOverride, &l.CarrierOverridesYAML,
+		&l.MSISDN, &l.SMSC, &l.IMEI, &l.UserAgent, &skipCert, &l.PIN, &l.EPDGOverride, &l.APNOverride, &l.CarrierOverridesYAML,
 		&l.ProxyMode, &l.ProxyID, &l.SIPUsername, &l.SIPPassword, &createdMs, &updatedMs,
 	)
 	if err != nil {
 		return Line{}, err
 	}
 	l.Enabled = enabled != 0
+	l.EPDGSkipCertVerify = skipCert != 0
 	l.HasPIN = l.PIN != ""
 	l.CreatedAt = time.UnixMilli(createdMs).UTC()
 	l.UpdatedAt = time.UnixMilli(updatedMs).UTC()
@@ -305,7 +344,7 @@ func scanLine(row interface{ Scan(...any) error }) (Line, error) {
 }
 
 const lineSelectCols = `id, name, enabled, reader_port, reader_name, iccid, imsi, mcc, mnc, msisdn, smsc,
-	imei, pin, epdg_override, apn_override, carrier_overrides_yaml,
+	imei, user_agent, epdg_skip_cert_verify, pin, epdg_override, apn_override, carrier_overrides_yaml,
 	proxy_mode, proxy_id, sip_username, sip_password, created_at, updated_at`
 
 func (s *Store) ListLines() ([]Line, error) {
@@ -363,12 +402,13 @@ func (s *Store) UpdateLine(l Line) (Line, error) {
 	l.UpdatedAt = now
 	_, err = s.db.Exec(`UPDATE lines SET
 		name=?, enabled=?, reader_port=?, reader_name=?, iccid=?, imsi=?, mcc=?, mnc=?,
-		msisdn=?, smsc=?, imei=?, pin=?, epdg_override=?, apn_override=?, carrier_overrides_yaml=?,
+		msisdn=?, smsc=?, imei=?, user_agent=?, epdg_skip_cert_verify=?, pin=?, epdg_override=?, apn_override=?, carrier_overrides_yaml=?,
 		proxy_mode=?, proxy_id=?, sip_username=?, sip_password=?, updated_at=?
 		WHERE id=?`,
 		l.Name, boolInt(l.Enabled), strings.TrimSpace(l.ReaderPort), strings.TrimSpace(l.ReaderName),
 		strings.TrimSpace(l.ICCID), strings.TrimSpace(l.IMSI), strings.TrimSpace(l.MCC), strings.TrimSpace(l.MNC),
-		strings.TrimSpace(l.MSISDN), strings.TrimSpace(l.SMSC), strings.TrimSpace(l.IMEI), l.PIN,
+		strings.TrimSpace(l.MSISDN), strings.TrimSpace(l.SMSC), strings.TrimSpace(l.IMEI), strings.TrimSpace(l.UserAgent),
+		boolInt(l.EPDGSkipCertVerify), l.PIN,
 		strings.TrimSpace(l.EPDGOverride), strings.TrimSpace(l.APNOverride), l.CarrierOverridesYAML,
 		l.ProxyMode, strings.TrimSpace(l.ProxyID), strings.TrimSpace(l.SIPUsername), l.SIPPassword,
 		now.UnixMilli(), l.ID,

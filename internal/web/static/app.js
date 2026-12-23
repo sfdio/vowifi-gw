@@ -33,6 +33,46 @@ const COUNTRIES = [
 
 const COUNTRY_FLAG = Object.fromEntries(COUNTRIES.map(([c, f]) => [c, f]));
 const MONOGRAM_COLORS = ['#2563eb', '#7c3aed', '#0891b2', '#059669', '#d97706', '#db2777', '#4f46e5', '#0d9488'];
+const UA_PRESET_LABELS = {
+  'iOS/26.6 iPhone18,4': 'iPhone Air',
+  'Apple iPhone18,4/26.6 (18,4; iOS 26.6) Boot/3.0.0 VoIP/1.0': 'iPhone Air (VoIP)',
+  'iOS/26.6 iPhone18,2': 'iPhone 17 Pro Max',
+  'iOS/26.6 iPhone18,1': 'iPhone 17 Pro',
+  'iOS/26.6 iPhone18,3': 'iPhone 17',
+  'iOS/26.6 iPhone17,2': 'iPhone 16 Pro Max',
+  'iOS/26.6 iPhone17,1': 'iPhone 16 Pro',
+  'iOS/26.6 iPhone16,2': 'iPhone 15 Pro Max',
+  'iOS/18.6.2 iPhone': 'iPhone (iOS 18.6.2)',
+};
+
+function generateValidIMEI() {
+  const digits = [3, 5, 4, 9, 1, 2];
+  for (let i = 6; i < 14; i++) digits.push(Math.floor(Math.random() * 10));
+  let sum = 0;
+  for (let i = 0; i < 14; i++) {
+    let d = digits[i];
+    if (i % 2 === 1) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+  }
+  digits.push((10 - (sum % 10)) % 10);
+  return digits.join('');
+}
+
+function syncUAPresetFromInput() {
+  const sel = document.getElementById('l-ua-preset');
+  const inp = document.getElementById('l-ua');
+  if (!sel || !inp) return;
+  const val = inp.value.trim();
+  if (!val) {
+    sel.value = '';
+    return;
+  }
+  const hasMatch = Array.from(sel.options).some((o) => o.value === val && o.value !== '__custom__');
+  sel.value = hasMatch ? val : '__custom__';
+}
 
 async function api(url, opts = {}) {
   const res = await fetch(url, {
@@ -377,6 +417,13 @@ async function loadLines() {
     const badgeText = st.registered ? '已注册' : (phase === 'failed' ? '异常' : (phase === 'stopped' ? '已停用' : phase.toUpperCase()));
     const proxyLabel = `${flagForResolved(st.proxy_resolved)}${st.proxy_name || st.proxy_resolved || line.proxy_mode}`;
     const extOnline = state.sipExtensions.find((e) => e.line_id === line.id);
+    const uaText = String(line.user_agent || '').trim();
+    const uaBadge = uaText ? (UA_PRESET_LABELS[uaText] || uaText) : '';
+    const deviceBadges = [
+      uaBadge ? `<span class="badge" title="${esc(uaText)}">${esc(uaBadge)}</span>` : '',
+      line.imei ? `<span class="badge mono" title="IMEI: ${esc(line.imei)}">IMEI ·${esc(String(line.imei).slice(-4))}</span>` : '',
+      line.epdg_skip_cert_verify ? `<span class="badge warn">忽略证书</span>` : '',
+    ].filter(Boolean).join('');
 
     return `
       <div class="line-card ${cardCls}">
@@ -385,6 +432,7 @@ async function loadLines() {
             <div class="line-title">
               <span>${esc(line.name)}</span>
               <span class="badge ${badgeCls}">${esc(badgeText)}</span>
+              ${deviceBadges}
             </div>
             <div class="line-sub">
               ${esc(line.msisdn || line.iccid || '未绑定号码')} · USB <code>${esc(line.reader_port || line.reader_name || '-')}</code>
@@ -488,6 +536,10 @@ function openLineModal(existingLine, prefill) {
     document.getElementById('l-mnc').value = existingLine.mnc || '';
     document.getElementById('l-pin').value = '';
     document.getElementById('l-epdg').value = existingLine.epdg_override || '';
+    document.getElementById('l-imei').value = existingLine.imei || '';
+    document.getElementById('l-ua').value = existingLine.user_agent || '';
+    syncUAPresetFromInput();
+    document.getElementById('l-skip-cert').checked = Boolean(existingLine.epdg_skip_cert_verify);
     document.getElementById('l-proxy-mode').value = existingLine.proxy_mode || 'auto';
     document.getElementById('l-proxy-id').value = existingLine.proxy_id || '';
     document.getElementById('l-overrides').value = existingLine.carrier_overrides_yaml || '';
@@ -501,6 +553,10 @@ function openLineModal(existingLine, prefill) {
     document.getElementById('l-mnc').value = p.mnc || '';
     document.getElementById('l-pin').value = '';
     document.getElementById('l-epdg').value = '';
+    document.getElementById('l-imei').value = '';
+    document.getElementById('l-ua').value = '';
+    syncUAPresetFromInput();
+    document.getElementById('l-skip-cert').checked = false;
     document.getElementById('l-proxy-mode').value = 'auto';
     document.getElementById('l-proxy-id').value = '';
     document.getElementById('l-overrides').value = '';
@@ -1272,6 +1328,20 @@ document.getElementById('close-esim-download').onclick = () => {
   document.getElementById('esim-download-modal').classList.add('hidden');
 };
 
+document.getElementById('l-imei-gen').onclick = () => {
+  document.getElementById('l-imei').value = generateValidIMEI();
+  toast('已生成通过 Luhn 校验的 IMEI', 'ok', 2000);
+};
+document.getElementById('l-ua-preset').onchange = (e) => {
+  const v = e.target.value;
+  if (v === '__custom__') {
+    document.getElementById('l-ua').focus();
+    return;
+  }
+  document.getElementById('l-ua').value = v;
+};
+document.getElementById('l-ua').oninput = syncUAPresetFromInput;
+
 document.getElementById('save-line-btn').onclick = async () => {
   const payload = {
     name: document.getElementById('l-name').value.trim(),
@@ -1279,6 +1349,9 @@ document.getElementById('save-line-btn').onclick = async () => {
     mcc: document.getElementById('l-mcc').value.trim(),
     mnc: document.getElementById('l-mnc').value.trim(),
     epdg_override: document.getElementById('l-epdg').value.trim(),
+    imei: document.getElementById('l-imei').value.trim(),
+    user_agent: document.getElementById('l-ua').value.trim(),
+    epdg_skip_cert_verify: document.getElementById('l-skip-cert').checked,
     proxy_mode: document.getElementById('l-proxy-mode').value,
     proxy_id: document.getElementById('l-proxy-id').value,
     carrier_overrides_yaml: document.getElementById('l-overrides').value,

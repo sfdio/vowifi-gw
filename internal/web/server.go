@@ -323,6 +323,50 @@ func sanitizeLineForAPI(l store.Line) store.Line {
 	return l
 }
 
+func sanitizeUserAgent(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, raw)
+	cleaned = strings.TrimSpace(cleaned)
+	runes := []rune(cleaned)
+	if len(runes) > 128 {
+		cleaned = strings.TrimSpace(string(runes[:128]))
+	}
+	return cleaned
+}
+
+func validateIMEI(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if len(s) != 15 {
+		return "", errors.New("IMEI must be exactly 15 ASCII digits")
+	}
+	sum := 0
+	for i := 0; i < 15; i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return "", errors.New("IMEI must be exactly 15 ASCII digits")
+		}
+		d := int(c - '0')
+		if i%2 == 1 {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+	}
+	if sum%10 != 0 {
+		return "", errors.New("IMEI failed Luhn checksum verification")
+	}
+	return s, nil
+}
+
 func (s *Server) handleListLines(w http.ResponseWriter, _ *http.Request) {
 	lines, err := s.store.ListLines()
 	if err != nil {
@@ -351,6 +395,13 @@ func (s *Server) handleCreateLine(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	imei, err := validateIMEI(req.IMEI)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	req.IMEI = imei
+	req.UserAgent = sanitizeUserAgent(req.UserAgent)
 	created, err := s.store.CreateLine(req)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -381,6 +432,8 @@ func (s *Server) handleUpdateLine(w http.ResponseWriter, r *http.Request) {
 		MSISDN               *string `json:"msisdn"`
 		SMSC                 *string `json:"smsc"`
 		IMEI                 *string `json:"imei"`
+		UserAgent            *string `json:"user_agent"`
+		EPDGSkipCertVerify   *bool   `json:"epdg_skip_cert_verify"`
 		PIN                  *string `json:"pin"`
 		EPDGOverride         *string `json:"epdg_override"`
 		APNOverride          *string `json:"apn_override"`
@@ -425,7 +478,18 @@ func (s *Server) handleUpdateLine(w http.ResponseWriter, r *http.Request) {
 		existing.SMSC = *req.SMSC
 	}
 	if req.IMEI != nil {
-		existing.IMEI = *req.IMEI
+		imei, err := validateIMEI(*req.IMEI)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		existing.IMEI = imei
+	}
+	if req.UserAgent != nil {
+		existing.UserAgent = sanitizeUserAgent(*req.UserAgent)
+	}
+	if req.EPDGSkipCertVerify != nil {
+		existing.EPDGSkipCertVerify = *req.EPDGSkipCertVerify
 	}
 	if req.PIN != nil {
 		existing.PIN = *req.PIN

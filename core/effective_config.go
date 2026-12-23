@@ -445,6 +445,12 @@ func applyReaderCarrierOverride(effective *readerVoWiFiEffectiveConfig, override
 	if override.IMSIdentitySource != nil {
 		effective.IMSIdentitySource = *override.IMSIdentitySource
 	}
+	if override.ValidateRemoteCertificate != nil {
+		effective.ValidateRemoteCertificate = *override.ValidateRemoteCertificate
+	}
+	if override.IMSUserAgent != nil && strings.TrimSpace(*override.IMSUserAgent) != "" {
+		effective.IMSUserAgent = strings.TrimSpace(*override.IMSUserAgent)
+	}
 	if override.IMSLocalPort != nil {
 		effective.IMSLocalPort = *override.IMSLocalPort
 	}

@@ -851,7 +851,30 @@ func akaResultFromChallenge(provider sim.AKAProvider, chal *digest.Challenge) (s
 	if len(rawNonce) < 32 {
 		return sim.AKAResult{}, fmt.Errorf("nonce too short for RAND||AUTN")
 	}
-	return provider.CalculateAKA(rawNonce[:16], rawNonce[16:32])
+	rand16, autn16 := rawNonce[:16], rawNonce[16:32]
+	if isim, ok := provider.(sim.ISIMAKAProvider); ok {
+		res, isimErr := isim.CalculateISIMAKA(rand16, autn16)
+		if isimErr == nil || errors.Is(isimErr, sim.ErrSyncFailure) {
+			return res, isimErr
+		}
+		if !errors.Is(isimErr, sim.ErrISIMUnavailable) && !isFallbackableISIMAKAError(isimErr) {
+			return sim.AKAResult{}, isimErr
+		}
+	}
+	return provider.CalculateAKA(rand16, autn16)
+}
+
+func isFallbackableISIMAKAError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{"sim status 9862", "sim status 6a", "sim status 69", "sim rejected aka"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func selectDigestChallenge(cfg Config, res *sip.Response) (*digest.Challenge, error) {

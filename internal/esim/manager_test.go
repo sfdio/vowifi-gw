@@ -146,7 +146,11 @@ if [ "$1" = "version" ]; then
   echo '{"type":"lpa","payload":{"code":0,"message":"success","data":"2.3.0"}}'
   exit 0
 fi
-printf 'ARGS=%s | APDU=%s | HTTP=%s | DRV=%s | PROXY=%s | ALL=%s\n' "$*" "$LPAC_APDU" "$LPAC_HTTP" "$LPAC_APDU_PCSC_DRV_NAME" "$http_proxy" "$ALL_PROXY" >> "` + logFile + `"
+if [ "$1 $2" = "driver apdu" ]; then
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"env":"0","name":"Other Reader 00 00"},{"env":"1","name":"Alcor Link AK9563 00 00"}]}}'
+  exit 0
+fi
+printf 'ARGS=%s | APDU=%s | HTTP=%s | IFID=%s | DRV=%s | ISDR=%s | PROXY=%s | ALL=%s\n' "$*" "$LPAC_APDU" "$LPAC_HTTP" "$LPAC_APDU_PCSC_DRV_IFID" "$LPAC_APDU_PCSC_DRV_NAME" "$LPAC_CUSTOM_ISD_R_AID" "$http_proxy" "$ALL_PROXY" >> "` + logFile + `"
 case "$1 $2" in
   "chip info")
     echo '{"type":"lpa","payload":{"code":0,"message":"success","data":{"eidValue":"89049032000000000000000000000001","EuiccConfiguredAddresses":{"defaultDpAddress":"rsp.default","rootDsAddress":"lpa.ds.gsma.com"},"EUICCInfo2":{"profileVersion":"2.2.0","svn":"2.3.0","euiccFirmwareVer":"1.2.3","sasAcreditationNumber":"TEST","extCardResource":{"freeNonVolatileMemory":123456,"freeVolatileMemory":4096}}}}}'
@@ -242,8 +246,8 @@ esac
 	if !strings.Contains(logs, "ARGS=notification process -r 12") {
 		t.Fatalf("expected auto notification process for seq 12, logs:\n%s", logs)
 	}
-	if !strings.Contains(logs, "DRV=Alcor Link AK9563 00 00") {
-		t.Fatalf("expected LPAC_APDU_PCSC_DRV_NAME, logs:\n%s", logs)
+	if !strings.Contains(logs, "IFID=1") || !strings.Contains(logs, "DRV=Alcor Link AK9563 00 00") {
+		t.Fatalf("expected both LPAC_APDU_PCSC_DRV_IFID=1 and LPAC_APDU_PCSC_DRV_NAME, logs:\n%s", logs)
 	}
 	if !strings.Contains(logs, "ARGS=profile enable 8944110000000000001 1") {
 		t.Fatalf("expected enable call, logs:\n%s", logs)

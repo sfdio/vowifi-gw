@@ -148,4 +148,55 @@ func TestWebAPIEndToEndAndRedaction(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil || decoded.SMDP != "rsp.web.test" || decoded.MatchingID != "WEB-MATCH-77" {
 		t.Fatalf("unexpected decode-qr response: %s", rec.Body.String())
 	}
+
+	// 8. Line IMEI Luhn validation, User-Agent sanitization, and epdg_skip_cert_verify
+	req = httptest.NewRequest(http.MethodPost, "/api/lines", bytes.NewBufferString(`{"name":"BadIMEI","imei":"354912345678900"}`))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid IMEI checksum, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	validIMEI := "354912345678906"
+	if _, err := validateIMEI(validIMEI); err != nil {
+		t.Fatalf("test IMEI should be Luhn valid: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/lines", bytes.NewBufferString(`{"name":"AirLine","reader_port":"1-12","mcc":"530","mnc":"05","imei":"354912345678906","user_agent":"  iOS/26.6 iPhone18,4\r\n  ","epdg_skip_cert_verify":true}`))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid line, got %d %s", rec.Code, rec.Body.String())
+	}
+	var createdLine store.Line
+	if err := json.Unmarshal(rec.Body.Bytes(), &createdLine); err != nil {
+		t.Fatal(err)
+	}
+	if createdLine.IMEI != validIMEI || createdLine.UserAgent != "iOS/26.6 iPhone18,4" || !createdLine.EPDGSkipCertVerify {
+		t.Fatalf("unexpected created line: %+v", createdLine)
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/lines/"+createdLine.ID, bytes.NewBufferString(`{"imei":"123"}`))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for short IMEI update, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/lines/"+createdLine.ID, bytes.NewBufferString(`{"user_agent":"Apple iPhone18,4/26.6","epdg_skip_cert_verify":false}`))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating line, got %d %s", rec.Code, rec.Body.String())
+	}
+	var updatedLine store.Line
+	if err := json.Unmarshal(rec.Body.Bytes(), &updatedLine); err != nil {
+		t.Fatal(err)
+	}
+	if updatedLine.IMEI != validIMEI || updatedLine.UserAgent != "Apple iPhone18,4/26.6" || updatedLine.EPDGSkipCertVerify {
+		t.Fatalf("unexpected updated line: %+v", updatedLine)
+	}
 }

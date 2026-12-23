@@ -57,11 +57,13 @@ type cardConfig struct {
 
 type engineConfig struct {
 	cardConfig
-	IMEI      string `json:"imei"`
-	EPDG      string `json:"epdg"`
-	EPDGPort  int    `json:"epdg_port"`
-	Proxy     string `json:"proxy"`
-	Overrides string `json:"carrier_overrides_yaml"`
+	IMEI                      string `json:"imei"`
+	UserAgent                 string `json:"user_agent,omitempty"`
+	ValidateRemoteCertificate *bool  `json:"validate_remote_certificate,omitempty"`
+	EPDG                      string `json:"epdg"`
+	EPDGPort                  int    `json:"epdg_port"`
+	Proxy                     string `json:"proxy"`
+	Overrides                 string `json:"carrier_overrides_yaml"`
 }
 
 type runningSession struct {
@@ -304,6 +306,12 @@ func (e *Engine) serve(run *runningSession) {
 	info := &vowifi.SIMInfo{IMSI: config.IMSI, ICCID: config.ICCID, MCC: config.MCC, MNC: config.MNC, MSISDN: config.MSISDN, PrivateIdentity: config.PrivateIdentity, PublicIdentity: config.PublicIdentity, HomeDomain: config.HomeDomain, SMSC: config.SMSC, SMSCTarget: config.SMSCTarget}
 	effective, err := resolveReaderVoWiFiEffectiveConfig(profile, override, matched, info, config.EPDG, config.EPDGPort, config.IMEI)
 	if err == nil {
+		if ua := strings.TrimSpace(config.UserAgent); ua != "" {
+			effective.IMSUserAgent = ua
+		}
+		if config.ValidateRemoteCertificate != nil {
+			effective.ValidateRemoteCertificate = *config.ValidateRemoteCertificate
+		}
 		err = validateReaderVoWiFiStartCapabilities(effective)
 	}
 	if err != nil {

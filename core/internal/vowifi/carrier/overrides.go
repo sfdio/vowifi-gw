@@ -25,11 +25,12 @@ type OverrideFile struct {
 // built-in carrier value. Slices are pointers because an explicit [] means
 // "replace the built-in list with no entries", while nil means "inherit".
 type CarrierOverride struct {
-	ID         *string `yaml:"id,omitempty" json:"id,omitempty"`
-	CustomEPDG *string `yaml:"custom_epdg,omitempty" json:"custom_epdg,omitempty"`
-	EPDGPort   *int    `yaml:"epdg_port,omitempty" json:"epdg_port,omitempty"`
-	APN        *string `yaml:"apn,omitempty" json:"apn,omitempty"`
-	IPStack    *string `yaml:"ip_stack,omitempty" json:"ip_stack,omitempty"`
+	ID                        *string `yaml:"id,omitempty" json:"id,omitempty"`
+	CustomEPDG                *string `yaml:"custom_epdg,omitempty" json:"custom_epdg,omitempty"`
+	EPDGPort                  *int    `yaml:"epdg_port,omitempty" json:"epdg_port,omitempty"`
+	ValidateRemoteCertificate *bool   `yaml:"validate_remote_certificate,omitempty" json:"validate_remote_certificate,omitempty"`
+	APN                       *string `yaml:"apn,omitempty" json:"apn,omitempty"`
+	IPStack                   *string `yaml:"ip_stack,omitempty" json:"ip_stack,omitempty"`
 
 	DNSServers                    *[]string `yaml:"dns_servers,omitempty" json:"dns_servers,omitempty"`
 	NATKeepaliveSeconds           *int      `yaml:"nat_keepalive_seconds,omitempty" json:"nat_keepalive_seconds,omitempty"`
@@ -49,6 +50,7 @@ type CarrierOverride struct {
 	IMSPCSCF                      *string   `yaml:"ims_pcscf,omitempty" json:"ims_pcscf,omitempty"`
 	IMSTransport                  *string   `yaml:"ims_transport,omitempty" json:"ims_transport,omitempty"`
 	IMSIdentitySource             *string   `yaml:"ims_identity_source,omitempty" json:"ims_identity_source,omitempty"`
+	IMSUserAgent                  *string   `yaml:"ims_user_agent,omitempty" json:"ims_user_agent,omitempty"`
 	IMSLocalPort                  *int      `yaml:"ims_local_port,omitempty" json:"ims_local_port,omitempty"`
 	IMSTCPKeepaliveSeconds        *int      `yaml:"ims_tcp_keepalive_seconds,omitempty" json:"ims_tcp_keepalive_seconds,omitempty"`
 	IMSOptionsPingIntervalSeconds *int      `yaml:"ims_options_ping_interval_seconds,omitempty" json:"ims_options_ping_interval_seconds,omitempty"`
@@ -216,6 +218,7 @@ func (override *CarrierOverride) Clone() *CarrierOverride {
 	cloned.ID = clonePointer(override.ID)
 	cloned.CustomEPDG = clonePointer(override.CustomEPDG)
 	cloned.EPDGPort = clonePointer(override.EPDGPort)
+	cloned.ValidateRemoteCertificate = clonePointer(override.ValidateRemoteCertificate)
 	cloned.APN = clonePointer(override.APN)
 	cloned.IPStack = clonePointer(override.IPStack)
 	cloned.DNSServers = cloneSlicePointer(override.DNSServers)
@@ -236,6 +239,7 @@ func (override *CarrierOverride) Clone() *CarrierOverride {
 	cloned.IMSPCSCF = clonePointer(override.IMSPCSCF)
 	cloned.IMSTransport = clonePointer(override.IMSTransport)
 	cloned.IMSIdentitySource = clonePointer(override.IMSIdentitySource)
+	cloned.IMSUserAgent = clonePointer(override.IMSUserAgent)
 	cloned.IMSLocalPort = clonePointer(override.IMSLocalPort)
 	cloned.IMSTCPKeepaliveSeconds = clonePointer(override.IMSTCPKeepaliveSeconds)
 	cloned.IMSOptionsPingIntervalSeconds = clonePointer(override.IMSOptionsPingIntervalSeconds)
@@ -358,6 +362,10 @@ func (override *CarrierOverride) normalizeAndValidate() error {
 	trimOptional(override.IMSRealm)
 	trimOptional(override.IMSPhoneContext)
 	trimOptional(override.IMSPCSCF)
+	trimOptional(override.IMSUserAgent)
+	if override.IMSUserAgent != nil && strings.ContainsAny(*override.IMSUserAgent, "\r\n\x00") {
+		return fmt.Errorf("ims_user_agent must not contain control characters")
+	}
 
 	if override.ID != nil && *override.ID == "" {
 		return fmt.Errorf("id must not be empty when specified")

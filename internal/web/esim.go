@@ -48,6 +48,7 @@ func (s *Server) handleESIMOverview(w http.ResponseWriter, r *http.Request) {
 	target := esim.Target{
 		ReaderPort: strings.TrimSpace(r.URL.Query().Get("port")),
 		ReaderName: strings.TrimSpace(r.URL.Query().Get("name")),
+		ISDRAID:    strings.TrimSpace(r.URL.Query().Get("isdr_aid")),
 	}
 	ov, err := s.esim.Overview(r.Context(), target)
 	if err != nil {

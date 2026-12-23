@@ -3,6 +3,7 @@ package imscore
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 
@@ -51,4 +52,68 @@ func TestComputeAKAAuthRejectsOrdinaryMD5LikeReference(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "ordinary MD5") {
 		t.Fatalf("computeAKAAuth() error = %v", err)
 	}
+}
+
+type fakeISIMAKAProvider struct {
+	isimCalled bool
+	usimCalled bool
+	isimErr    error
+	isimRes    sim.AKAResult
+	usimRes    sim.AKAResult
+}
+
+func (f *fakeISIMAKAProvider) CalculateAKA(_, _ []byte) (sim.AKAResult, error) {
+	f.usimCalled = true
+	return f.usimRes, nil
+}
+
+func (f *fakeISIMAKAProvider) CalculateISIMAKA(_, _ []byte) (sim.AKAResult, error) {
+	f.isimCalled = true
+	return f.isimRes, f.isimErr
+}
+
+func TestAKAResultFromChallengePrefersISIMWithUSIMFallback(t *testing.T) {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(i + 1)
+	}
+	chal := &digest.Challenge{
+		Nonce:     base64.StdEncoding.EncodeToString(raw),
+		Algorithm: "AKAv1-MD5",
+	}
+	isimOK := sim.AKAResult{RES: []byte{0xAA}, CK: make([]byte, 16), IK: make([]byte, 16)}
+	usimOK := sim.AKAResult{RES: []byte{0xBB}, CK: make([]byte, 16), IK: make([]byte, 16)}
+	autsRes := sim.AKAResult{AUTS: bytes.Repeat([]byte{0xCC}, 14)}
+
+	t.Run("isim_success", func(t *testing.T) {
+		p := &fakeISIMAKAProvider{isimRes: isimOK, usimRes: usimOK}
+		res, err := akaResultFromChallenge(p, chal)
+		if err != nil || !p.isimCalled || p.usimCalled || !bytes.Equal(res.RES, []byte{0xAA}) {
+			t.Fatalf("got res=%v err=%v isim=%v usim=%v", res, err, p.isimCalled, p.usimCalled)
+		}
+	})
+
+	t.Run("isim_unavailable_falls_back_to_usim", func(t *testing.T) {
+		p := &fakeISIMAKAProvider{isimErr: sim.ErrISIMUnavailable, usimRes: usimOK}
+		res, err := akaResultFromChallenge(p, chal)
+		if err != nil || !p.isimCalled || !p.usimCalled || !bytes.Equal(res.RES, []byte{0xBB}) {
+			t.Fatalf("got res=%v err=%v isim=%v usim=%v", res, err, p.isimCalled, p.usimCalled)
+		}
+	})
+
+	t.Run("isim_9862_falls_back_to_usim", func(t *testing.T) {
+		p := &fakeISIMAKAProvider{isimErr: errors.New("SIM status 9862"), usimRes: usimOK}
+		res, err := akaResultFromChallenge(p, chal)
+		if err != nil || !p.isimCalled || !p.usimCalled || !bytes.Equal(res.RES, []byte{0xBB}) {
+			t.Fatalf("got res=%v err=%v isim=%v usim=%v", res, err, p.isimCalled, p.usimCalled)
+		}
+	})
+
+	t.Run("isim_sync_failure_no_fallback", func(t *testing.T) {
+		p := &fakeISIMAKAProvider{isimRes: autsRes, isimErr: sim.ErrSyncFailure, usimRes: usimOK}
+		res, err := akaResultFromChallenge(p, chal)
+		if !errors.Is(err, sim.ErrSyncFailure) || !p.isimCalled || p.usimCalled || len(res.AUTS) != 14 {
+			t.Fatalf("got res=%v err=%v isim=%v usim=%v", res, err, p.isimCalled, p.usimCalled)
+		}
+	})
 }
