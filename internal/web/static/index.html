@@ -1,233 +1,365 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="auto">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>VoWiFi SIP Gateway</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('vgw_theme') || 'auto';
+        if (t !== 'light' && t !== 'dark' && t !== 'auto') t = 'auto';
+        document.documentElement.dataset.theme = t;
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <div id="login-screen" class="login-screen hidden">
     <div class="login-card">
+      <div class="login-logo">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+      </div>
       <h1>VoWiFi SIP 网关</h1>
-      <p class="muted">请输入管理员密码解锁管理台</p>
-      <input id="login-password" type="password" placeholder="管理员密码" />
-      <button id="login-btn" class="btn primary">登录</button>
+      <p class="muted">请输入管理员密码解锁控制台</p>
+      <input id="login-password" type="password" placeholder="管理员密码" autocomplete="current-password" />
+      <button id="login-btn" class="btn primary full-w">登录控制台</button>
       <div id="login-error" class="error-text"></div>
     </div>
   </div>
 
   <div id="app" class="app hidden">
-    <header class="topbar">
-      <div class="brand">
-        <span class="dot"></span>
-        <div>
-          <div class="brand-title">VoWiFi SIP 网关</div>
-          <div id="health-summary" class="brand-sub">正在连接后端…</div>
-        </div>
-      </div>
-      <nav class="tabs">
-        <button class="tab active" data-tab="lines">概览与线路</button>
-        <button class="tab" data-tab="esim">eSIM 管理</button>
-        <button class="tab" data-tab="sms">短信中心</button>
-        <button class="tab" data-tab="proxies">代理与国家出口</button>
-        <button class="tab" data-tab="sip">SIP 分机与通话</button>
-        <button class="tab" data-tab="logs">日志与设置</button>
-      </nav>
-      <button id="logout-btn" class="btn ghost hidden">退出</button>
-    </header>
+    <div class="mobile-header">
+      <button id="mobile-menu-btn" class="icon-btn" aria-label="打开菜单">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <div class="mobile-brand">VoWiFi Gateway</div>
+      <span id="mobile-sse-dot" class="status-dot"></span>
+    </div>
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
 
-    <main class="container">
-      <section id="tab-lines" class="panel">
-        <div class="stats-grid" id="stats-grid"></div>
-        <div class="card">
-          <div class="card-head">
-            <h2>物理读卡器 (PC/SC)</h2>
-            <button id="refresh-readers" class="btn">刷新读卡器</button>
+    <div class="shell">
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-brand">
+          <div class="brand-mark">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
           </div>
-          <div id="readers-list" class="list-grid"></div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <h2>SIM 线路</h2>
-            <button id="open-add-line" class="btn primary">+ 添加线路</button>
+          <div class="brand-meta">
+            <div class="brand-title">VoWiFi Gateway</div>
+            <div id="sse-pill" class="sse-pill"><span class="status-dot"></span><span>连接中</span></div>
           </div>
-          <div id="lines-list" class="table-wrap"></div>
-        </div>
-      </section>
-
-      <section id="tab-esim" class="panel hidden">
-        <div class="card">
-          <div class="card-head">
-            <h2>eUICC 读卡器与芯片信息</h2>
-            <span id="esim-lpac-badge" class="badge">lpac 检测中</span>
-          </div>
-          <div class="form-row">
-            <label class="field flex-2">
-              <span>选择读卡器</span>
-              <select id="esim-reader"></select>
-            </label>
-            <button id="esim-refresh-btn" class="btn primary">读取 / 刷新</button>
-          </div>
-          <div id="esim-active-notice" class="notice-bar hidden mt-8"></div>
-          <div id="esim-chip-info" class="kv-grid mt-8"></div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>写入新 eSIM（下载 Profile）</h2>
-          </div>
-          <div class="form-grid">
-            <label class="field">
-              <span>SM-DP+ / SM-DS / 通知出口代理（sing-box）</span>
-              <select id="esim-proxy"><option value="">直连（不走代理）</option></select>
-            </label>
-            <label class="field">
-              <span>上传二维码或在此处按 Ctrl+V 粘贴截图</span>
-              <div class="qr-drop" id="esim-qr-drop">
-                <input id="esim-qr-file" type="file" accept="image/*" />
-                <span class="muted">支持 PNG / JPEG / GIF 或直接粘贴剪贴板截图</span>
-              </div>
-            </label>
-            <label class="field full">
-              <span>激活码 (LPA:1$SM-DP+$MatchingID)</span>
-              <input id="esim-lpa" placeholder="LPA:1$rsp.example.com$MATCHING-ID" />
-            </label>
-            <label class="field"><span>SM-DP+（可选，与激活码二选一）</span><input id="esim-smdp" placeholder="rsp.example.com" /></label>
-            <label class="field"><span>Matching ID（可选）</span><input id="esim-matching" placeholder="MATCHING-ID" /></label>
-            <label class="field"><span>确认码 Confirmation Code（可选）</span><input id="esim-confirm" placeholder="如需要请填写" /></label>
-            <label class="field"><span>自定义 IMEI（可选，留空默认）</span><input id="esim-imei" placeholder="15 位数字" /></label>
-          </div>
-          <div class="form-row mt-8">
-            <label class="checkbox-inline">
-              <input id="esim-auto-notify" type="checkbox" checked />
-              <span>下载完成后自动发送安装通知</span>
-            </label>
-            <button id="esim-download-btn" class="btn primary">开始写卡下载</button>
-            <button id="esim-discover-btn" class="btn">SM-DS 自动发现</button>
-          </div>
-          <div id="esim-feedback" class="muted mt-8"></div>
-        </div>
+        <nav class="nav" id="sidebar-nav">
+          <button class="nav-item active" data-tab="lines">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+            <span class="nav-label">概览与线路</span>
+            <span id="nav-badge-lines" class="nav-badge hidden">0</span>
+          </button>
+          <button class="nav-item" data-tab="esim">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/><rect x="8.5" y="6.5" width="7" height="7" rx="1"/><line x1="12" y1="6.5" x2="12" y2="13.5"/><line x1="8.5" y1="10" x2="15.5" y2="10"/></svg>
+            <span class="nav-label">eSIM 管理</span>
+          </button>
+          <button class="nav-item" data-tab="sms">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span class="nav-label">短信中心</span>
+            <span id="nav-badge-sms" class="nav-badge accent hidden">0</span>
+          </button>
+          <button class="nav-item" data-tab="proxies">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            <span class="nav-label">代理与出口</span>
+          </button>
+          <button class="nav-item" data-tab="sip">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+            <span class="nav-label">SIP 与通话</span>
+          </button>
+          <button class="nav-item" data-tab="logs">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span class="nav-label">日志与设置</span>
+          </button>
+        </nav>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>已安装 Profile 列表</h2>
-            <span id="esim-profiles-count" class="muted">0 个</span>
+        <div class="sidebar-footer">
+          <div class="theme-switcher" id="theme-switcher" role="group" aria-label="主题切换">
+            <button type="button" data-theme-opt="auto" title="跟随系统">自动</button>
+            <button type="button" data-theme-opt="light" title="浅色模式">浅色</button>
+            <button type="button" data-theme-opt="dark" title="深色模式">深色</button>
           </div>
-          <div id="esim-profiles-list" class="table-wrap"></div>
+          <div id="health-summary" class="health-chips">正在连接后端…</div>
+          <button id="logout-btn" class="btn ghost sm full-w hidden">退出登录</button>
         </div>
+      </aside>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>通知队列 (Notifications)</h2>
-            <div class="actions">
-              <button id="esim-notif-process-all" class="btn">发送全部并清理</button>
-              <button id="esim-notif-remove-all" class="btn danger">清空全部</button>
+      <main class="main">
+        <!-- ===== TAB: OVERVIEW & LINES ===== -->
+        <section id="tab-lines" class="panel">
+          <div class="page-head">
+            <div>
+              <h1>概览与线路</h1>
+              <p class="page-sub">查看物理读卡器、VoWiFi 五段式连接进度与 SIP 分机在线状态</p>
+            </div>
+            <div class="head-actions">
+              <button id="refresh-overview" class="btn">刷新</button>
+              <button id="open-add-line" class="btn primary">+ 添加线路</button>
             </div>
           </div>
-          <div id="esim-notifications-list" class="table-wrap"></div>
-        </div>
-      </section>
 
-      <section id="tab-sms" class="panel hidden">
-        <div class="card">
-          <div class="card-head">
-            <h2>发送短信</h2>
-            <button id="mark-read-btn" class="btn">全部标为已读</button>
-          </div>
-          <div class="form-row">
-            <select id="sms-line"></select>
-            <input id="sms-to" placeholder="目标号码，如 +18005550199" />
-            <input id="sms-text" placeholder="短信内容" class="flex-2" />
-            <button id="sms-send-btn" class="btn primary">发送</button>
-          </div>
-          <div id="sms-feedback" class="muted"></div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <h2>短信记录</h2>
-            <button id="refresh-sms" class="btn">刷新</button>
-          </div>
-          <div id="sms-list" class="table-wrap"></div>
-        </div>
-      </section>
+          <div class="stats-grid" id="stats-grid"></div>
 
-      <section id="tab-proxies" class="panel hidden">
-        <div class="card">
-          <div class="card-head">
-            <h2>批量导入节点（sing-box）</h2>
+          <div class="section-block">
+            <div class="section-head">
+              <h2>SIM 线路</h2>
+              <span id="lines-count-hint" class="muted">0 条</span>
+            </div>
+            <div id="lines-list" class="lines-grid"></div>
           </div>
-          <p class="muted">每行一条链接，支持 VLESS / Reality、Hysteria2、Shadowsocks、Trojan、SOCKS5 或 sing-box outbound JSON。</p>
-          <textarea id="proxy-import-text" rows="4" placeholder="vless://...&#10;hy2://...&#10;ss://..."></textarea>
-          <div class="form-row mt-8">
-            <button id="proxy-import-btn" class="btn primary">导入并重载 sing-box</button>
-            <span id="singbox-status" class="muted"></span>
-          </div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>按国家自动出口（根据 SIM MCC 匹配）</h2></div>
-          <div id="country-exits-form" class="form-grid"></div>
-          <button id="save-country-exits" class="btn primary mt-8">保存国家出口映射</button>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <h2>节点列表</h2>
-            <button id="refresh-proxies" class="btn">刷新</button>
-          </div>
-          <div id="proxies-list" class="table-wrap"></div>
-        </div>
-      </section>
 
-      <section id="tab-sip" class="panel hidden">
-        <div class="card">
-          <h2>SIP 软电话接入指南（推荐 Linphone / Groundwire / Zoiper）</h2>
-          <p class="muted">本网关直接将 NekokoLPA 2 Go 内核桥接为标准 SIP/RTP (G.711 PCMA/PCMU + RFC4733 DTMF)，免除浏览器 WebRTC 转码与抖动。</p>
-          <div id="sip-server-info" class="kv-grid"></div>
-        </div>
-        <div class="card">
-          <h2>分机账号与在线客户端</h2>
-          <div id="sip-extensions-list" class="table-wrap"></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>通话记录 (CDR)</h2><button id="refresh-calls" class="btn">刷新</button></div>
-          <div id="calls-list" class="table-wrap"></div>
-        </div>
-      </section>
+          <div class="section-block">
+            <div class="section-head">
+              <h2>物理读卡器 (PC/SC)</h2>
+              <button id="refresh-readers" class="btn sm">刷新读卡器</button>
+            </div>
+            <div id="readers-list" class="readers-grid"></div>
+          </div>
+        </section>
 
-      <section id="tab-logs" class="panel hidden">
-        <div class="card">
-          <h2>网关设置</h2>
-          <div class="form-row">
-            <label class="field">
-              <span>SIP 公告 IP（填 NAS 局域网/VPN IP）</span>
-              <input id="setting-adv-ip" placeholder="192.168.0.108" />
-            </label>
-            <button id="save-settings-btn" class="btn primary">保存</button>
+        <!-- ===== TAB: ESIM MANAGER ===== -->
+        <section id="tab-esim" class="panel hidden">
+          <div class="page-head">
+            <div>
+              <div class="title-row">
+                <h1>eSIM 管理</h1>
+                <span id="esim-lpac-badge" class="badge">lpac 检测中</span>
+              </div>
+              <p class="page-sub">基于 SGP.22 / lpac，支持二维码解析、代理写卡及与 VoWiFi 线路一键联动</p>
+            </div>
+            <div class="head-actions">
+              <button id="open-esim-download" class="btn primary">+ 下载新 eSIM</button>
+            </div>
           </div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <h2>实时日志</h2>
-            <button id="refresh-logs" class="btn">刷新</button>
+
+          <div class="card">
+            <div class="form-row">
+              <label class="field flex-2">
+                <span>eUICC 读卡器槽位</span>
+                <select id="esim-reader"></select>
+              </label>
+              <button id="esim-refresh-btn" class="btn">读取 / 刷新</button>
+            </div>
+            <div id="esim-active-notice" class="notice-bar hidden mt-12"></div>
+            <div id="esim-chip-info" class="kv-grid mt-12"></div>
           </div>
-          <pre id="logs-view" class="logs"></pre>
-        </div>
-      </section>
-    </main>
+
+          <div class="esim-toolbar">
+            <div class="seg-tabs" id="esim-subtabs">
+              <button type="button" class="seg-btn active" data-esim-pane="profiles">
+                已装 Profile <span id="esim-profiles-count" class="seg-count">0</span>
+              </button>
+              <button type="button" class="seg-btn" data-esim-pane="notifs">
+                通知队列 <span id="esim-notifs-count" class="seg-count">0</span>
+              </button>
+            </div>
+            <div class="esim-proxy-inline">
+              <span class="muted">通知 / 操作出口</span>
+              <select id="esim-proxy"><option value="">直连（不走代理）</option></select>
+            </div>
+          </div>
+
+          <div id="esim-pane-profiles">
+            <div id="esim-profiles-list" class="profiles-grid"></div>
+          </div>
+
+          <div id="esim-pane-notifs" class="hidden">
+            <div class="card">
+              <div class="card-head">
+                <h2>运营商通知队列</h2>
+                <div class="actions">
+                  <button id="esim-notif-process-all" class="btn sm primary">发送全部并清理</button>
+                  <button id="esim-notif-remove-all" class="btn sm danger">清空全部</button>
+                </div>
+              </div>
+              <div id="esim-notifications-list" class="table-wrap"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===== TAB: SMS CENTER ===== -->
+        <section id="tab-sms" class="panel hidden">
+          <div class="page-head">
+            <div>
+              <h1>短信中心</h1>
+              <p class="page-sub">按会话展示收发短信，自动识别验证码并支持一键复制</p>
+            </div>
+            <div class="head-actions">
+              <button id="mark-read-btn" class="btn">全部标为已读</button>
+              <button id="sms-new-btn" class="btn primary">+ 新建短信</button>
+              <button id="refresh-sms" class="btn">刷新</button>
+            </div>
+          </div>
+
+          <div class="sms-layout">
+            <aside class="sms-sidebar">
+              <div class="sms-filter-bar">
+                <select id="sms-filter-line"><option value="">全部线路</option></select>
+                <input id="sms-search" placeholder="搜索号码或短信内容…" />
+              </div>
+              <div id="sms-threads" class="sms-threads"></div>
+            </aside>
+
+            <div class="sms-chat">
+              <div id="sms-chat-head" class="sms-chat-head">
+                <div class="muted">选择一个会话或点击「+ 新建短信」开始</div>
+              </div>
+              <div id="sms-chat-body" class="sms-chat-body">
+                <div class="empty-state">暂无选中会话</div>
+              </div>
+              <div class="sms-composer">
+                <div class="sms-composer-meta">
+                  <select id="sms-line"></select>
+                  <input id="sms-to" placeholder="目标号码，如 +18005550199" />
+                </div>
+                <div class="sms-composer-row">
+                  <textarea id="sms-text" rows="2" placeholder="输入短信内容，Enter 发送，Shift+Enter 换行…"></textarea>
+                  <button id="sms-send-btn" class="btn primary">发送</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===== TAB: PROXIES & COUNTRY EXITS ===== -->
+        <section id="tab-proxies" class="panel hidden">
+          <div class="page-head">
+            <div>
+              <div class="title-row">
+                <h1>代理与国家出口</h1>
+                <span id="singbox-status" class="badge">sing-box 待机</span>
+              </div>
+              <p class="page-sub">支持 VLESS/Reality、Hysteria2、Shadowsocks、Trojan、SOCKS5 及 outbound JSON</p>
+            </div>
+            <div class="head-actions">
+              <button id="refresh-proxies" class="btn">刷新</button>
+              <button id="toggle-import-card" class="btn primary">+ 批量导入</button>
+            </div>
+          </div>
+
+          <div id="proxy-import-card" class="card">
+            <div class="card-head">
+              <h2>批量导入节点（sing-box）</h2>
+              <button id="close-import-card" class="btn ghost sm">收起</button>
+            </div>
+            <textarea id="proxy-import-text" rows="4" placeholder="每行一条链接：&#10;vless://...&#10;hy2://...&#10;ss://..."></textarea>
+            <div class="form-row mt-8">
+              <button id="proxy-import-btn" class="btn primary">导入并重载 sing-box</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>按国家自动出口（根据 SIM MCC 自动匹配）</h2>
+              <button id="save-country-exits" class="btn primary sm">保存映射</button>
+            </div>
+            <div id="country-exits-form" class="form-grid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>已导入节点</h2>
+              <span id="proxies-count-hint" class="muted">0 个</span>
+            </div>
+            <div id="proxies-list" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- ===== TAB: SIP & CALLS ===== -->
+        <section id="tab-sip" class="panel hidden">
+          <div class="page-head">
+            <div>
+              <h1>SIP 分机与通话</h1>
+              <p class="page-sub">直接接入 Linphone / Groundwire / Zoiper（G.711 PCMA/PCMU + RFC4733 DTMF）</p>
+            </div>
+            <div class="head-actions">
+              <button id="refresh-calls" class="btn">刷新</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>软电话快速接入参数</h2>
+            <div id="sip-server-info" class="kv-grid"></div>
+          </div>
+
+          <div class="card">
+            <h2>分机账号与在线客户端</h2>
+            <div id="sip-extensions-list" class="ext-grid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>通话记录 (CDR)</h2>
+            </div>
+            <div id="calls-list" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- ===== TAB: LOGS & SETTINGS ===== -->
+        <section id="tab-logs" class="panel hidden">
+          <div class="page-head">
+            <div>
+              <h1>日志与设置</h1>
+              <p class="page-sub">配置 SIP 公告 IP 并查看实时运行日志</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>网关网络设置</h2>
+            <div class="form-row">
+              <label class="field flex-2">
+                <span>SIP 公告 IP（填写 NAS 局域网或 VPN IP）</span>
+                <input id="setting-adv-ip" placeholder="192.168.0.108" />
+              </label>
+              <button id="save-settings-btn" class="btn primary">保存设置</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head wrap">
+              <h2>实时日志</h2>
+              <div class="log-controls">
+                <div class="seg-tabs sm" id="log-level-filter">
+                  <button type="button" class="seg-btn active" data-level="all">全部</button>
+                  <button type="button" class="seg-btn" data-level="info">INFO</button>
+                  <button type="button" class="seg-btn" data-level="warn">WARN</button>
+                  <button type="button" class="seg-btn" data-level="error">ERROR</button>
+                </div>
+                <input id="log-search" class="log-search" placeholder="筛选日志…" />
+                <label class="checkbox-inline compact">
+                  <input id="log-autoscroll" type="checkbox" checked />
+                  <span>自动滚动</span>
+                </label>
+                <button id="refresh-logs" class="btn sm">刷新</button>
+              </div>
+            </div>
+            <pre id="logs-view" class="logs"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
 
+  <!-- ===== MODAL: ADD / EDIT LINE ===== -->
   <div id="line-modal" class="modal hidden">
     <div class="modal-card">
       <div class="card-head">
         <h2 id="line-modal-title">添加 SIM 线路</h2>
-        <button id="close-line-modal" class="btn ghost">关闭</button>
+        <button id="close-line-modal" class="btn ghost sm">关闭</button>
       </div>
       <div class="form-grid">
         <label class="field"><span>线路名称</span><input id="l-name" placeholder="例如 RedPocket US" /></label>
         <label class="field"><span>USB 物理端口</span><input id="l-port" placeholder="例如 1-9" /></label>
         <label class="field"><span>MCC</span><input id="l-mcc" placeholder="310" /></label>
         <label class="field"><span>MNC</span><input id="l-mnc" placeholder="280" /></label>
-        <label class="field"><span>SIM PIN（可选）</span><input id="l-pin" type="password" placeholder="留空表示不变/无 PIN" /></label>
+        <label class="field"><span>SIM PIN（可选）</span><input id="l-pin" type="password" placeholder="留空表示不变 / 无 PIN" /></label>
         <label class="field"><span>自定义 ePDG（留空自动）</span><input id="l-epdg" placeholder="自动匹配 Nekoko 运营商库" /></label>
         <label class="field">
           <span>代理模式</span>
@@ -238,13 +370,70 @@
           </select>
         </label>
         <label class="field"><span>指定代理节点</span><select id="l-proxy-id"></select></label>
-        <label class="field full"><span>高级：carrier_overrides_yaml（可选，ISIM 卡会自动生成）</span><textarea id="l-overrides" rows="3" placeholder="留空自动启用 ISIM 识别"></textarea></label>
+        <label class="field full"><span>高级：carrier_overrides_yaml（ISIM 卡会自动生成）</span><textarea id="l-overrides" rows="3" placeholder="留空自动启用 ISIM 识别"></textarea></label>
       </div>
-      <div class="form-row mt-8">
+      <div class="modal-foot">
+        <button id="cancel-line-btn" class="btn">取消</button>
         <button id="save-line-btn" class="btn primary">保存线路</button>
       </div>
     </div>
   </div>
+
+  <!-- ===== MODAL: DOWNLOAD NEW ESIM ===== -->
+  <div id="esim-download-modal" class="modal hidden">
+    <div class="modal-card wide">
+      <div class="card-head">
+        <h2>下载并写入新 eSIM</h2>
+        <button id="close-esim-download" class="btn ghost sm">关闭</button>
+      </div>
+      <div class="form-grid">
+        <label class="field full">
+          <span>SM-DP+ / SM-DS 出口代理（sing-box）</span>
+          <select id="esim-dl-proxy"><option value="">直连（不走代理）</option></select>
+        </label>
+        <div class="field full">
+          <span>上传二维码图片，或拖拽 / 直接 Ctrl+V 粘贴截图</span>
+          <label class="qr-drop" id="esim-qr-drop" for="esim-qr-file">
+            <input id="esim-qr-file" type="file" accept="image/*" />
+            <span class="muted">支持 PNG / JPEG / GIF，解析后自动填入下方激活码与 SM-DP+</span>
+          </label>
+        </div>
+        <label class="field full">
+          <span>激活码 (LPA:1$SM-DP+$MatchingID)</span>
+          <input id="esim-lpa" placeholder="LPA:1$rsp.example.com$MATCHING-ID" />
+        </label>
+        <label class="field"><span>SM-DP+（可选，与激活码二选一）</span><input id="esim-smdp" placeholder="rsp.example.com" /></label>
+        <label class="field"><span>Matching ID（可选）</span><input id="esim-matching" placeholder="MATCHING-ID" /></label>
+        <label class="field"><span>确认码 Confirmation Code（可选）</span><input id="esim-confirm" placeholder="如运营商要求请填写" /></label>
+        <label class="field"><span>自定义 IMEI（可选，留空默认）</span><input id="esim-imei" placeholder="15 位数字" /></label>
+      </div>
+      <div class="modal-foot spread">
+        <label class="checkbox-inline">
+          <input id="esim-auto-notify" type="checkbox" checked />
+          <span>下载完成后自动发送安装通知</span>
+        </label>
+        <div class="actions">
+          <button id="esim-discover-btn" class="btn">SM-DS 自动发现</button>
+          <button id="esim-download-btn" class="btn primary">开始写卡下载</button>
+        </div>
+      </div>
+      <div id="esim-feedback" class="mt-12"></div>
+    </div>
+  </div>
+
+  <!-- ===== MODAL: REUSABLE INFO / PROBE ===== -->
+  <div id="info-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="info-modal-title">详细信息</h2>
+        <button id="close-info-modal" class="btn ghost sm">关闭</button>
+      </div>
+      <div id="info-modal-body"></div>
+      <div id="info-modal-foot" class="modal-foot hidden"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-wrap" aria-live="polite"></div>
 
   <script src="/app.js"></script>
 </body>
