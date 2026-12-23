@@ -1274,3 +1274,111 @@ func TestCancelMatchesOriginalInviteTransaction(t *testing.T) {
 		t.Fatalf("CANCEL must not copy the provisional To-tag\n%s", message)
 	}
 }
+
+func TestATTInviteIncludesPANIWithoutNetworkProvided(t *testing.T) {
+	service := &Service{
+		cfg: Config{
+			LocalIP:    net.ParseIP("2001:db8::10"),
+			PCSCFAddr:  "[2001:db8::20]:5060",
+			HomeDomain: "one.att.net",
+			Realm:      "one.att.net",
+			PublicURI:  "sip:310280229159884@one.att.net",
+			Template: policy.IMSRegisterTemplate{
+				ID:                        "apple_att_redpocket_us",
+				FixedPANI:                 "IEEE-802.11;i-wlan-node-id=000000000000",
+				IncludePANI:               true,
+				IncludePANIAuthenticated:  false,
+				IncludePAccessNetworkInfo: true,
+				SupportPEarlyMedia:        true,
+				EarlyMediaNeedsHeader:     true,
+			},
+		},
+		registeredMSISDN: "+12132810184",
+		transportRuntime: &transportRuntime{policy: ipsec3gpp.Policy{LocalPortC: 5064, LocalPortS: 5063}},
+	}
+	wire, err := newCallRuntime(service).buildRequest(sip.INVITE, "+18002428478", "att-pani@example.test", 1, []byte("v=0\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := string(wire)
+	for _, want := range []string{
+		"P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000\r\n",
+		"P-Early-Media: supported\r\n",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("AT&T INVITE missing %q\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, ";network-provided") {
+		t.Fatalf("AT&T INVITE must not include ;network-provided\n%s", msg)
+	}
+}
+
+func TestCallSignalingHookReceivesInviteAndResponseEvents(t *testing.T) {
+	type sigEvent struct {
+		event  string
+		fields map[string]string
+	}
+	var (
+		mu     sync.Mutex
+		events []sigEvent
+	)
+	service := refreshTestService(t, true, func(rt *transportRuntime, request *sip.Request) {
+		if request.Method != sip.INVITE {
+			return
+		}
+		prog := sip.NewResponseFromRequest(request, 183, "Session Progress", []byte("v=0\r\nc=IN IP4 192.0.2.20\r\nm=audio 40000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n"))
+		prog.To().Params.Add("tag", "att-early")
+		prog.AppendHeader(sip.NewHeader("P-Early-Media", "sendonly"))
+		prog.AppendHeader(sip.NewHeader("Reason", `SIP;cause=183;text="Early Media"`))
+		rt.publishResponse(prog)
+
+		rej := sip.NewResponseFromRequest(request, 480, "Temporarily Unavailable", nil)
+		rej.To().Params.Add("tag", "att-early")
+		rej.AppendHeader(sip.NewHeader("Warning", `399 ims.att.net "Missing Location"`))
+		rt.publishResponse(rej)
+	})
+	service.cfg.Template.FixedPANI = "IEEE-802.11;i-wlan-node-id=000000000000"
+	service.cfg.Template.IncludePANI = true
+	service.cfg.Template.IncludePANIAuthenticated = false
+	service.cfg.Template.IncludePAccessNetworkInfo = true
+	service.cfg.Template.SupportPEarlyMedia = true
+	service.cfg.Template.EarlyMediaNeedsHeader = true
+	service.cfg.OnCallSignaling = func(event string, fields map[string]string) {
+		mu.Lock()
+		copied := make(map[string]string, len(fields))
+		for k, v := range fields {
+			copied[k] = v
+		}
+		events = append(events, sigEvent{event: event, fields: copied})
+		mu.Unlock()
+	}
+	service.network = localMediaIMSNetwork{}
+	service.calls = newCallRuntime(service)
+	t.Cleanup(func() { service.calls.finish("ended", nil) })
+
+	if err := service.DialCall(context.Background(), "+18002428478"); err != nil {
+		t.Fatalf("DialCall: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if service.CallStatus().State == "failed" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) < 3 {
+		t.Fatalf("events = %+v, want >= 3", events)
+	}
+	if events[0].event != "invite_sent" || events[0].fields["pani"] != "IEEE-802.11;i-wlan-node-id=000000000000" || events[0].fields["p_early_media"] != "supported" {
+		t.Fatalf("invite_sent = %+v", events[0])
+	}
+	if events[1].event != "invite_response" || events[1].fields["status"] != "183" || events[1].fields["p_early_media"] != "sendonly" || events[1].fields["sip_reason"] != `SIP;cause=183;text="Early Media"` {
+		t.Fatalf("first response = %+v", events[1])
+	}
+	if events[2].event != "invite_response" || events[2].fields["status"] != "480" || events[2].fields["warning"] != `399 ims.att.net "Missing Location"` {
+		t.Fatalf("second response = %+v", events[2])
+	}
+}

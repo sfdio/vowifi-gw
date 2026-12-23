@@ -88,6 +88,9 @@ type Config struct {
 	// IncomingRPAck is installed before the Port-C reader starts so inbound
 	// SMS acknowledgements never race a post-start callback assignment.
 	IncomingRPAck func(target string, reference byte)
+	// OnCallSignaling optionally receives structured outbound/inbound SIP
+	// call signaling diagnostics (never full SDP bodies or subscriber secrets).
+	OnCallSignaling func(event string, fields map[string]string)
 }
 
 // InboundSMS is a decoded SMS-DELIVER or SMS-STATUS-REPORT TPDU.

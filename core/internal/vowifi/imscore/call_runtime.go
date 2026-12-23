@@ -291,6 +291,7 @@ func (c *callRuntime) dial(ctx context.Context, peer string) error {
 		c.setState("failed", err)
 		return err
 	}
+	c.emitInviteSent(callID, peer, cseq, 0)
 	go c.watchInvite(callCtx, peer, callID, cseq, responses, unsubscribe)
 	return nil
 }
@@ -368,6 +369,19 @@ func (c *callRuntime) watchInvite(ctx context.Context, peer, callID string, cseq
 			}
 			lastInviteReason := c.lastInviteReason
 			c.mu.Unlock()
+			c.emitCallSignaling("invite_response", map[string]string{
+				"call_id":             callID,
+				"cseq":                strconv.FormatUint(uint64(cseq), 10),
+				"status":              strconv.Itoa(response.StatusCode),
+				"reason":              strings.TrimSpace(response.Reason),
+				"sip_reason":          sipHeaderString(response, "Reason"),
+				"p_asserted_identity": sipHeaderString(response, "P-Asserted-Identity"),
+				"p_early_media":       sipHeaderString(response, "P-Early-Media"),
+				"warning":             sipHeaderString(response, "Warning"),
+				"min_se":              sipHeaderString(response, "Min-SE"),
+				"require":             sipHeaderString(response, "Require"),
+				"sdp_len":             strconv.Itoa(len(response.Body())),
+			})
 			switch {
 			case response.StatusCode < 180:
 				if !wasCancelling {
@@ -678,6 +692,14 @@ func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 		return
 	}
 	peer := sipRequestPeer(req)
+	c.emitCallSignaling("incoming_invite", map[string]string{
+		"call_id":         sipCallIDFromRequest(req),
+		"peer":            peer,
+		"require":         sipHeaderString(req, "Require"),
+		"supported":       sipHeaderString(req, "Supported"),
+		"session_expires": sipHeaderString(req, "Session-Expires"),
+		"sdp_len":         strconv.Itoa(len(req.Body())),
+	})
 	toTag := uuid.NewString()
 	c.mu.Lock()
 	c.incoming = req
@@ -1140,9 +1162,62 @@ func callRejectionErrorWithFallback(response *sip.Response, fallbackReason strin
 			}
 			return fmt.Errorf("运营商终止呼叫：SIP 487 Request Terminated；Reason: %s", reasonValue)
 		}
+		if warning := sipHeaderString(response, "Warning"); warning != "" {
+			return fmt.Errorf("运营商终止呼叫：SIP 487 Request Terminated；Warning: %s", warning)
+		}
 		return fmt.Errorf("运营商终止呼叫：SIP 487 Request Terminated")
 	}
+	if response.StatusCode == 422 {
+		if minSE := sipHeaderString(response, "Min-SE"); minSE != "" {
+			return fmt.Errorf("IMS call rejected: SIP %d %s (Min-SE: %s)", response.StatusCode, response.Reason, minSE)
+		}
+	}
 	return fmt.Errorf("IMS call rejected: SIP %d %s", response.StatusCode, response.Reason)
+}
+
+func (c *callRuntime) emitCallSignaling(event string, fields map[string]string) {
+	if c == nil || c.service == nil || c.service.cfg.OnCallSignaling == nil {
+		return
+	}
+	c.service.cfg.OnCallSignaling(event, fields)
+}
+
+func (c *callRuntime) emitInviteSent(callID, peer string, cseq uint32, attempt int) {
+	if c == nil || c.service == nil || c.service.cfg.OnCallSignaling == nil {
+		return
+	}
+	c.mu.Lock()
+	sessionHeader, minSEHeader := c.sessionHeadersLocked(sip.INVITE, false)
+	c.mu.Unlock()
+	pani := ""
+	if templateIncludesCallPANI(c.service.cfg.Template) {
+		pani = effectiveCallPANI(c.service.cfg.Template)
+	}
+	pEarly := ""
+	if c.service.cfg.Template.SupportPEarlyMedia && c.service.cfg.Template.EarlyMediaNeedsHeader {
+		pEarly = "supported"
+	}
+	c.emitCallSignaling("invite_sent", map[string]string{
+		"call_id":         callID,
+		"cseq":            strconv.FormatUint(uint64(cseq), 10),
+		"attempt":         strconv.Itoa(attempt),
+		"peer":            peer,
+		"pani":            pani,
+		"p_early_media":   pEarly,
+		"session_expires": sessionHeader,
+		"min_se":          minSEHeader,
+	})
+}
+
+func sipHeaderString(msg interface{ GetHeader(string) sip.Header }, name string) string {
+	if msg == nil {
+		return ""
+	}
+	h := msg.GetHeader(name)
+	if h == nil {
+		return ""
+	}
+	return strings.TrimSpace(h.Value())
 }
 
 func q850Cause(value string) (string, bool) {

@@ -64,6 +64,7 @@ type StartSessionInput struct {
 	IncomingSMSMessage       func(InboundSMS) error
 	IncomingSIPRequest       func(*sip.Request)
 	IncomingSIPHandler       func(*sip.Request, SIPResponder)
+	OnCallSignaling          func(event string, fields map[string]string)
 	IMSI                     string
 	DisableAMR               bool
 	MCC                      string
@@ -162,6 +163,7 @@ func internalConfigFromIMS(ims IMSConfig, in StartSessionInput) Config {
 		IncomingSMSMessage:         in.IncomingSMSMessage,
 		IncomingSIPRequest:         in.IncomingSIPRequest,
 		IncomingSIPHandler:         in.IncomingSIPHandler,
+		OnCallSignaling:            in.OnCallSignaling,
 	}
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = "SimAdmin VoWiFi"

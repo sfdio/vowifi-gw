@@ -893,5 +893,6 @@ func (c *callRuntime) retryInviteAfter422(ctx context.Context, peer, callID stri
 	if err := c.service.transportRuntime.enqueueWrite(ctx, payload); err != nil {
 		return 0, false
 	}
+	c.emitInviteSent(callID, peer, seq, 1)
 	return seq, true
 }

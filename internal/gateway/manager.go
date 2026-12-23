@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -721,17 +722,19 @@ func (rt *lineRuntime) StoreSMS(eventJSON string) error {
 
 func (rt *lineRuntime) OnEvent(eventJSON string) {
 	var raw struct {
-		Type           string `json:"type"`
-		Phase          string `json:"phase"`
-		Registered     bool   `json:"registered"`
-		MessagingReady bool   `json:"messaging_ready"`
-		CallReady      bool   `json:"call_ready"`
-		Carrier        string `json:"carrier"`
-		EPDG           string `json:"epdg"`
-		MSISDN         string `json:"msisdn"`
-		MCC            string `json:"mcc"`
-		MNC            string `json:"mnc"`
-		Error          string `json:"error"`
+		Type           string            `json:"type"`
+		Event          string            `json:"event"`
+		Fields         map[string]string `json:"fields"`
+		Phase          string            `json:"phase"`
+		Registered     bool              `json:"registered"`
+		MessagingReady bool              `json:"messaging_ready"`
+		CallReady      bool              `json:"call_ready"`
+		Carrier        string            `json:"carrier"`
+		EPDG           string            `json:"epdg"`
+		MSISDN         string            `json:"msisdn"`
+		MCC            string            `json:"mcc"`
+		MNC            string            `json:"mnc"`
+		Error          string            `json:"error"`
 		IKEAuthDiag    *struct {
 			FailureCode        string `json:"failure_code"`
 			CertificateFailure string `json:"certificate_failure"`
@@ -740,6 +743,21 @@ func (rt *lineRuntime) OnEvent(eventJSON string) {
 		Call CallStatus `json:"call"`
 	}
 	if err := json.Unmarshal([]byte(eventJSON), &raw); err != nil {
+		return
+	}
+	if raw.Type == "call_signaling" {
+		keys := make([]string, 0, len(raw.Fields))
+		for k, v := range raw.Fields {
+			if strings.TrimSpace(v) != "" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, k+"="+raw.Fields[k])
+		}
+		rt.mgr.addLog("info", rt.lineID, fmt.Sprintf("call_sig %s: %s", raw.Event, strings.Join(parts, " ")))
 		return
 	}
 	if raw.Type != "status" {

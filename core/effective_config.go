@@ -199,6 +199,8 @@ func resolveReaderVoWiFiEffectiveConfig(
 		}
 	}
 
+	applyATTIMSRegisterDefaults(effective, profile)
+
 	if overrideMatched && override != nil {
 		effective.OverrideMatched = true
 		applyReaderCarrierOverride(effective, override)
@@ -364,6 +366,27 @@ func applyReaderUserVoWiFiTemplate(effective *readerVoWiFiEffectiveConfig, sourc
 			Alg: mechanism.Alg, EAlg: mechanism.EAlg, Prot: mechanism.Prot, Mode: mechanism.Mode,
 		}
 	}
+}
+
+func applyATTIMSRegisterDefaults(effective *readerVoWiFiEffectiveConfig, profile *carrier.Profile) {
+	if effective == nil || profile == nil {
+		return
+	}
+	epdg, _ := profile.ResolveEPDG("")
+	epdgLower := strings.ToLower(strings.TrimSpace(epdg))
+	if epdgLower != "epdg.epc.att.net" && !strings.HasSuffix(epdgLower, ".att.net") {
+		return
+	}
+	if effective.IMSRegisterTemplate.Expires <= 3600 {
+		effective.IMSRegisterTemplate.Expires = 18400
+	}
+	effective.IMSRegisterTemplate.FixedPANI = "IEEE-802.11;i-wlan-node-id=000000000000"
+	effective.IMSRegisterTemplate.IncludePANI = true
+	effective.IMSRegisterTemplate.IncludePANIAuthenticated = false
+	effective.IMSRegisterTemplate.IncludePAccessNetworkInfo = true
+	effective.IMSRegisterTemplate.InitialAuthorization = "digest_empty"
+	effective.IMSRegisterTemplate.EnableInitialRejectFallback = true
+	effective.IMSRegisterTemplate.RegisterPolicy.InitialRejectFallbackStatusCodes = []int{403, 480}
 }
 
 func applyReaderCarrierOverride(effective *readerVoWiFiEffectiveConfig, override *carrier.CarrierOverride) {

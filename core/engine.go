@@ -565,6 +565,8 @@ func (e *Engine) connectCycle(run *runningSession, config engineConfig, effectiv
 		return e.storeIncomingSMS(ctx, config.cardConfig, sender, content, at)
 	}, IncomingSMSMessage: func(message imscore.InboundSMS) error {
 		return e.storeIncomingSMSMessage(ctx, config.cardConfig, message)
+	}, OnCallSignaling: func(event string, fields map[string]string) {
+		e.emit(map[string]any{"type": "call_signaling", "event": event, "fields": fields})
 	}})
 	if err != nil {
 		return err
