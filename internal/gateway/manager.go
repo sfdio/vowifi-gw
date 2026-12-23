@@ -378,6 +378,53 @@ func (m *Manager) DisableLine(lineID string) error {
 	return m.StopLine(lineID)
 }
 
+func matchesReader(l store.Line, usbPath, readerName string) bool {
+	port := strings.TrimSpace(usbPath)
+	if port != "" && strings.EqualFold(strings.TrimSpace(l.ReaderPort), port) {
+		return true
+	}
+	name := strings.TrimSpace(readerName)
+	if name != "" && strings.TrimSpace(l.ReaderName) == name {
+		return true
+	}
+	return false
+}
+
+// ActiveLinesForReader returns IDs of currently running lines bound to the reader.
+func (m *Manager) ActiveLinesForReader(usbPath, readerName string) []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var ids []string
+	for id, rt := range m.runtimes {
+		rt.mu.RLock()
+		l := rt.line
+		rt.mu.RUnlock()
+		if matchesReader(l, usbPath, readerName) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// StopLinesForReader temporarily stops running lines bound to the reader without
+// altering their persisted Enabled flag, returning stopped line IDs for resume.
+func (m *Manager) StopLinesForReader(usbPath, readerName string) []string {
+	ids := m.ActiveLinesForReader(usbPath, readerName)
+	for _, id := range ids {
+		_ = m.StopLine(id)
+	}
+	return ids
+}
+
+// ResumeLines restarts lines previously paused for an eSIM operation.
+func (m *Manager) ResumeLines(ctx context.Context, lineIDs []string) {
+	for _, id := range lineIDs {
+		if err := m.StartLine(ctx, id); err != nil {
+			m.addLog("warn", id, "failed to resume line after eSIM op: "+err.Error())
+		}
+	}
+}
+
 func (m *Manager) ReconnectLine(ctx context.Context, lineID string) error {
 	return m.StartLine(ctx, lineID)
 }

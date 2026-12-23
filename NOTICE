@@ -13,5 +13,9 @@ Third-Party Notices
    - github.com/ebfe/scard (MIT)
    - modernc.org/sqlite (BSD-3-Clause)
    - gvisor.dev/gvisor (Apache-2.0)
+   - github.com/makiuchi-d/gozxing (MIT)
    - sing-box runtime binary fetched at Docker build time (GPL-3.0+,
      invoked as a separate subprocess).
+   - lpac runtime binary fetched at Docker build time from
+     https://github.com/estkme-group/lpac (AGPL-3.0; libeuicc LGPL-2.1,
+     invoked as a separate CLI subprocess).

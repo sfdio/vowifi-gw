@@ -1,0 +1,737 @@
+package esim
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sfdio/vowifi-gw/internal/pcsc"
+)
+
+type LineCoordinator interface {
+	ActiveLinesForReader(usbPath, readerName string) []string
+	StopLinesForReader(usbPath, readerName string) []string
+	ResumeLines(ctx context.Context, lineIDs []string)
+}
+
+type ProxyResolver interface {
+	SOCKS5URLByID(proxyID string) (socksURL string, proxyName string, err error)
+}
+
+type Status struct {
+	Available  bool   `json:"available"`
+	Version    string `json:"version"`
+	BinaryPath string `json:"binary_path"`
+}
+
+type Target struct {
+	ReaderPort string `json:"reader_port"`
+	ReaderName string `json:"reader_name"`
+}
+
+type ChipInfo struct {
+	EID              string          `json:"eid"`
+	DefaultSMDP      string          `json:"default_smdp"`
+	RootSMDS         string          `json:"root_smds"`
+	FreeNonVolatile  int64           `json:"free_non_volatile"`
+	FreeVolatile     int64           `json:"free_volatile"`
+	FirmwareVersion  string          `json:"firmware_version"`
+	SVN              string          `json:"svn"`
+	ProfileVersion   string          `json:"profile_version"`
+	SASAccreditation string          `json:"sas_accreditation"`
+	Raw              json.RawMessage `json:"raw,omitempty"`
+}
+
+type Profile struct {
+	ICCID           string `json:"iccid"`
+	ISDPAID         string `json:"isdpAid"`
+	State           string `json:"profileState"`
+	Nickname        string `json:"profileNickname"`
+	ServiceProvider string `json:"serviceProviderName"`
+	ProfileName     string `json:"profileName"`
+	IconType        string `json:"iconType"`
+	Icon            string `json:"icon"`
+	ProfileClass    string `json:"profileClass"`
+}
+
+type Notification struct {
+	SeqNumber uint64 `json:"seqNumber"`
+	Operation string `json:"profileManagementOperation"`
+	Address   string `json:"notificationAddress"`
+	ICCID     string `json:"iccid"`
+}
+
+type Overview struct {
+	Reader        pcsc.ReaderInfo `json:"reader"`
+	ActiveLines   []string        `json:"active_lines"`
+	Chip          ChipInfo        `json:"chip"`
+	Profiles      []Profile       `json:"profiles"`
+	Notifications []Notification  `json:"notifications"`
+}
+
+type DownloadRequest struct {
+	Target
+	ActivationCode          string `json:"activation_code"`
+	SMDP                    string `json:"smdp"`
+	MatchingID              string `json:"matching_id"`
+	ConfirmationCode        string `json:"confirmation_code"`
+	IMEI                    string `json:"imei"`
+	ProxyID                 string `json:"proxy_id"`
+	AutoProcessNotification bool   `json:"auto_process_notification"`
+}
+
+type ActionResult struct {
+	OK                  bool            `json:"ok"`
+	Message             string          `json:"message"`
+	Progress            []string        `json:"progress,omitempty"`
+	Data                json.RawMessage `json:"data,omitempty"`
+	SuspendedLines      []string        `json:"suspended_lines,omitempty"`
+	ResumedLines        []string        `json:"resumed_lines,omitempty"`
+	NotificationWarning string          `json:"notification_warning,omitempty"`
+}
+
+type Manager struct {
+	pcsc      *pcsc.Service
+	proxies   ProxyResolver
+	lines     LineCoordinator
+	binPath   string
+	version   string
+	available bool
+	logger    *slog.Logger
+
+	mu          sync.Mutex
+	readerLocks map[string]*sync.Mutex
+}
+
+func NewManager(pcscSvc *pcsc.Service, proxies ProxyResolver, lines LineCoordinator, binOverride string, logger *slog.Logger) *Manager {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	binPath := strings.TrimSpace(binOverride)
+	if binPath == "" {
+		if p, err := exec.LookPath("lpac"); err == nil {
+			binPath = p
+		} else {
+			binPath = "lpac"
+		}
+	}
+	ver, avail := detectLPAC(binPath)
+	return &Manager{
+		pcsc:        pcscSvc,
+		proxies:     proxies,
+		lines:       lines,
+		binPath:     binPath,
+		version:     ver,
+		available:   avail,
+		logger:      logger,
+		readerLocks: make(map[string]*sync.Mutex),
+	}
+}
+
+func detectLPAC(binPath string) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, binPath, "version").Output()
+	if err != nil {
+		return "", false
+	}
+	data, _, pErr := parseLPACOutput(out, nil, nil)
+	if pErr != nil {
+		return strings.TrimSpace(string(out)), true
+	}
+	var ver string
+	if err := json.Unmarshal(data, &ver); err == nil && ver != "" {
+		return ver, true
+	}
+	return strings.TrimSpace(string(data)), true
+}
+
+func (m *Manager) Status() Status {
+	return Status{
+		Available:  m.available,
+		Version:    m.version,
+		BinaryPath: m.binPath,
+	}
+}
+
+func (m *Manager) readerLock(key string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.readerLocks[key]; ok {
+		return l
+	}
+	l := &sync.Mutex{}
+	m.readerLocks[key] = l
+	return l
+}
+
+type lpacEnvelope struct {
+	Type    string `json:"type"`
+	Payload struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	} `json:"payload"`
+}
+
+func parseLPACOutput(stdout, stderr []byte, execErr error) (json.RawMessage, []string, error) {
+	var progress []string
+	var lastLPA *lpacEnvelope
+
+	for _, rawLine := range strings.Split(string(stdout), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || line[0] != '{' {
+			continue
+		}
+		var env lpacEnvelope
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			continue
+		}
+		switch env.Type {
+		case "progress":
+			msg := env.Payload.Message
+			var d string
+			if len(env.Payload.Data) > 0 && string(env.Payload.Data) != "null" {
+				if err := json.Unmarshal(env.Payload.Data, &d); err == nil && d != "" {
+					msg += ": " + d
+				} else {
+					raw := strings.TrimSpace(string(env.Payload.Data))
+					if raw != "" {
+						msg += ": " + raw
+					}
+				}
+			}
+			if msg != "" {
+				progress = append(progress, msg)
+			}
+		case "lpa":
+			cp := env
+			lastLPA = &cp
+		}
+	}
+
+	if lastLPA == nil {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = strings.TrimSpace(string(stdout))
+		}
+		if msg == "" && execErr != nil {
+			msg = execErr.Error()
+		}
+		if msg == "" {
+			msg = "lpac produced no JSON result"
+		}
+		return nil, progress, errors.New(msg)
+	}
+
+	if lastLPA.Payload.Code != 0 {
+		detail := strings.TrimSpace(string(lastLPA.Payload.Data))
+		if detail == "" || detail == "null" {
+			detail = strings.TrimSpace(string(stderr))
+		}
+		errMsg := lastLPA.Payload.Message
+		if detail != "" && detail != "null" {
+			var s string
+			if json.Unmarshal([]byte(detail), &s) == nil && s != "" {
+				detail = s
+			}
+			errMsg = fmt.Sprintf("%s (%s)", errMsg, detail)
+		}
+		if lastLPA.Payload.Message == "euicc_init" {
+			errMsg += " — 该卡片可能不是可写 eUICC 白卡，或读卡器正被其他进程占用"
+		}
+		return nil, progress, fmt.Errorf("lpac error: %s", errMsg)
+	}
+
+	return lastLPA.Payload.Data, progress, nil
+}
+
+func cleanEnv(base []string, extra map[string]string) []string {
+	strip := map[string]bool{
+		"LPAC_APDU":               true,
+		"LPAC_HTTP":               true,
+		"LPAC_APDU_PCSC_DRV_IFID": true,
+		"LPAC_APDU_PCSC_DRV_NAME": true,
+		"http_proxy":              true,
+		"https_proxy":             true,
+		"HTTP_PROXY":              true,
+		"HTTPS_PROXY":             true,
+		"ALL_PROXY":               true,
+		"all_proxy":               true,
+		"NO_PROXY":                true,
+		"no_proxy":                true,
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || strip[k] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for k, v := range extra {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func (m *Manager) resolveReader(ctx context.Context, target Target) (pcsc.ReaderInfo, error) {
+	if m.pcsc == nil {
+		return pcsc.ReaderInfo{}, pcsc.ErrUnavailable
+	}
+	list, err := m.pcsc.ListReaders(ctx)
+	if err != nil {
+		return pcsc.ReaderInfo{}, err
+	}
+	raw := make([]pcsc.RawReader, len(list))
+	for i, r := range list {
+		raw[i] = pcsc.RawReader{
+			Name:        r.Name,
+			Index:       r.Index,
+			USBPath:     r.USBPath,
+			CardPresent: r.CardPresent,
+		}
+	}
+	matched, ok := pcsc.MatchReader(raw, pcsc.Selector{
+		USBPath: target.ReaderPort,
+		Name:    target.ReaderName,
+	})
+	if !ok {
+		return pcsc.ReaderInfo{}, pcsc.ErrReaderNotFound
+	}
+	if !matched.CardPresent {
+		return pcsc.ReaderInfo{}, pcsc.ErrNoCard
+	}
+	return pcsc.ReaderInfo{
+		Name:        matched.Name,
+		Index:       matched.Index,
+		USBPath:     matched.USBPath,
+		CardPresent: matched.CardPresent,
+	}, nil
+}
+
+func (m *Manager) runLPAC(
+	ctx context.Context,
+	target Target,
+	proxyID string,
+	holdPCSCLock bool,
+	timeout time.Duration,
+	args ...string,
+) (json.RawMessage, []string, pcsc.ReaderInfo, error) {
+	if !m.available {
+		return nil, nil, pcsc.ReaderInfo{}, errors.New("lpac binary is not available")
+	}
+	reader, err := m.resolveReader(ctx, target)
+	if err != nil {
+		return nil, nil, pcsc.ReaderInfo{}, err
+	}
+	lockKey := reader.USBPath
+	if lockKey == "" {
+		lockKey = reader.Name
+	}
+	rl := m.readerLock(lockKey)
+	rl.Lock()
+	defer rl.Unlock()
+
+	extraEnv := map[string]string{
+		"LPAC_APDU":               "pcsc",
+		"LPAC_HTTP":               "curl",
+		"LPAC_APDU_PCSC_DRV_NAME": reader.Name,
+	}
+	if id := strings.TrimSpace(proxyID); id != "" && !strings.EqualFold(id, "direct") && m.proxies != nil {
+		socksURL, _, err := m.proxies.SOCKS5URLByID(id)
+		if err != nil {
+			return nil, nil, reader, err
+		}
+		if socksURL != "" {
+			extraEnv["http_proxy"] = socksURL
+			extraEnv["https_proxy"] = socksURL
+			extraEnv["ALL_PROXY"] = socksURL
+			extraEnv["NO_PROXY"] = ""
+		}
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	execFn := func() error {
+		cmd := exec.CommandContext(cctx, m.binPath, args...)
+		cmd.Env = cleanEnv(os.Environ(), extraEnv)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		return cmd.Run()
+	}
+
+	var runErr error
+	if holdPCSCLock && m.pcsc != nil {
+		runErr = m.pcsc.WithLock(execFn)
+	} else {
+		runErr = execFn()
+	}
+	data, progress, pErr := parseLPACOutput(stdout.Bytes(), stderr.Bytes(), runErr)
+	if pErr != nil {
+		return nil, progress, reader, pErr
+	}
+	return data, progress, reader, nil
+}
+
+func (m *Manager) scheduleResume(lineIDs []string) {
+	if m.lines == nil || len(lineIDs) == 0 {
+		return
+	}
+	copied := append([]string(nil), lineIDs...)
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		m.lines.ResumeLines(ctx, copied)
+	}()
+}
+
+func parseChipInfo(raw json.RawMessage) ChipInfo {
+	info := ChipInfo{Raw: raw}
+	var doc struct {
+		EID                      string `json:"eidValue"`
+		EuiccConfiguredAddresses struct {
+			DefaultDPAddress *string `json:"defaultDpAddress"`
+			RootDSAddress    *string `json:"rootDsAddress"`
+		} `json:"EuiccConfiguredAddresses"`
+		EUICCInfo2 struct {
+			ProfileVersion         string `json:"profileVersion"`
+			SVN                    string `json:"svn"`
+			FirmwareVer            string `json:"euiccFirmwareVer"`
+			SASAccreditationNumber string `json:"sasAcreditationNumber"`
+			ExtCardResource        struct {
+				FreeNonVolatile int64 `json:"freeNonVolatileMemory"`
+				FreeVolatile    int64 `json:"freeVolatileMemory"`
+			} `json:"extCardResource"`
+		} `json:"EUICCInfo2"`
+	}
+	if err := json.Unmarshal(raw, &doc); err == nil {
+		info.EID = doc.EID
+		if doc.EuiccConfiguredAddresses.DefaultDPAddress != nil {
+			info.DefaultSMDP = *doc.EuiccConfiguredAddresses.DefaultDPAddress
+		}
+		if doc.EuiccConfiguredAddresses.RootDSAddress != nil {
+			info.RootSMDS = *doc.EuiccConfiguredAddresses.RootDSAddress
+		}
+		info.ProfileVersion = doc.EUICCInfo2.ProfileVersion
+		info.SVN = doc.EUICCInfo2.SVN
+		info.FirmwareVersion = doc.EUICCInfo2.FirmwareVer
+		info.SASAccreditation = doc.EUICCInfo2.SASAccreditationNumber
+		info.FreeNonVolatile = doc.EUICCInfo2.ExtCardResource.FreeNonVolatile
+		info.FreeVolatile = doc.EUICCInfo2.ExtCardResource.FreeVolatile
+	}
+	return info
+}
+
+func (m *Manager) Overview(ctx context.Context, target Target) (Overview, error) {
+	chipRaw, _, reader, err := m.runLPAC(ctx, target, "", true, 30*time.Second, "chip", "info")
+	if err != nil {
+		return Overview{}, err
+	}
+	var activeLines []string
+	if m.lines != nil {
+		activeLines = m.lines.ActiveLinesForReader(reader.USBPath, reader.Name)
+	}
+	ov := Overview{
+		Reader:        reader,
+		ActiveLines:   activeLines,
+		Chip:          parseChipInfo(chipRaw),
+		Profiles:      []Profile{},
+		Notifications: []Notification{},
+	}
+	if profRaw, _, _, pErr := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "list"); pErr == nil {
+		var list []Profile
+		if json.Unmarshal(profRaw, &list) == nil && list != nil {
+			ov.Profiles = list
+		}
+	} else {
+		m.logger.Warn("lpac profile list failed", "reader", reader.Name, "error", pErr)
+	}
+	if notifRaw, _, _, nErr := m.runLPAC(ctx, target, "", true, 30*time.Second, "notification", "list"); nErr == nil {
+		var list []Notification
+		if json.Unmarshal(notifRaw, &list) == nil && list != nil {
+			ov.Notifications = list
+		}
+	} else {
+		m.logger.Warn("lpac notification list failed", "reader", reader.Name, "error", nErr)
+	}
+	return ov, nil
+}
+
+func (m *Manager) pauseReaderLines(target Target) []string {
+	if m.lines == nil {
+		return nil
+	}
+	return m.lines.StopLinesForReader(target.ReaderPort, target.ReaderName)
+}
+
+func validateDigits(v, label string) (string, error) {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return "", nil
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", fmt.Errorf("%s must contain only digits", label)
+		}
+	}
+	return s, nil
+}
+
+func (m *Manager) Download(ctx context.Context, req DownloadRequest) (ActionResult, error) {
+	args := []string{"profile", "download"}
+	if strings.TrimSpace(req.ActivationCode) != "" {
+		ac, err := ParseActivationCode(req.ActivationCode)
+		if err != nil {
+			return ActionResult{}, err
+		}
+		args = append(args, "-a", ac.ActivationCode)
+	} else {
+		smdp, err := ValidateNoControl(req.SMDP, 255)
+		if err != nil || smdp == "" || strings.HasPrefix(smdp, "-") {
+			return ActionResult{}, errors.New("valid activation code or SM-DP+ address is required")
+		}
+		args = append(args, "-s", smdp)
+		if mid, err := ValidateNoControl(req.MatchingID, 255); err != nil {
+			return ActionResult{}, err
+		} else if mid != "" {
+			args = append(args, "-m", mid)
+		}
+	}
+	if cc, err := ValidateNoControl(req.ConfirmationCode, 128); err != nil {
+		return ActionResult{}, err
+	} else if cc != "" {
+		args = append(args, "-c", cc)
+	}
+	if imei, err := validateDigits(req.IMEI, "IMEI"); err != nil {
+		return ActionResult{}, err
+	} else if imei != "" {
+		args = append(args, "-i", imei)
+	}
+
+	suspended := m.pauseReaderLines(req.Target)
+	defer m.scheduleResume(suspended)
+
+	data, progress, _, err := m.runLPAC(ctx, req.Target, req.ProxyID, false, 120*time.Second, args...)
+	if err != nil {
+		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended, ResumedLines: suspended}, err
+	}
+	res := ActionResult{
+		OK:             true,
+		Message:        "Profile 下载并写入成功（默认处于已停用状态）",
+		Progress:       progress,
+		Data:           data,
+		SuspendedLines: suspended,
+		ResumedLines:   suspended,
+	}
+
+	if req.AutoProcessNotification {
+		var dl struct {
+			SeqNumber uint64 `json:"seqNumber"`
+		}
+		_ = json.Unmarshal(data, &dl)
+		nArgs := []string{"notification", "process", "-r"}
+		if dl.SeqNumber > 0 {
+			nArgs = append(nArgs, strconv.FormatUint(dl.SeqNumber, 10))
+		} else {
+			nArgs = append(nArgs, "-a")
+		}
+		if _, nProg, _, nErr := m.runLPAC(ctx, req.Target, req.ProxyID, false, 60*time.Second, nArgs...); nErr != nil {
+			res.NotificationWarning = nErr.Error()
+		} else {
+			res.Progress = append(res.Progress, nProg...)
+		}
+	}
+	return res, nil
+}
+
+func (m *Manager) Discover(ctx context.Context, target Target, smds, imei, proxyID string) (ActionResult, error) {
+	args := []string{"profile", "discovery"}
+	if s, err := ValidateNoControl(smds, 255); err != nil {
+		return ActionResult{}, err
+	} else if s != "" {
+		if strings.HasPrefix(s, "-") {
+			return ActionResult{}, errors.New("SM-DS address cannot start with '-'")
+		}
+		args = append(args, "-s", s)
+	}
+	if im, err := validateDigits(imei, "IMEI"); err != nil {
+		return ActionResult{}, err
+	} else if im != "" {
+		args = append(args, "-i", im)
+	}
+	data, progress, _, err := m.runLPAC(ctx, target, proxyID, false, 60*time.Second, args...)
+	if err != nil {
+		return ActionResult{OK: false, Progress: progress}, err
+	}
+	return ActionResult{OK: true, Message: "SM-DS 发现完成", Progress: progress, Data: data}, nil
+}
+
+func (m *Manager) EnableProfile(ctx context.Context, target Target, id string, refresh bool) (ActionResult, error) {
+	validID, err := ValidateHexID(id)
+	if err != nil {
+		return ActionResult{}, err
+	}
+	rf := "0"
+	if refresh {
+		rf = "1"
+	}
+	suspended := m.pauseReaderLines(target)
+	defer m.scheduleResume(suspended)
+
+	data, progress, _, err := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "enable", validID, rf)
+	if err != nil {
+		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended, ResumedLines: suspended}, err
+	}
+	return ActionResult{
+		OK:             true,
+		Message:        "Profile 已启用",
+		Progress:       progress,
+		Data:           data,
+		SuspendedLines: suspended,
+		ResumedLines:   suspended,
+	}, nil
+}
+
+func (m *Manager) DisableProfile(ctx context.Context, target Target, id string, refresh bool) (ActionResult, error) {
+	validID, err := ValidateHexID(id)
+	if err != nil {
+		return ActionResult{}, err
+	}
+	rf := "0"
+	if refresh {
+		rf = "1"
+	}
+	suspended := m.pauseReaderLines(target)
+	data, progress, _, err := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "disable", validID, rf)
+	if err != nil {
+		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended}, err
+	}
+	return ActionResult{
+		OK:             true,
+		Message:        "Profile 已停用",
+		Progress:       progress,
+		Data:           data,
+		SuspendedLines: suspended,
+	}, nil
+}
+
+func (m *Manager) SetNickname(ctx context.Context, target Target, iccid, nickname string) (ActionResult, error) {
+	validID, err := ValidateHexID(iccid)
+	if err != nil {
+		return ActionResult{}, err
+	}
+	cleanName, err := ValidateNoControl(nickname, 64)
+	if err != nil {
+		return ActionResult{}, err
+	}
+	suspended := m.pauseReaderLines(target)
+	defer m.scheduleResume(suspended)
+
+	data, progress, _, err := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "nickname", validID, cleanName)
+	if err != nil {
+		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended, ResumedLines: suspended}, err
+	}
+	return ActionResult{
+		OK:             true,
+		Message:        "别名已更新",
+		Progress:       progress,
+		Data:           data,
+		SuspendedLines: suspended,
+		ResumedLines:   suspended,
+	}, nil
+}
+
+func (m *Manager) DeleteProfile(ctx context.Context, target Target, id, proxyID string, autoProcessNotification bool) (ActionResult, error) {
+	validID, err := ValidateHexID(id)
+	if err != nil {
+		return ActionResult{}, err
+	}
+	suspended := m.pauseReaderLines(target)
+	data, progress, _, err := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "delete", validID)
+	if err != nil {
+		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended}, err
+	}
+	res := ActionResult{
+		OK:             true,
+		Message:        "Profile 已删除",
+		Progress:       progress,
+		Data:           data,
+		SuspendedLines: suspended,
+	}
+	if autoProcessNotification {
+		if _, nProg, _, nErr := m.runLPAC(ctx, target, proxyID, false, 60*time.Second, "notification", "process", "-a", "-r"); nErr != nil {
+			res.NotificationWarning = nErr.Error()
+		} else {
+			res.Progress = append(res.Progress, nProg...)
+		}
+	}
+	return res, nil
+}
+
+func (m *Manager) ProcessNotifications(ctx context.Context, target Target, seq *uint64, all, remove bool, proxyID string) (ActionResult, error) {
+	args := []string{"notification", "process"}
+	if remove {
+		args = append(args, "-r")
+	}
+	if all {
+		args = append(args, "-a")
+	} else if seq != nil {
+		args = append(args, strconv.FormatUint(*seq, 10))
+	} else {
+		return ActionResult{}, errors.New("specify seq number or all=true")
+	}
+	suspended := m.pauseReaderLines(target)
+	defer m.scheduleResume(suspended)
+
+	data, progress, _, err := m.runLPAC(ctx, target, proxyID, false, 90*time.Second, args...)
+	if err != nil {
+		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended, ResumedLines: suspended}, err
+	}
+	return ActionResult{
+		OK:             true,
+		Message:        "通知处理完成",
+		Progress:       progress,
+		Data:           data,
+		SuspendedLines: suspended,
+		ResumedLines:   suspended,
+	}, nil
+}
+
+func (m *Manager) RemoveNotifications(ctx context.Context, target Target, seq *uint64, all bool) (ActionResult, error) {
+	args := []string{"notification", "remove"}
+	if all {
+		args = append(args, "-a")
+	} else if seq != nil {
+		args = append(args, strconv.FormatUint(*seq, 10))
+	} else {
+		return ActionResult{}, errors.New("specify seq number or all=true")
+	}
+	suspended := m.pauseReaderLines(target)
+	defer m.scheduleResume(suspended)
+
+	data, progress, _, err := m.runLPAC(ctx, target, "", true, 30*time.Second, args...)
+	if err != nil {
+		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended, ResumedLines: suspended}, err
+	}
+	return ActionResult{
+		OK:             true,
+		Message:        "通知已清理",
+		Progress:       progress,
+		Data:           data,
+		SuspendedLines: suspended,
+		ResumedLines:   suspended,
+	}, nil
+}

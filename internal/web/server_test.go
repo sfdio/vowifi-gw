@@ -2,13 +2,18 @@ package web
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/makiuchi-d/gozxing"
+	"github.com/makiuchi-d/gozxing/qrcode"
+	"github.com/sfdio/vowifi-gw/internal/esim"
 	"github.com/sfdio/vowifi-gw/internal/gateway"
 	"github.com/sfdio/vowifi-gw/internal/pcsc"
 	"github.com/sfdio/vowifi-gw/internal/proxy"
@@ -24,6 +29,7 @@ func TestWebAPIEndToEndAndRedaction(t *testing.T) {
 	pcscSvc := pcsc.New()
 	pxMgr := proxy.NewManager(st, t.TempDir(), "nonexistent", nil)
 	gwMgr := gateway.NewManager(st, pcscSvc, pxMgr, nil)
+	esimMgr := esim.NewManager(pcscSvc, pxMgr, gwMgr, "nonexistent-lpac", nil)
 
 	srv := NewServer(Config{
 		ListenAddr:    "127.0.0.1:0",
@@ -33,7 +39,7 @@ func TestWebAPIEndToEndAndRedaction(t *testing.T) {
 		SIPAdvertise:  "192.168.0.108",
 		RTPStart:      20000,
 		RTPEnd:        20099,
-	}, st, pcscSvc, pxMgr, gwMgr, nil, nil)
+	}, st, pcscSvc, pxMgr, gwMgr, nil, esimMgr, nil)
 	h := srv.Handler()
 
 	// 1. Static UI served without auth
@@ -100,5 +106,46 @@ func TestWebAPIEndToEndAndRedaction(t *testing.T) {
 	var health map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil || health["ok"] != true || health["lines_count"].(float64) != 1 {
 		t.Fatalf("unexpected health: %s", rec.Body.String())
+	}
+	if _, ok := health["lpac_available"]; !ok {
+		t.Fatalf("expected lpac_available in health: %s", rec.Body.String())
+	}
+
+	// 7. eSIM status protected route & QR decode endpoint
+	req = httptest.NewRequest(http.MethodGet, "/api/esim/status", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/esim/status, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/esim/status", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"available":false`) {
+		t.Fatalf("unexpected /api/esim/status: %d %s", rec.Code, rec.Body.String())
+	}
+
+	bmp, err := qrcode.NewQRCodeWriter().Encode("LPA:1$rsp.web.test$WEB-MATCH-77", gozxing.BarcodeFormat_QR_CODE, 256, 256, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, bmp); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"image_base64": "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBuf.Bytes()),
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/esim/decode-qr", bytes.NewReader(payload))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("decode-qr failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var decoded esim.ActivationCode
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil || decoded.SMDP != "rsp.web.test" || decoded.MatchingID != "WEB-MATCH-77" {
+		t.Fatalf("unexpected decode-qr response: %s", rec.Body.String())
 	}
 }

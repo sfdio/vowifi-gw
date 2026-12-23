@@ -84,3 +84,13 @@ th { color: var(--muted); font-weight: 500; }
 .logs { background: #0a0d12; border: 1px solid var(--border); border-radius: 8px; padding: 12px; max-height: 460px; overflow: auto; font-size: 12px; line-height: 1.5; margin: 0; }
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.65); display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 50; }
 .modal-card { width: 100%; max-width: 640px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+
+.btn.sm { padding: 4px 9px; font-size: 12px; }
+.esim-icon { width: 24px; height: 24px; border-radius: 6px; object-fit: cover; vertical-align: middle; margin-right: 6px; border: 1px solid var(--border); }
+.profile-head { display: flex; align-items: center; gap: 4px; }
+.notice-bar { background: rgba(245,158,11,0.14); border: 1px solid var(--warn); color: #fde68a; border-radius: 8px; padding: 9px 12px; font-size: 13px; }
+.qr-drop { border: 1px dashed var(--border); background: var(--panel-2); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.qr-drop input[type="file"] { border: none; padding: 0; background: transparent; }
+.checkbox-inline { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-size: 13px; cursor: pointer; margin-right: auto; }
+.checkbox-inline input[type="checkbox"] { width: auto; }
+.esim-progress { background: #0a0d12; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-top: 6px; font-size: 12px; white-space: pre-wrap; max-height: 180px; overflow: auto; }

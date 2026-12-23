@@ -1,6 +1,8 @@
 const state = {
   proxies: [],
   lines: [],
+  readers: [],
+  esimLoadedPort: null,
   editingLineId: null,
   evtSource: null,
 };
@@ -76,7 +78,12 @@ async function refreshAll() {
 async function loadHealth() {
   const h = await api('/api/health');
   document.getElementById('health-summary').textContent =
-    `v${h.version} · AMR-NB: ${h.amr_nb ? '已启用' : '未启用'} · PC/SC: ${h.pcsc_available ? '可用' : '不可用'} · SIP:${h.sip_port}`;
+    `v${h.version} · AMR-NB: ${h.amr_nb ? '已启用' : '未启用'} · PC/SC: ${h.pcsc_available ? '可用' : '不可用'} · lpac: ${h.lpac_available ? 'v' + h.lpac_version : '不可用'} · SIP:${h.sip_port}`;
+  const lpacBadge = document.getElementById('esim-lpac-badge');
+  if (lpacBadge) {
+    lpacBadge.textContent = h.lpac_available ? `lpac v${h.lpac_version}` : 'lpac 不可用';
+    lpacBadge.className = 'badge ' + (h.lpac_available ? 'ok' : 'err');
+  }
   document.getElementById('stats-grid').innerHTML = [
     ['SIM 线路', h.lines_count],
     ['代理节点', `${h.sing_box_active}/${h.proxies_count}`],
@@ -89,6 +96,8 @@ async function loadReaders() {
   const el = document.getElementById('readers-list');
   const data = await api('/api/readers');
   const list = data.readers || [];
+  state.readers = list;
+  populateESIMReaderDropdown();
   if (!list.length) {
     el.innerHTML = `<div class="muted">${esc(data.error || '未检测到 PC/SC 读卡器')}</div>`;
     return;
@@ -97,10 +106,297 @@ async function loadReaders() {
     <div class="reader-box">
       <div class="reader-title">${esc(r.name)}</div>
       <div class="muted">USB 端口: <code>${esc(r.usb_path || '未知')}</code> · 卡片: ${r.card_present ? '<span class="badge ok">已插卡</span>' : '<span class="badge">空</span>'}</div>
-      ${r.card_present ? `<button class="btn mt-8" onclick="probeReader('${esc(r.usb_path)}','${esc(r.name)}')">读取卡信息 (ISIM/USIM)</button>` : ''}
+      ${r.card_present ? `<div class="actions mt-8">
+        <button class="btn" onclick="probeReader('${esc(r.usb_path)}','${esc(r.name)}')">读取卡信息 (ISIM/USIM)</button>
+        <button class="btn primary" onclick="openESIMForReader('${esc(r.usb_path)}','${esc(r.name)}')">管理 eSIM</button>
+      </div>` : ''}
     </div>
   `).join('');
 }
+
+function populateESIMReaderDropdown() {
+  const sel = document.getElementById('esim-reader');
+  if (!sel) return;
+  const prev = sel.value;
+  if (!state.readers.length) {
+    sel.innerHTML = `<option value="">未检测到读卡器</option>`;
+    return;
+  }
+  sel.innerHTML = state.readers.map(r => {
+    const val = JSON.stringify({ port: r.usb_path || '', name: r.name || '' });
+    const label = `${r.usb_path || '?'} · ${r.name}${r.card_present ? ' (已插卡)' : ' (空)'}`;
+    return `<option value="${esc(val)}">${esc(label)}</option>`;
+  }).join('');
+  if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function populateESIMProxyDropdown() {
+  const sel = document.getElementById('esim-proxy');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = `<option value="">直连（不走代理）</option>` +
+    state.proxies.filter(p => p.enabled !== false).map(p =>
+      `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.protocol)}:${esc(p.local_port)})</option>`
+    ).join('');
+  if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function selectedESIMTarget() {
+  const sel = document.getElementById('esim-reader');
+  if (!sel || !sel.value) return { reader_port: '', reader_name: '' };
+  try {
+    const parsed = JSON.parse(sel.value);
+    return { reader_port: parsed.port || '', reader_name: parsed.name || '' };
+  } catch (_) {
+    return { reader_port: '', reader_name: '' };
+  }
+}
+
+function selectedESIMProxy() {
+  const sel = document.getElementById('esim-proxy');
+  return sel ? sel.value : '';
+}
+
+function setESIMFeedback(msg, isErr = false, progress = []) {
+  const el = document.getElementById('esim-feedback');
+  if (!el) return;
+  const cls = isErr ? 'error-text' : 'muted';
+  let html = `<div class="${cls}">${esc(msg)}</div>`;
+  if (progress && progress.length) {
+    html += `<pre class="esim-progress">${esc(progress.join('\n'))}</pre>`;
+  }
+  el.innerHTML = html;
+}
+
+window.copyText = async (txt) => {
+  try {
+    await navigator.clipboard.writeText(txt);
+    setESIMFeedback(`已复制: ${txt}`);
+  } catch (_) {
+    prompt('请手动复制:', txt);
+  }
+};
+
+window.openESIMForReader = (usbPath, name) => {
+  const targetVal = JSON.stringify({ port: usbPath || '', name: name || '' });
+  const sel = document.getElementById('esim-reader');
+  if (sel && Array.from(sel.options).some(o => o.value === targetVal)) {
+    sel.value = targetVal;
+  }
+  switchTab('esim');
+  loadESIMOverview();
+};
+
+async function loadESIMOverview() {
+  const target = selectedESIMTarget();
+  const chipEl = document.getElementById('esim-chip-info');
+  const profEl = document.getElementById('esim-profiles-list');
+  const notifEl = document.getElementById('esim-notifications-list');
+  const noticeEl = document.getElementById('esim-active-notice');
+  const countEl = document.getElementById('esim-profiles-count');
+  if (!target.reader_port && !target.reader_name) {
+    chipEl.innerHTML = '<div class="muted">请先选择读卡器。</div>';
+    return;
+  }
+  state.esimLoadedPort = target.reader_port || target.reader_name;
+  chipEl.innerHTML = '<div class="muted">正在读取 eUICC 芯片信息…</div>';
+  noticeEl.classList.add('hidden');
+  try {
+    const q = new URLSearchParams({ port: target.reader_port, name: target.reader_name });
+    const ov = await api(`/api/esim/overview?${q.toString()}`);
+    if (ov.active_lines && ov.active_lines.length) {
+      noticeEl.textContent = `提示：当前读卡器有正在运行的 VoWiFi 线路 (${ov.active_lines.join(', ')})。执行写卡/切卡/删除/通知操作时将自动暂停，完成后自动恢复（停用/删除 Profile 除外）。`;
+      noticeEl.classList.remove('hidden');
+    }
+    const c = ov.chip || {};
+    const freeKB = c.free_non_volatile ? (c.free_non_volatile / 1024).toFixed(1) + ' KB' : '-';
+    const ramKB = c.free_volatile ? (c.free_volatile / 1024).toFixed(1) + ' KB' : '-';
+    chipEl.innerHTML = [
+      ['EID', c.eid ? `${esc(c.eid)} <button class="btn sm ghost" onclick="copyText('${esc(c.eid)}')">复制</button>` : '-'],
+      ['剩余非易失存储 (ROM)', esc(freeKB)],
+      ['剩余易失内存 (RAM)', esc(ramKB)],
+      ['固件 / SVN / Profile', esc(`${c.firmware_version || '-'} / ${c.svn || '-'} / ${c.profile_version || '-'}`)],
+      ['默认 SM-DP+', esc(c.default_smdp || '-')],
+      ['根 SM-DS', esc(c.root_smds || '-')],
+    ].map(([k, v]) => `<div class="kv"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`).join('');
+
+    const profiles = ov.profiles || [];
+    countEl.textContent = `${profiles.length} 个`;
+    if (!profiles.length) {
+      profEl.innerHTML = '<div class="muted">卡内暂无 Profile</div>';
+    } else {
+      profEl.innerHTML = `<table><thead><tr><th>状态</th><th>运营商 / 名称 / 别名</th><th>ICCID</th><th>类型</th><th>操作</th></tr></thead><tbody>
+        ${profiles.map(p => {
+          const enabled = String(p.profileState || '').toLowerCase() === 'enabled';
+          const iconSrc = (p.icon && (p.iconType === 'png' || p.iconType === 'jpg' || p.iconType === 'jpeg'))
+            ? `data:image/${p.iconType === 'jpg' ? 'jpeg' : p.iconType};base64,${p.icon}` : '';
+          const idForOp = p.iccid || p.isdpAid;
+          return `<tr>
+            <td><span class="badge ${enabled ? 'ok' : ''}">${enabled ? '已启用' : '已停用'}</span></td>
+            <td>
+              <div class="profile-head">
+                ${iconSrc ? `<img class="esim-icon" src="${esc(iconSrc)}" alt="" />` : ''}
+                <b>${esc(p.profileNickname || p.profileName || p.serviceProviderName || '-')}</b>
+              </div>
+              <div class="muted">${esc(p.serviceProviderName || '')}${p.profileName ? ' · ' + esc(p.profileName) : ''}</div>
+            </td>
+            <td><code>${esc(p.iccid || p.isdpAid || '-')}</code> ${p.iccid ? `<button class="btn sm ghost" onclick="copyText('${esc(p.iccid)}')">复制</button>` : ''}</td>
+            <td class="muted">${esc(p.profileClass || '-')}</td>
+            <td class="actions">
+              ${enabled
+                ? `<button class="btn sm" onclick="esimDisable('${esc(idForOp)}')">停用</button>`
+                : `<button class="btn sm primary" onclick="esimEnable('${esc(idForOp)}')">启用</button>`}
+              <button class="btn sm" onclick="esimRename('${esc(p.iccid)}','${esc(p.profileNickname || '')}')">改别名</button>
+              <button class="btn sm danger" onclick="esimDelete('${esc(idForOp)}')">删除</button>
+            </td>
+          </tr>`;
+        }).join('')}
+      </tbody></table>`;
+    }
+
+    const notifs = ov.notifications || [];
+    if (!notifs.length) {
+      notifEl.innerHTML = '<div class="muted">暂无待处理通知</div>';
+    } else {
+      notifEl.innerHTML = `<table><thead><tr><th>Seq#</th><th>操作类型</th><th>ICCID</th><th>通知地址</th><th>操作</th></tr></thead><tbody>
+        ${notifs.map(n => `<tr>
+          <td><code>${esc(n.seqNumber)}</code></td>
+          <td>${esc(n.profileManagementOperation || '-')}</td>
+          <td><code>${esc(n.iccid || '-')}</code></td>
+          <td class="muted">${esc(n.notificationAddress || '-')}</td>
+          <td class="actions">
+            <button class="btn sm primary" onclick="esimProcessNotif(${Number(n.seqNumber)})">发送并清理</button>
+            <button class="btn sm danger" onclick="esimRemoveNotif(${Number(n.seqNumber)})">删除</button>
+          </td>
+        </tr>`).join('')}
+      </tbody></table>`;
+    }
+  } catch (e) {
+    chipEl.innerHTML = `<div class="error-text">读取失败: ${esc(e.message)}</div>`;
+    profEl.innerHTML = '';
+    notifEl.innerHTML = '';
+    countEl.textContent = '0 个';
+  }
+}
+
+async function handleQRFile(blob) {
+  if (!blob) return;
+  setESIMFeedback('正在识别二维码…');
+  try {
+    const imgURL = URL.createObjectURL(blob);
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error('无法解析图片'));
+      i.src = imgURL;
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth || img.width;
+    canvas.height = img.naturalHeight || img.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    URL.revokeObjectURL(imgURL);
+    const dataUrl = canvas.toDataURL('image/png');
+    const ac = await api('/api/esim/decode-qr', {
+      method: 'POST',
+      body: JSON.stringify({ image_base64: dataUrl }),
+    });
+    document.getElementById('esim-lpa').value = ac.activation_code || '';
+    document.getElementById('esim-smdp').value = ac.smdp || '';
+    document.getElementById('esim-matching').value = ac.matching_id || '';
+    setESIMFeedback(`二维码解析成功: SM-DP+=${ac.smdp}${ac.matching_id ? ', MatchingID=' + ac.matching_id : ''}${ac.confirmation_code_required ? '（需要确认码）' : ''}`);
+  } catch (e) {
+    setESIMFeedback('二维码解析失败: ' + e.message, true);
+  }
+}
+
+window.esimEnable = async (id) => {
+  if (!confirm(`确认启用 Profile ${id}？这会切换当前活跃号码。`)) return;
+  setESIMFeedback('正在启用 Profile…');
+  try {
+    const res = await api('/api/esim/profiles/enable', {
+      method: 'POST',
+      body: JSON.stringify({ ...selectedESIMTarget(), id, refresh: true }),
+    });
+    setESIMFeedback(res.message || 'Profile 已启用', false, res.progress);
+    await loadESIMOverview();
+  } catch (e) { setESIMFeedback('启用失败: ' + e.message, true); }
+};
+
+window.esimDisable = async (id) => {
+  if (!confirm(`确认停用 Profile ${id}？`)) return;
+  setESIMFeedback('正在停用 Profile…');
+  try {
+    const res = await api('/api/esim/profiles/disable', {
+      method: 'POST',
+      body: JSON.stringify({ ...selectedESIMTarget(), id, refresh: true }),
+    });
+    setESIMFeedback(res.message || 'Profile 已停用', false, res.progress);
+    await loadESIMOverview();
+  } catch (e) { setESIMFeedback('停用失败: ' + e.message, true); }
+};
+
+window.esimRename = async (iccid, oldName) => {
+  const nickname = prompt('输入新的 Profile 别名（留空可清除）:', oldName || '');
+  if (nickname === null) return;
+  setESIMFeedback('正在更新别名…');
+  try {
+    const res = await api('/api/esim/profiles/nickname', {
+      method: 'POST',
+      body: JSON.stringify({ ...selectedESIMTarget(), iccid, nickname }),
+    });
+    setESIMFeedback(res.message || '别名已更新', false, res.progress);
+    await loadESIMOverview();
+  } catch (e) { setESIMFeedback('更新别名失败: ' + e.message, true); }
+};
+
+window.esimDelete = async (id) => {
+  if (!confirm(`高危操作：确认永久删除 Profile ${id}？`)) return;
+  const sendNotif = confirm('删除后是否立即向运营商发送删除通知（使用上方所选代理）？\n点击“确定”自动发送并清理；点击“取消”仅删除 Profile。');
+  setESIMFeedback('正在删除 Profile…');
+  try {
+    const res = await api('/api/esim/profiles/delete', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...selectedESIMTarget(),
+        id,
+        proxy_id: selectedESIMProxy(),
+        auto_process_notification: sendNotif,
+      }),
+    });
+    const msg = res.notification_warning ? `${res.message}（通知发送警告: ${res.notification_warning}）` : (res.message || 'Profile 已删除');
+    setESIMFeedback(msg, Boolean(res.notification_warning), res.progress);
+    await loadESIMOverview();
+  } catch (e) { setESIMFeedback('删除失败: ' + e.message, true); }
+};
+
+window.esimProcessNotif = async (seq) => {
+  setESIMFeedback(`正在发送通知 #${seq}…`);
+  try {
+    const res = await api('/api/esim/notifications/process', {
+      method: 'POST',
+      body: JSON.stringify({ ...selectedESIMTarget(), seq, remove: true, proxy_id: selectedESIMProxy() }),
+    });
+    setESIMFeedback(res.message || '通知已发送并清理', false, res.progress);
+    await loadESIMOverview();
+  } catch (e) { setESIMFeedback('通知发送失败: ' + e.message, true); }
+};
+
+window.esimRemoveNotif = async (seq) => {
+  if (!confirm(`确认删除本地通知 #${seq}（不会上报给运营商）？`)) return;
+  try {
+    const res = await api('/api/esim/notifications/remove', {
+      method: 'POST',
+      body: JSON.stringify({ ...selectedESIMTarget(), seq }),
+    });
+    setESIMFeedback(res.message || '通知已删除', false, res.progress);
+    await loadESIMOverview();
+  } catch (e) { setESIMFeedback('删除通知失败: ' + e.message, true); }
+};
 
 window.probeReader = async (usbPath, name) => {
   try {
@@ -186,6 +482,7 @@ async function loadProxies() {
   document.getElementById('singbox-status').textContent =
     ps.available ? `${ps.version} · ${ps.running ? `运行中 (${ps.active_count} 端口)` : '待机'}` : 'sing-box 不可用';
   populateProxyDropdown();
+  populateESIMProxyDropdown();
   const wrap = document.getElementById('proxies-list');
   if (!state.proxies.length) {
     wrap.innerHTML = '<div class="muted">暂无代理节点，可在上方批量导入。</div>';
@@ -319,13 +616,17 @@ function connectSSE() {
   state.evtSource = es;
 }
 
+function switchTab(tabName) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('hidden', p.id !== 'tab-' + tabName));
+  if (tabName === 'esim' && !state.esimLoadedPort) {
+    const t = selectedESIMTarget();
+    if (t.reader_port || t.reader_name) loadESIMOverview();
+  }
+}
+
 document.querySelectorAll('.tab').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
-    document.querySelectorAll('.panel').forEach(p => p.classList.add('hidden'));
-    btn.classList.add('active');
-    document.getElementById('tab-' + btn.dataset.tab).classList.remove('hidden');
-  });
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
 
 document.getElementById('login-btn').onclick = async () => {
@@ -339,6 +640,92 @@ document.getElementById('logout-btn').onclick = async () => {
   showLogin();
 };
 document.getElementById('refresh-readers').onclick = loadReaders;
+document.getElementById('esim-refresh-btn').onclick = loadESIMOverview;
+document.getElementById('esim-reader').onchange = loadESIMOverview;
+document.getElementById('esim-qr-file').onchange = (e) => {
+  if (e.target.files && e.target.files[0]) handleQRFile(e.target.files[0]);
+  e.target.value = '';
+};
+document.getElementById('tab-esim').addEventListener('paste', (e) => {
+  const items = (e.clipboardData && e.clipboardData.items) || [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith('image/')) {
+      e.preventDefault();
+      handleQRFile(it.getAsFile());
+      return;
+    }
+  }
+});
+document.getElementById('esim-download-btn').onclick = async () => {
+  const target = selectedESIMTarget();
+  const payload = {
+    ...target,
+    activation_code: document.getElementById('esim-lpa').value.trim(),
+    smdp: document.getElementById('esim-smdp').value.trim(),
+    matching_id: document.getElementById('esim-matching').value.trim(),
+    confirmation_code: document.getElementById('esim-confirm').value.trim(),
+    imei: document.getElementById('esim-imei').value.trim(),
+    proxy_id: selectedESIMProxy(),
+    auto_process_notification: document.getElementById('esim-auto-notify').checked,
+  };
+  if (!payload.activation_code && !payload.smdp) {
+    setESIMFeedback('请先填写激活码或 SM-DP+ 地址（也可上传/粘贴二维码）', true);
+    return;
+  }
+  setESIMFeedback('正在连接 SM-DP+ 下载并写入 eSIM（可能需要 15–60 秒）…');
+  const btn = document.getElementById('esim-download-btn');
+  btn.disabled = true;
+  try {
+    const res = await api('/api/esim/download', { method: 'POST', body: JSON.stringify(payload) });
+    const msg = res.notification_warning ? `${res.message}（通知警告: ${res.notification_warning}）` : (res.message || '下载完成');
+    setESIMFeedback(msg, Boolean(res.notification_warning), res.progress);
+    document.getElementById('esim-lpa').value = '';
+    await loadESIMOverview();
+  } catch (e) {
+    setESIMFeedback('写卡下载失败: ' + e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+};
+document.getElementById('esim-discover-btn').onclick = async () => {
+  setESIMFeedback('正在查询 SM-DS 服务器…');
+  try {
+    const res = await api('/api/esim/discovery', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...selectedESIMTarget(),
+        imei: document.getElementById('esim-imei').value.trim(),
+        proxy_id: selectedESIMProxy(),
+      }),
+    });
+    const text = res.data ? JSON.stringify(res.data, null, 2) : '未发现待下载 Profile';
+    setESIMFeedback(res.message || 'SM-DS 查询完成', false, [text]);
+  } catch (e) {
+    setESIMFeedback('SM-DS 查询失败: ' + e.message, true);
+  }
+};
+document.getElementById('esim-notif-process-all').onclick = async () => {
+  setESIMFeedback('正在发送全部通知并清理…');
+  try {
+    const res = await api('/api/esim/notifications/process', {
+      method: 'POST',
+      body: JSON.stringify({ ...selectedESIMTarget(), all: true, remove: true, proxy_id: selectedESIMProxy() }),
+    });
+    setESIMFeedback(res.message || '已发送全部通知', false, res.progress);
+    await loadESIMOverview();
+  } catch (e) { setESIMFeedback('批量发送失败: ' + e.message, true); }
+};
+document.getElementById('esim-notif-remove-all').onclick = async () => {
+  if (!confirm('确认清空卡内全部本地通知（不会上报给运营商）？')) return;
+  try {
+    const res = await api('/api/esim/notifications/remove', {
+      method: 'POST',
+      body: JSON.stringify({ ...selectedESIMTarget(), all: true }),
+    });
+    setESIMFeedback(res.message || '已清空全部通知', false, res.progress);
+    await loadESIMOverview();
+  } catch (e) { setESIMFeedback('清空通知失败: ' + e.message, true); }
+};
 document.getElementById('refresh-sms').onclick = loadMessages;
 document.getElementById('refresh-proxies').onclick = loadProxies;
 document.getElementById('refresh-calls').onclick = loadCalls;

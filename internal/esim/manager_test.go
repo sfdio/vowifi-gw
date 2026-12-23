@@ -1,0 +1,257 @@
+package esim
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/makiuchi-d/gozxing"
+	"github.com/makiuchi-d/gozxing/qrcode"
+	"github.com/sfdio/vowifi-gw/internal/pcsc"
+)
+
+func TestParseActivationCode(t *testing.T) {
+	ac, err := ParseActivationCode("  lpa:1$rsp.example.com$MATCH-1234$1.2.3$1  ")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ac.SMDP != "rsp.example.com" || ac.MatchingID != "MATCH-1234" || ac.OID != "1.2.3" || !ac.ConfirmationCodeRequired {
+		t.Fatalf("unexpected parsed fields: %+v", ac)
+	}
+	if ac.ActivationCode != "LPA:1$rsp.example.com$MATCH-1234$1.2.3$1" {
+		t.Fatalf("unexpected normalized activation code: %s", ac.ActivationCode)
+	}
+
+	for _, bad := range []string{"", "https://example.com", "LPA:1$$MATCH", "LPA:1$-evil$MATCH", "LPA:1$a$b\nc"} {
+		if _, err := ParseActivationCode(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+}
+
+func makeQRPNG(t *testing.T, text string) []byte {
+	t.Helper()
+	w := qrcode.NewQRCodeWriter()
+	img, err := w.Encode(text, gozxing.BarcodeFormat_QR_CODE, 256, 256, nil)
+	if err != nil {
+		t.Fatalf("encode QR failed: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png encode failed: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestDecodeQRImage(t *testing.T) {
+	pngBytes := makeQRPNG(t, "LPA:1$smdp.test.org$ABC-DEF-999")
+	ac, err := DecodeQRImage(pngBytes)
+	if err != nil {
+		t.Fatalf("DecodeQRImage failed: %v", err)
+	}
+	if ac.SMDP != "smdp.test.org" || ac.MatchingID != "ABC-DEF-999" {
+		t.Fatalf("unexpected QR activation code: %+v", ac)
+	}
+
+	badPNG := makeQRPNG(t, "https://not-an-esim.example")
+	if _, err := DecodeQRImage(badPNG); err == nil || !strings.Contains(err.Error(), "not-an-esim") {
+		t.Fatalf("expected descriptive error for non-LPA QR, got: %v", err)
+	}
+}
+
+func TestParseLPACOutput(t *testing.T) {
+	ndjson := strings.Join([]string{
+		`{"type":"progress","payload":{"code":0,"message":"es9p_initiate_authentication","data":"rsp.test"}}`,
+		`{"type":"lpa","payload":{"code":0,"message":"success","data":{"seqNumber":42}}}`,
+	}, "\n")
+	data, prog, err := parseLPACOutput([]byte(ndjson), nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(prog) != 1 || !strings.Contains(prog[0], "es9p_initiate_authentication") {
+		t.Fatalf("unexpected progress: %v", prog)
+	}
+	if !strings.Contains(string(data), `"seqNumber":42`) {
+		t.Fatalf("unexpected data: %s", string(data))
+	}
+
+	errJSON := `{"type":"lpa","payload":{"code":-1,"message":"euicc_init","data":null}}`
+	if _, _, err := parseLPACOutput([]byte(errJSON), nil, nil); err == nil || !strings.Contains(err.Error(), "euicc_init") {
+		t.Fatalf("expected euicc_init error, got %v", err)
+	}
+}
+
+type fakePCSCBackend struct {
+	readers []pcsc.RawReader
+}
+
+func (f *fakePCSCBackend) Available() bool { return true }
+func (f *fakePCSCBackend) ListReaders(context.Context) ([]pcsc.RawReader, error) {
+	return f.readers, nil
+}
+func (f *fakePCSCBackend) Open(context.Context, string) (pcsc.Card, error) {
+	return nil, pcsc.ErrNoCard
+}
+
+type fakeProxyResolver struct{}
+
+func (fakeProxyResolver) SOCKS5URLByID(id string) (string, string, error) {
+	if id == "px-us" {
+		return "socks5h://127.0.0.1:24001", "US Node", nil
+	}
+	return "", "direct", nil
+}
+
+type fakeLineCoord struct {
+	mu      sync.Mutex
+	stopped []string
+	resumed []string
+}
+
+func (f *fakeLineCoord) ActiveLinesForReader(port, _ string) []string {
+	if port == "1-9" {
+		return []string{"line-1"}
+	}
+	return nil
+}
+
+func (f *fakeLineCoord) StopLinesForReader(port, _ string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if port == "1-9" {
+		f.stopped = append(f.stopped, "line-1")
+		return []string{"line-1"}
+	}
+	return nil
+}
+
+func (f *fakeLineCoord) ResumeLines(_ context.Context, ids []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumed = append(f.resumed, ids...)
+}
+
+func TestManagerWithFakeLPAC(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "lpac.log")
+	scriptPath := filepath.Join(dir, "fake-lpac.sh")
+	script := `#!/bin/sh
+if [ "$1" = "version" ]; then
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":"2.3.0"}}'
+  exit 0
+fi
+printf 'ARGS=%s | APDU=%s | HTTP=%s | DRV=%s | PROXY=%s | ALL=%s\n' "$*" "$LPAC_APDU" "$LPAC_HTTP" "$LPAC_APDU_PCSC_DRV_NAME" "$http_proxy" "$ALL_PROXY" >> "` + logFile + `"
+case "$1 $2" in
+  "chip info")
+    echo '{"type":"lpa","payload":{"code":0,"message":"success","data":{"eidValue":"89049032000000000000000000000001","EuiccConfiguredAddresses":{"defaultDpAddress":"rsp.default","rootDsAddress":"lpa.ds.gsma.com"},"EUICCInfo2":{"profileVersion":"2.2.0","svn":"2.3.0","euiccFirmwareVer":"1.2.3","sasAcreditationNumber":"TEST","extCardResource":{"freeNonVolatileMemory":123456,"freeVolatileMemory":4096}}}}}'
+    ;;
+  "profile list")
+    echo '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"iccid":"8944110000000000001","isdpAid":"A0000005591010FFFFFFFF8900001000","profileState":"enabled","profileNickname":"Main","serviceProviderName":"TestCarrier","profileName":"Test","iconType":"none","icon":"","profileClass":"operational"}]}}'
+    ;;
+  "notification list")
+    echo '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"seqNumber":9,"profileManagementOperation":"install","notificationAddress":"rsp.test","iccid":"8944110000000000001"}]}}'
+    ;;
+  "profile download")
+    echo '{"type":"progress","payload":{"code":0,"message":"es9p_authenticate_client","data":"rsp.test"}}'
+    echo '{"type":"lpa","payload":{"code":0,"message":"success","data":{"seqNumber":12,"iccid":"8944110000000000002"}}}'
+    ;;
+  *)
+    echo '{"type":"lpa","payload":{"code":0,"message":"success","data":null}}'
+    ;;
+esac
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pcscSvc := pcsc.NewWithBackend(&fakePCSCBackend{
+		readers: []pcsc.RawReader{{Name: "Alcor Link AK9563 00 00", Index: 0, USBPath: "1-9", CardPresent: true}},
+	})
+	coord := &fakeLineCoord{}
+	mgr := NewManager(pcscSvc, fakeProxyResolver{}, coord, scriptPath, nil)
+
+	st := mgr.Status()
+	if !st.Available || st.Version != "2.3.0" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	// Overview
+	ov, err := mgr.Overview(context.Background(), Target{ReaderPort: "1-9"})
+	if err != nil {
+		t.Fatalf("Overview failed: %v", err)
+	}
+	if ov.Chip.EID != "89049032000000000000000000000001" || ov.Chip.FreeNonVolatile != 123456 {
+		t.Fatalf("unexpected chip: %+v", ov.Chip)
+	}
+	if len(ov.Profiles) != 1 || len(ov.Notifications) != 1 || len(ov.ActiveLines) != 1 {
+		t.Fatalf("unexpected overview counts: profiles=%d notifs=%d active=%d", len(ov.Profiles), len(ov.Notifications), len(ov.ActiveLines))
+	}
+
+	// Download with proxy + auto notification
+	t.Setenv("http_proxy", "http://should-be-stripped:8888")
+	dlRes, err := mgr.Download(context.Background(), DownloadRequest{
+		Target:                  Target{ReaderPort: "1-9"},
+		ActivationCode:          "LPA:1$rsp.test$MATCH-01",
+		ProxyID:                 "px-us",
+		AutoProcessNotification: true,
+	})
+	if err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+	if !dlRes.OK || len(dlRes.SuspendedLines) != 1 {
+		t.Fatalf("unexpected download result: %+v", dlRes)
+	}
+	var parsed map[string]any
+	_ = json.Unmarshal(dlRes.Data, &parsed)
+	if parsed["iccid"] != "8944110000000000002" {
+		t.Fatalf("unexpected download data: %s", string(dlRes.Data))
+	}
+
+	// Enable/Disable/Nickname/Delete/Notify
+	if _, err := mgr.EnableProfile(context.Background(), Target{ReaderPort: "1-9"}, "8944110000000000001", true); err != nil {
+		t.Fatalf("Enable failed: %v", err)
+	}
+	if _, err := mgr.SetNickname(context.Background(), Target{ReaderPort: "1-9"}, "8944110000000000001", "MySIM"); err != nil {
+		t.Fatalf("Nickname failed: %v", err)
+	}
+	if _, err := mgr.DeleteProfile(context.Background(), Target{ReaderPort: "1-9"}, "8944110000000000001", "", false); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	seq := uint64(9)
+	if _, err := mgr.RemoveNotifications(context.Background(), Target{ReaderPort: "1-9"}, &seq, false); err != nil {
+		t.Fatalf("RemoveNotifications failed: %v", err)
+	}
+
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := string(logBytes)
+	if !strings.Contains(logs, "PROXY=socks5h://127.0.0.1:24001") {
+		t.Fatalf("expected socks5h proxy in download call, logs:\n%s", logs)
+	}
+	if strings.Contains(logs, "should-be-stripped") {
+		t.Fatalf("inherited http_proxy was not stripped, logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "ARGS=notification process -r 12") {
+		t.Fatalf("expected auto notification process for seq 12, logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "DRV=Alcor Link AK9563 00 00") {
+		t.Fatalf("expected LPAC_APDU_PCSC_DRV_NAME, logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "ARGS=profile enable 8944110000000000001 1") {
+		t.Fatalf("expected enable call, logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "ARGS=profile nickname 8944110000000000001 MySIM") {
+		t.Fatalf("expected nickname call, logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "ARGS=profile delete 8944110000000000001") {
+		t.Fatalf("expected delete call, logs:\n%s", logs)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	mobilecore "github.com/sfdio/vowifi-gw/core"
+	"github.com/sfdio/vowifi-gw/internal/esim"
 	"github.com/sfdio/vowifi-gw/internal/gateway"
 	"github.com/sfdio/vowifi-gw/internal/pcsc"
 	"github.com/sfdio/vowifi-gw/internal/proxy"
@@ -45,6 +46,7 @@ func main() {
 	rtpStart := envInt("VOWIFI_RTP_START", 20000)
 	rtpEnd := envInt("VOWIFI_RTP_END", 20099)
 	singBoxBin := envStr("VOWIFI_SING_BOX_BIN", "")
+	lpacBin := envStr("VOWIFI_LPAC_BIN", "")
 	adminPass := os.Getenv("VOWIFI_ADMIN_PASSWORD")
 	version := envStr("VOWIFI_VERSION", "0.1.0")
 
@@ -74,6 +76,8 @@ func main() {
 	gwMgr := gateway.NewManager(st, pcscSvc, pxMgr, logger)
 	defer func() { _ = gwMgr.Close() }()
 
+	esimMgr := esim.NewManager(pcscSvc, pxMgr, gwMgr, lpacBin, logger)
+
 	sipSrv, err := sipbridge.NewServer(sipbridge.Config{
 		ListenPort:  sipPort,
 		AdvertiseIP: sipAdvIP,
@@ -100,7 +104,7 @@ func main() {
 		SIPAdvertise:  sipAdvIP,
 		RTPStart:      rtpStart,
 		RTPEnd:        rtpEnd,
-	}, st, pcscSvc, pxMgr, gwMgr, sipSrv, logger)
+	}, st, pcscSvc, pxMgr, gwMgr, sipSrv, esimMgr, logger)
 	if err := webSrv.Start(); err != nil {
 		logger.Error("start web server failed", "error", err)
 		os.Exit(1)
@@ -120,6 +124,7 @@ func main() {
 		"amr_nb", mobilecore.AMRNBAvailable(),
 		"pcsc_available", pcscSvc.Available(),
 		"sing_box", pxMgr.Status().Version,
+		"lpac", esimMgr.Status().Version,
 	)
 
 	go gwMgr.StartEnabledLines(ctx)

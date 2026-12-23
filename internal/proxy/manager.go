@@ -363,6 +363,23 @@ func (m *Manager) ResolveForLine(line store.Line) (addr string, proxyName string
 	return "", "direct", "direct", nil
 }
 
+// SOCKS5URLByID resolves a proxy ID to a socks5h://127.0.0.1:<port> URL
+// suitable for libcurl (lpac) so SM-DP+ DNS is resolved through sing-box.
+func (m *Manager) SOCKS5URLByID(proxyID string) (string, string, error) {
+	id := strings.TrimSpace(proxyID)
+	if id == "" || strings.EqualFold(id, "direct") {
+		return "", "direct", nil
+	}
+	p, err := m.store.GetProxy(id)
+	if err != nil {
+		return "", "", fmt.Errorf("proxy %s not found: %w", id, err)
+	}
+	if !p.Enabled || p.LocalPort < minLocalPort || p.LocalPort > maxLocalPort {
+		return "", "", fmt.Errorf("proxy %s is disabled or has no active local port", p.Name)
+	}
+	return fmt.Sprintf("socks5h://127.0.0.1:%d", p.LocalPort), p.Name, nil
+}
+
 // ProbeProxy checks the proxy's local SOCKS5 TCP HTTP egress IP and UDP ASSOCIATE readiness.
 func (m *Manager) ProbeProxy(ctx context.Context, proxyID string) (ProbeResult, error) {
 	p, err := m.store.GetProxy(proxyID)

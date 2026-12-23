@@ -91,6 +91,17 @@ func (s *Service) Available() bool {
 	return s != nil && s.backend != nil && s.backend.Available()
 }
 
+// WithLock executes fn while holding the PC/SC serialization mutex so external
+// exclusive tools (such as lpac) never race with in-process APDU exchanges.
+func (s *Service) WithLock(fn func() error) error {
+	if s == nil {
+		return fn()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fn()
+}
+
 // ResolveUSBPort scans sysfs USB devices strictly read-only to map (bus, dev)
 // to a stable physical port path like "1-9". Never writes to sysfs.
 func ResolveUSBPort(sysRoot string, bus, dev int) string {

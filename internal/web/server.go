@@ -18,6 +18,7 @@ import (
 	"time"
 
 	mobilecore "github.com/sfdio/vowifi-gw/core"
+	"github.com/sfdio/vowifi-gw/internal/esim"
 	"github.com/sfdio/vowifi-gw/internal/gateway"
 	"github.com/sfdio/vowifi-gw/internal/pcsc"
 	"github.com/sfdio/vowifi-gw/internal/proxy"
@@ -45,6 +46,7 @@ type Server struct {
 	proxies *proxy.Manager
 	gw      *gateway.Manager
 	sip     *sipbridge.Server
+	esim    *esim.Manager
 	logger  *slog.Logger
 	httpSrv *http.Server
 
@@ -59,6 +61,7 @@ func NewServer(
 	pxMgr *proxy.Manager,
 	gwMgr *gateway.Manager,
 	sipSrv *sipbridge.Server,
+	esimMgr *esim.Manager,
 	logger *slog.Logger,
 ) *Server {
 	if logger == nil {
@@ -77,6 +80,7 @@ func NewServer(
 		proxies:  pxMgr,
 		gw:       gwMgr,
 		sip:      sipSrv,
+		esim:     esimMgr,
 		logger:   logger,
 		sessions: make(map[string]time.Time),
 	}
@@ -145,6 +149,8 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/settings", s.handleGetSettings)
 	api.HandleFunc("PUT /api/settings", s.handlePutSettings)
 
+	s.registerESIMRoutes(api)
+
 	mux.Handle("/api/", s.requireAuth(api))
 
 	sub, _ := fs.Sub(staticFS, "static")
@@ -201,11 +207,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if s.sip != nil {
 		regCount = len(s.sip.Registrations())
 	}
+	lpacAvail := false
+	lpacVer := ""
+	if s.esim != nil {
+		es := s.esim.Status()
+		lpacAvail = es.Available
+		lpacVer = es.Version
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                 true,
 		"version":            s.cfg.Version,
 		"amr_nb":             mobilecore.AMRNBAvailable(),
 		"pcsc_available":     s.pcsc != nil && s.pcsc.Available(),
+		"lpac_available":     lpacAvail,
+		"lpac_version":       lpacVer,
 		"sing_box_available": ps.Available,
 		"sing_box_version":   ps.Version,
 		"sing_box_running":   ps.Running,
