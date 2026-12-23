@@ -420,6 +420,7 @@ func (s *Server) handleUpdateLine(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
+	prev := existing
 	var req struct {
 		Name                 *string `json:"name"`
 		Enabled              *bool   `json:"enabled"`
@@ -519,6 +520,24 @@ func (s *Server) handleUpdateLine(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
+	}
+	connChanged := prev.ReaderPort != updated.ReaderPort ||
+		prev.ReaderName != updated.ReaderName ||
+		prev.MCC != updated.MCC ||
+		prev.MNC != updated.MNC ||
+		prev.IMEI != updated.IMEI ||
+		prev.UserAgent != updated.UserAgent ||
+		prev.EPDGSkipCertVerify != updated.EPDGSkipCertVerify ||
+		prev.PIN != updated.PIN ||
+		prev.EPDGOverride != updated.EPDGOverride ||
+		prev.APNOverride != updated.APNOverride ||
+		prev.CarrierOverridesYAML != updated.CarrierOverridesYAML ||
+		prev.ProxyMode != updated.ProxyMode ||
+		prev.ProxyID != updated.ProxyID
+	if connChanged && s.gw != nil && s.gw.IsLineRunning(updated.ID) {
+		go func(lineID string) {
+			_ = s.gw.ReconnectLine(context.Background(), lineID)
+		}(updated.ID)
 	}
 	writeJSON(w, http.StatusOK, sanitizeLineForAPI(updated))
 }
@@ -676,6 +695,9 @@ func (s *Server) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reloadErr := s.proxies.Reload()
+	if s.gw != nil {
+		s.gw.ReconnectLinesWithChangedProxy(r.Context())
+	}
 	created, _ = s.store.GetProxy(created.ID)
 	resp := sanitizeProxyForAPI(created)
 	if reloadErr != nil {
@@ -721,6 +743,9 @@ func (s *Server) handleImportProxies(w http.ResponseWriter, r *http.Request) {
 		imported = append(imported, sanitizeProxyForAPI(created))
 	}
 	reloadErr := s.proxies.Reload()
+	if s.gw != nil {
+		s.gw.ReconnectLinesWithChangedProxy(r.Context())
+	}
 	res := map[string]any{
 		"imported": len(imported),
 		"items":    imported,
@@ -775,6 +800,9 @@ func (s *Server) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reloadErr := s.proxies.Reload()
+	if s.gw != nil {
+		s.gw.ReconnectLinesWithChangedProxy(r.Context())
+	}
 	updated, _ = s.store.GetProxy(updated.ID)
 	resp := sanitizeProxyForAPI(updated)
 	if reloadErr != nil {
@@ -789,6 +817,9 @@ func (s *Server) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.proxies.Reload()
+	if s.gw != nil {
+		s.gw.ReconnectLinesWithChangedProxy(r.Context())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -826,7 +857,13 @@ func (s *Server) handlePutCountryExits(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	reconnected := []string{}
+	if s.gw != nil {
+		if changed := s.gw.ReconnectLinesWithChangedProxy(r.Context()); len(changed) > 0 {
+			reconnected = changed
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reconnected_lines": reconnected})
 }
 
 func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {

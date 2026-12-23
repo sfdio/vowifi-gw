@@ -2,6 +2,7 @@
 
 const state = {
   proxies: [],
+  countryExits: {},
   lines: [],
   readers: [],
   messages: [],
@@ -525,6 +526,13 @@ function populateProxyDropdown() {
     state.proxies.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.protocol)}:${esc(p.local_port)})</option>`).join('');
 }
 
+function syncLineProxyIDState() {
+  const modeSel = document.getElementById('l-proxy-mode');
+  const pxSel = document.getElementById('l-proxy-id');
+  if (!modeSel || !pxSel) return;
+  pxSel.disabled = modeSel.value !== 'proxy';
+}
+
 function openLineModal(existingLine, prefill) {
   populateProxyDropdown();
   if (existingLine) {
@@ -542,6 +550,7 @@ function openLineModal(existingLine, prefill) {
     document.getElementById('l-skip-cert').checked = Boolean(existingLine.epdg_skip_cert_verify);
     document.getElementById('l-proxy-mode').value = existingLine.proxy_mode || 'auto';
     document.getElementById('l-proxy-id').value = existingLine.proxy_id || '';
+    syncLineProxyIDState();
     document.getElementById('l-overrides').value = existingLine.carrier_overrides_yaml || '';
   } else {
     state.editingLineId = null;
@@ -559,6 +568,7 @@ function openLineModal(existingLine, prefill) {
     document.getElementById('l-skip-cert').checked = false;
     document.getElementById('l-proxy-mode').value = 'auto';
     document.getElementById('l-proxy-id').value = '';
+    syncLineProxyIDState();
     document.getElementById('l-overrides').value = '';
   }
   document.getElementById('line-modal').classList.remove('hidden');
@@ -1068,6 +1078,7 @@ async function loadProxies() {
 
   populateProxyDropdown();
   populateESIMProxyDropdowns();
+  renderCountryExits();
 
   const wrap = document.getElementById('proxies-list');
   if (!state.proxies.length) {
@@ -1122,18 +1133,29 @@ window.deleteProxy = async (id) => {
   }
 };
 
+function renderCountryExits() {
+  const box = document.getElementById('country-exits-form');
+  if (!box) return;
+  const exits = state.countryExits || {};
+  box.innerHTML = COUNTRIES.map(([code, flag, label]) => {
+    const autoMatch = state.proxies.find((p) => p.enabled !== false && String(p.country || '').toLowerCase() === code);
+    const defaultLabel = autoMatch ? `自动匹配 (${autoMatch.name})` : '自动匹配（无同国节点，直连）';
+    return `
+      <label class="field">
+        <span>${flag} ${esc(label)}</span>
+        <select data-country="${esc(code)}">
+          <option value="">${esc(defaultLabel)}</option>
+          ${state.proxies.map((p) => `<option value="${esc(p.id)}" ${exits[code] === p.id ? 'selected' : ''}>${esc(p.name)} (${esc(p.protocol)})</option>`).join('')}
+        </select>
+      </label>
+    `;
+  }).join('');
+}
+
 async function loadCountryExits() {
   const data = await api('/api/country-exits');
-  const exits = data.exits || {};
-  document.getElementById('country-exits-form').innerHTML = COUNTRIES.map(([code, flag, label]) => `
-    <label class="field">
-      <span>${flag} ${esc(label)}</span>
-      <select data-country="${esc(code)}">
-        <option value="">直连</option>
-        ${state.proxies.map((p) => `<option value="${esc(p.id)}" ${exits[code] === p.id ? 'selected' : ''}>${esc(p.name)} (${esc(p.protocol)})</option>`).join('')}
-      </select>
-    </label>
-  `).join('');
+  state.countryExits = data.exits || {};
+  renderCountryExits();
 }
 
 /* ===== SIP & Calls ===== */
@@ -1341,6 +1363,7 @@ document.getElementById('l-ua-preset').onchange = (e) => {
   document.getElementById('l-ua').value = v;
 };
 document.getElementById('l-ua').oninput = syncUAPresetFromInput;
+document.getElementById('l-proxy-mode').onchange = syncLineProxyIDState;
 
 document.getElementById('save-line-btn').onclick = async () => {
   const payload = {
@@ -1567,8 +1590,11 @@ document.getElementById('save-country-exits').onclick = async () => {
   document.querySelectorAll('#country-exits-form select').forEach((sel) => {
     if (sel.value) exits[sel.dataset.country] = sel.value;
   });
-  await api('/api/country-exits', { method: 'PUT', body: JSON.stringify({ exits }) });
-  toast('已保存国家出口映射', 'ok');
+  const res = await api('/api/country-exits', { method: 'PUT', body: JSON.stringify({ exits }) });
+  state.countryExits = exits;
+  renderCountryExits();
+  const n = (res.reconnected_lines || []).length;
+  toast(n ? `已保存国家出口映射，已自动重连 ${n} 条线路` : '已保存国家出口映射', 'ok');
   await loadLines();
 };
 

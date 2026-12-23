@@ -199,4 +199,23 @@ func TestWebAPIEndToEndAndRedaction(t *testing.T) {
 	if updatedLine.IMEI != validIMEI || updatedLine.UserAgent != "Apple iPhone18,4/26.6" || updatedLine.EPDGSkipCertVerify {
 		t.Fatalf("unexpected updated line: %+v", updatedLine)
 	}
+
+	// 9. PUT /api/country-exits returns reconnected_lines and updating a stopped line does not auto-start it
+	req = httptest.NewRequest(http.MethodPut, "/api/country-exits", bytes.NewBufferString(`{"exits":{}}`))
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for PUT /api/country-exits, got %d %s", rec.Code, rec.Body.String())
+	}
+	var exitResp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &exitResp); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := exitResp["reconnected_lines"]; !ok {
+		t.Fatalf("expected reconnected_lines in response: %s", rec.Body.String())
+	}
+	if gwMgr.IsLineRunning(createdLine.ID) {
+		t.Fatalf("stopped line %s should not be auto-started by update", createdLine.ID)
+	}
 }

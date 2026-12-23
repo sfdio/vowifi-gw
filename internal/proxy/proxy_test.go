@@ -98,10 +98,21 @@ func TestBuildConfigAndLineResolutionPrecedence(t *testing.T) {
 		t.Fatalf("unexpected sing-box config: %s", string(raw))
 	}
 
-	// auto -> matches country exit (310 -> us)
+	// auto -> matches explicit country exit (310 -> us)
 	addr, _, mode, err := m.ResolveForLine(store.Line{MCC: "310", ProxyMode: "auto"})
 	if err != nil || addr != "127.0.0.1:24001" || mode != "country:us" {
 		t.Fatalf("auto resolve failed: addr=%s mode=%s err=%v", addr, mode, err)
+	}
+	// auto -> auto-matches proxy tagged with matching country when no explicit country_exits entry exists (234 -> gb)
+	addr, name, mode, err := m.ResolveForLine(store.Line{MCC: "234", ProxyMode: "auto"})
+	if err != nil || addr != "127.0.0.1:24002" || mode != "country:gb" || name != "GB-Exit" {
+		t.Fatalf("auto country-tag fallback failed: addr=%s name=%s mode=%s err=%v", addr, name, mode, err)
+	}
+	// explicit country_exits overrides auto country-tag match
+	_ = st.SetCountryExits(map[string]string{"us": pUS.ID, "gb": pUS.ID})
+	addr, _, mode, err = m.ResolveForLine(store.Line{MCC: "234", ProxyMode: "auto"})
+	if err != nil || addr != "127.0.0.1:24001" || mode != "country:gb" {
+		t.Fatalf("explicit country_exits override failed: addr=%s mode=%s err=%v", addr, mode, err)
 	}
 	// explicit proxy overrides country exit
 	addr, _, mode, err = m.ResolveForLine(store.Line{MCC: "310", ProxyMode: "proxy", ProxyID: pGB.ID})
@@ -113,7 +124,7 @@ func TestBuildConfigAndLineResolutionPrecedence(t *testing.T) {
 	if err != nil || addr != "" || mode != "direct" {
 		t.Fatalf("direct resolve failed: addr=%s mode=%s err=%v", addr, mode, err)
 	}
-	// unmapped country falls back to direct
+	// unmapped country with no matching proxy falls back to direct
 	addr, _, mode, err = m.ResolveForLine(store.Line{MCC: "454", ProxyMode: "auto"})
 	if err != nil || addr != "" || mode != "direct" {
 		t.Fatalf("unmapped resolve failed: addr=%s mode=%s err=%v", addr, mode, err)

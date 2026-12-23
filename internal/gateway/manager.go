@@ -93,6 +93,7 @@ type lineRuntime struct {
 	generation     int64
 	mu             sync.RWMutex
 	line           store.Line
+	proxyAddr      string
 	status         LineStatus
 	lastCallID     string
 	lastCallState  string
@@ -293,6 +294,7 @@ func (m *Manager) StartLine(ctx context.Context, lineID string) error {
 		lineID:     line.ID,
 		generation: gen,
 		line:       line,
+		proxyAddr:  proxyAddr,
 		status: LineStatus{
 			LineID:        line.ID,
 			Name:          line.Name,
@@ -435,6 +437,57 @@ func (m *Manager) ResumeLines(ctx context.Context, lineIDs []string) {
 
 func (m *Manager) ReconnectLine(ctx context.Context, lineID string) error {
 	return m.StartLine(ctx, lineID)
+}
+
+func (m *Manager) IsLineRunning(lineID string) bool {
+	m.mu.RLock()
+	_, ok := m.runtimes[lineID]
+	m.mu.RUnlock()
+	return ok
+}
+
+// ReconnectLinesWithChangedProxy restarts any currently running line whose
+// resolved proxy address or mode changed after a proxy/country-exit update.
+func (m *Manager) ReconnectLinesWithChangedProxy(_ context.Context) []string {
+	type snap struct {
+		lineID   string
+		oldAddr  string
+		oldMode  string
+		oldLabel string
+	}
+	m.mu.RLock()
+	snaps := make([]snap, 0, len(m.runtimes))
+	for id, rt := range m.runtimes {
+		rt.mu.RLock()
+		snaps = append(snaps, snap{
+			lineID:   id,
+			oldAddr:  rt.proxyAddr,
+			oldMode:  rt.status.ProxyResolved,
+			oldLabel: rt.status.ProxyName,
+		})
+		rt.mu.RUnlock()
+	}
+	m.mu.RUnlock()
+
+	var changed []string
+	for _, s := range snaps {
+		line, err := m.store.GetLine(s.lineID)
+		if err != nil {
+			continue
+		}
+		newAddr, newName, newMode, err := m.proxies.ResolveForLine(line)
+		if err != nil {
+			continue
+		}
+		if newAddr != s.oldAddr || newMode != s.oldMode {
+			changed = append(changed, s.lineID)
+			m.addLog("info", s.lineID, fmt.Sprintf("proxy exit changed (%s/%s -> %s/%s), reconnecting", s.oldMode, s.oldLabel, newMode, newName))
+			go func(id string) {
+				_ = m.StartLine(context.Background(), id)
+			}(s.lineID)
+		}
+	}
+	return changed
 }
 
 func (m *Manager) LineStatuses() []LineStatus {

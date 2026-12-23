@@ -348,18 +348,26 @@ func (m *Manager) ResolveForLine(line store.Line) (addr string, proxyName string
 	if country == "" {
 		return "", "direct", "direct", nil
 	}
-	exits, err := m.store.ListCountryExits()
-	if err != nil {
-		return "", "direct", "direct", nil
+	// Priority 1: explicit country_exits mapping
+	if exits, err := m.store.ListCountryExits(); err == nil {
+		for _, ce := range exits {
+			if strings.EqualFold(ce.CountryCode, country) {
+				p, gErr := m.store.GetProxy(ce.ProxyID)
+				if gErr == nil && p.Enabled && p.LocalPort > 0 {
+					return fmt.Sprintf("127.0.0.1:%d", p.LocalPort), p.Name, "country:" + country, nil
+				}
+			}
+		}
 	}
-	for _, ce := range exits {
-		if strings.EqualFold(ce.CountryCode, country) {
-			p, gErr := m.store.GetProxy(ce.ProxyID)
-			if gErr == nil && p.Enabled && p.LocalPort > 0 {
+	// Priority 2: auto-match first enabled proxy tagged with the same country
+	if proxies, err := m.store.ListProxies(); err == nil {
+		for _, p := range proxies {
+			if p.Enabled && p.LocalPort > 0 && strings.EqualFold(strings.TrimSpace(p.Country), country) {
 				return fmt.Sprintf("127.0.0.1:%d", p.LocalPort), p.Name, "country:" + country, nil
 			}
 		}
 	}
+	// Priority 3: fall back to direct
 	return "", "direct", "direct", nil
 }
 
