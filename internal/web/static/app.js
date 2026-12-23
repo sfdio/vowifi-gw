@@ -78,10 +78,10 @@ async function refreshAll() {
 async function loadHealth() {
   const h = await api('/api/health');
   document.getElementById('health-summary').textContent =
-    `v${h.version} · AMR-NB: ${h.amr_nb ? '已启用' : '未启用'} · PC/SC: ${h.pcsc_available ? '可用' : '不可用'} · lpac: ${h.lpac_available ? 'v' + h.lpac_version : '不可用'} · SIP:${h.sip_port}`;
+    `v${h.version} · AMR-NB: ${h.amr_nb ? '已启用' : '未启用'} · PC/SC: ${h.pcsc_available ? '可用' : '不可用'} · lpac: ${h.lpac_available ? (h.lpac_version || '可用') : '不可用'} · SIP:${h.sip_port}`;
   const lpacBadge = document.getElementById('esim-lpac-badge');
   if (lpacBadge) {
-    lpacBadge.textContent = h.lpac_available ? `lpac v${h.lpac_version}` : 'lpac 不可用';
+    lpacBadge.textContent = h.lpac_available ? `lpac: ${h.lpac_version || '可用'}` : 'lpac 不可用';
     lpacBadge.className = 'badge ' + (h.lpac_available ? 'ok' : 'err');
   }
   document.getElementById('stats-grid').innerHTML = [

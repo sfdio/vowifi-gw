@@ -64,7 +64,7 @@ COPY --from=singbox-fetcher /out-sing-box /usr/local/bin/sing-box
 COPY --from=lpac-fetcher /out-lpac /usr/local/bin/lpac
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/vowifi-gw /usr/local/bin/sing-box /usr/local/bin/lpac /usr/local/bin/entrypoint.sh && \
-    /usr/local/bin/lpac version
+    LPAC_APDU=stdio LPAC_HTTP=stdio /usr/local/bin/lpac version
 
 ENV VOWIFI_LISTEN_ADDR=0.0.0.0:8090 \
     VOWIFI_DATA_DIR=/data \

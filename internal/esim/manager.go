@@ -140,7 +140,12 @@ func NewManager(pcscSvc *pcsc.Service, proxies ProxyResolver, lines LineCoordina
 func detectLPAC(binPath string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, binPath, "version").Output()
+	cmd := exec.CommandContext(ctx, binPath, "version")
+	cmd.Env = cleanEnv(os.Environ(), map[string]string{
+		"LPAC_APDU": "stdio",
+		"LPAC_HTTP": "stdio",
+	})
+	out, err := cmd.Output()
 	if err != nil {
 		return "", false
 	}
@@ -150,6 +155,9 @@ func detectLPAC(binPath string) (string, bool) {
 	}
 	var ver string
 	if err := json.Unmarshal(data, &ver); err == nil && ver != "" {
+		if strings.Contains(ver, "0.0.0-unknown") {
+			return "ready", true
+		}
 		return ver, true
 	}
 	return strings.TrimSpace(string(data)), true
