@@ -77,3 +77,51 @@ func TestThreeUKCertificateProfileKeepsNameTrustAndRouting(t *testing.T) {
 		t.Fatal("certificate profile reused mutable policy buffers")
 	}
 }
+
+func sparkNZCertificateFixture(carrierID string) (engineConfig, *readerVoWiFiEffectiveConfig) {
+	return engineConfig{cardConfig: cardConfig{MCC: "530", MNC: "05", IMSI: "530051234567890"}}, &readerVoWiFiEffectiveConfig{
+		Profile: &carrier.Profile{ID: carrierID, MCC: "530", MNC: "05", ValidateRemoteCertificate: true},
+		EPDG:    sparkNZCertificateHostname, EPDGPort: 500, EPDGSource: "carrier-template",
+		RemoteCertificateHostname: sparkNZCertificateHostname, ValidateRemoteCertificate: true,
+		IKELocalIdentifier: "0530051234567890@nai.epc.mnc005.mcc530.3gppnetwork.org", APN: "ims", IPStack: "ipv6",
+	}
+}
+
+func TestSparkNZCertificateProfileScopeAndTrust(t *testing.T) {
+	for _, id := range []string{"apple_telecom_skinny_nz", "apple_telecom_nz"} {
+		t.Run("accept_"+id, func(t *testing.T) {
+			config, effective := sparkNZCertificateFixture(id)
+			cfg := readerSWUConfig(config, effective, nil)
+			if cfg.CertificatePurpose != swu.CertificatePurposeServerAuth {
+				t.Fatalf("expected ServerAuth purpose for %s, got %q", id, cfg.CertificatePurpose)
+			}
+			if !cfg.ValidateRemoteCertificate || cfg.RemoteIdentifier != sparkNZCertificateHostname || cfg.CertificateRoots != nil || len(cfg.CertificateIntermediates) != 0 {
+				t.Fatalf("unexpected trust settings for %s: %+v", id, cfg)
+			}
+		})
+	}
+	cases := map[string]func(*engineConfig, *readerVoWiFiEffectiveConfig){
+		"other_carrier":        func(_ *engineConfig, e *readerVoWiFiEffectiveConfig) { e.Profile.ID = "apple_2degrees_nz" },
+		"wrong_mcc":            func(c *engineConfig, _ *readerVoWiFiEffectiveConfig) { c.MCC = "505" },
+		"wrong_mnc":            func(c *engineConfig, _ *readerVoWiFiEffectiveConfig) { c.MNC = "24" },
+		"custom_epdg_source":   func(_ *engineConfig, e *readerVoWiFiEffectiveConfig) { e.EPDGSource = "custom" },
+		"override_epdg_source": func(_ *engineConfig, e *readerVoWiFiEffectiveConfig) { e.EPDGSource = "carrier-override" },
+		"custom_port":          func(_ *engineConfig, e *readerVoWiFiEffectiveConfig) { e.EPDGPort = 4500 },
+		"other_hostname":       func(_ *engineConfig, e *readerVoWiFiEffectiveConfig) { e.EPDG = "other.example.invalid" },
+		"other_cert_hostname": func(_ *engineConfig, e *readerVoWiFiEffectiveConfig) {
+			e.RemoteCertificateHostname = "other.example.invalid"
+		},
+		"certificate_disabled":         func(_ *engineConfig, e *readerVoWiFiEffectiveConfig) { e.ValidateRemoteCertificate = false },
+		"profile_certificate_disabled": func(_ *engineConfig, e *readerVoWiFiEffectiveConfig) { e.Profile.ValidateRemoteCertificate = false },
+	}
+	for name, mutate := range cases {
+		t.Run("reject_"+name, func(t *testing.T) {
+			config, effective := sparkNZCertificateFixture("apple_telecom_skinny_nz")
+			mutate(&config, effective)
+			cfg := readerSWUConfig(config, effective, nil)
+			if useSparkNZCertificateProfile(config, effective) || cfg.CertificatePurpose != "" {
+				t.Fatalf("spark NZ profile escaped scope for %s: purpose=%q", name, cfg.CertificatePurpose)
+			}
+		})
+	}
+}
