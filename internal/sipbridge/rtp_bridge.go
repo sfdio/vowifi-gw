@@ -57,19 +57,51 @@ func (p *PortPool) Release(port int) {
 	p.mu.Unlock()
 }
 
+type bridgeTicker interface {
+	Chan() <-chan time.Time
+	Stop()
+}
+
+type bridgeClock interface {
+	Now() time.Time
+	NewTicker(d time.Duration) bridgeTicker
+}
+
+type realBridgeTicker struct {
+	t *time.Ticker
+}
+
+func (r realBridgeTicker) Chan() <-chan time.Time { return r.t.C }
+func (r realBridgeTicker) Stop()                  { r.t.Stop() }
+
+type realBridgeClock struct{}
+
+func (realBridgeClock) Now() time.Time { return time.Now() }
+func (realBridgeClock) NewTicker(d time.Duration) bridgeTicker {
+	return realBridgeTicker{t: time.NewTicker(d)}
+}
+
 type jitterBuffer struct {
 	mu            sync.Mutex
 	frames        [][]byte
 	max           int
 	target        int
 	maxPrimeWait  time.Duration
+	nowFn         func() time.Time
 	firstQueuedAt time.Time
 	primed        bool
 	drops         uint64
 }
 
 func newJitterBuffer(target, max int, maxPrimeWait time.Duration) *jitterBuffer {
-	return &jitterBuffer{target: target, max: max, maxPrimeWait: maxPrimeWait}
+	return &jitterBuffer{target: target, max: max, maxPrimeWait: maxPrimeWait, nowFn: time.Now}
+}
+
+func (j *jitterBuffer) now() time.Time {
+	if j.nowFn != nil {
+		return j.nowFn()
+	}
+	return time.Now()
 }
 
 func (j *jitterBuffer) push(frame []byte) {
@@ -80,7 +112,7 @@ func (j *jitterBuffer) push(frame []byte) {
 		j.drops++
 	}
 	if len(j.frames) == 0 {
-		j.firstQueuedAt = time.Now()
+		j.firstQueuedAt = j.now()
 	}
 	cp := make([]byte, len(frame))
 	copy(cp, frame)
@@ -99,7 +131,7 @@ func (j *jitterBuffer) pop() ([]byte, bool) {
 		return nil, false
 	}
 	if !j.primed {
-		if j.maxPrimeWait > 0 && !j.firstQueuedAt.IsZero() && time.Since(j.firstQueuedAt) >= j.maxPrimeWait {
+		if j.maxPrimeWait > 0 && !j.firstQueuedAt.IsZero() && j.now().Sub(j.firstQueuedAt) >= j.maxPrimeWait {
 			j.primed = true
 		} else {
 			return nil, false
@@ -175,6 +207,7 @@ type RTPBridge struct {
 	dlMaxGapMs   int64
 	ulJB         *jitterBuffer
 	dlJB         *jitterBuffer
+	clock        bridgeClock
 	txObserver   func(pkt RTPPacket, sentAt time.Time)
 
 	ctx    context.Context
@@ -202,9 +235,30 @@ func NewRTPBridge(conn *net.UDPConn, localPort int, pool *PortPool, peer *net.UD
 		ts:        binary.BigEndian.Uint32(seed[2:6]),
 		firstRxMs: -1,
 		firstDlMs: -1,
+		clock:     realBridgeClock{},
 		ctx:       ctx,
 		cancel:    cancel,
 	}
+}
+
+func (b *RTPBridge) setClock(c bridgeClock) {
+	b.mu.Lock()
+	if c == nil {
+		b.clock = realBridgeClock{}
+	} else {
+		b.clock = c
+	}
+	b.mu.Unlock()
+}
+
+func (b *RTPBridge) activeClock() bridgeClock {
+	b.mu.RLock()
+	c := b.clock
+	b.mu.RUnlock()
+	if c == nil {
+		return realBridgeClock{}
+	}
+	return c
 }
 
 func (b *RTPBridge) SetRemote(peer *net.UDPAddr, codecPT, dtmfPT byte) {
@@ -562,7 +616,11 @@ func (b *RTPBridge) dlRecvLoop(dlJB *jitterBuffer) {
 
 func (b *RTPBridge) dlSendLoop(dlJB *jitterBuffer) {
 	defer b.wg.Done()
-	ticker := time.NewTicker(20 * time.Millisecond)
+	clk := b.activeClock()
+	dlJB.mu.Lock()
+	dlJB.nowFn = clk.Now
+	dlJB.mu.Unlock()
+	ticker := clk.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	var up resampler8to16
 	var down resampler16to8
@@ -576,7 +634,7 @@ func (b *RTPBridge) dlSendLoop(dlJB *jitterBuffer) {
 		select {
 		case <-b.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticker.Chan():
 			if b.stream == nil {
 				continue
 			}
@@ -665,7 +723,7 @@ func (b *RTPBridge) dlSendLoop(dlJB *jitterBuffer) {
 			}
 			raw := EncodeRTP(pktOut)
 			if _, err := b.conn.WriteToUDP(raw, peer); err == nil {
-				sentAt := time.Now()
+				sentAt := clk.Now()
 				b.mu.Lock()
 				b.txPackets++
 				if voice {

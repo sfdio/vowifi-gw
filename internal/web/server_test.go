@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/makiuchi-d/gozxing"
@@ -295,5 +297,81 @@ func TestSIPAdvertiseIPHotUpdateAndSource(t *testing.T) {
 	_ = json.Unmarshal(rec2.Body.Bytes(), &sipResp)
 	if sipResp["sip_advertise_effective"] != "10.0.0.1" || sipResp["sip_advertise_source"] != "env" {
 		t.Fatalf("expected env source override, got %+v", sipResp)
+	}
+}
+
+func TestSIPAdvertiseConcurrentRaceConsistencyAndClear(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	px := proxy.NewManager(st, t.TempDir(), "missing", nil)
+	gw := gateway.NewManager(st, nil, px, nil)
+	defer gw.Close()
+	sipSrv, err := sipbridge.NewServer(sipbridge.Config{ListenPort: 0, AdvertiseIP: "192.0.2.1", RTPStart: 27100, RTPEnd: 27110}, gw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sipSrv.Close()
+	s := NewServer(Config{SIPPort: 5068, SIPAdvertise: "192.0.2.1"}, st, nil, px, gw, sipSrv, nil, nil)
+	h := s.Handler()
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, kind := range []string{"PUT", "PUT", "HEALTH", "SETTINGS", "SIP"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 120; i++ {
+				var req *http.Request
+				switch kind {
+				case "PUT":
+					req = httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(fmt.Sprintf(`{"settings":{"sip_advertise_ip":"192.0.2.%d"}}`, i%2+1)))
+				case "HEALTH":
+					req = httptest.NewRequest(http.MethodGet, "/api/health", nil)
+				case "SETTINGS":
+					req = httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+				case "SIP":
+					req = httptest.NewRequest(http.MethodGet, "/api/sip/status", nil)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Errorf("%s returned %d", kind, rec.Code)
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	// After concurrent writes finish, DB, SIP runtime, /api/health, and /api/settings must agree.
+	dbVal, _ := st.GetSetting("sip_advertise_ip")
+	liveVal := sipSrv.AdvertiseIP()
+	hRec := httptest.NewRecorder()
+	h.ServeHTTP(hRec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	var hResp map[string]any
+	_ = json.Unmarshal(hRec.Body.Bytes(), &hResp)
+	sRec := httptest.NewRecorder()
+	h.ServeHTTP(sRec, httptest.NewRequest(http.MethodGet, "/api/settings", nil))
+	var sResp map[string]any
+	_ = json.Unmarshal(sRec.Body.Bytes(), &sResp)
+	if dbVal == "" || dbVal != liveVal || hResp["sip_advertise_ip"] != dbVal || sResp["sip_advertise_effective"] != dbVal {
+		t.Fatalf("post-race divergence: db=%q live=%q health=%v settings=%v", dbVal, liveVal, hResp["sip_advertise_ip"], sResp["sip_advertise_effective"])
+	}
+
+	// Clearing sip_advertise_ip restores auto-detection ("", "auto").
+	clrRec := httptest.NewRecorder()
+	h.ServeHTTP(clrRec, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"settings":{"sip_advertise_ip":""}}`)))
+	if clrRec.Code != http.StatusOK {
+		t.Fatalf("clear PUT failed: %d", clrRec.Code)
+	}
+	var clrResp map[string]any
+	_ = json.Unmarshal(clrRec.Body.Bytes(), &clrResp)
+	if sipSrv.AdvertiseIP() != "" || clrResp["sip_advertise_effective"] != "" || clrResp["sip_advertise_source"] != "auto" {
+		t.Fatalf("expected auto after clear, live=%q resp=%+v", sipSrv.AdvertiseIP(), clrResp)
 	}
 }

@@ -51,8 +51,9 @@ type Server struct {
 	logger  *slog.Logger
 	httpSrv *http.Server
 
-	mu       sync.RWMutex
-	sessions map[string]time.Time
+	mu         sync.RWMutex
+	settingsMu sync.RWMutex
+	sessions   map[string]time.Time
 }
 
 func NewServer(
@@ -216,26 +217,29 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		lpacAvail = es.Available
 		lpacVer = es.Version
 	}
+	effAdv, advSrc := s.effectiveSIPAdvertise()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                 true,
-		"version":            s.cfg.Version,
-		"amr_nb":             mobilecore.AMRNBAvailable(),
-		"amr_wb":             mobilecore.AMRWBAvailable(),
-		"pcsc_available":     s.pcsc != nil && s.pcsc.Available(),
-		"lpac_available":     lpacAvail,
-		"lpac_version":       lpacVer,
-		"sing_box_available": ps.Available,
-		"sing_box_version":   ps.Version,
-		"sing_box_running":   ps.Running,
-		"sing_box_active":    ps.ActiveCount,
-		"sip_port":           s.cfg.SIPPort,
-		"sip_advertise_ip":   s.cfg.SIPAdvertise,
-		"rtp_start":          s.cfg.RTPStart,
-		"rtp_end":            s.cfg.RTPEnd,
-		"lines_count":        len(lines),
-		"proxies_count":      len(proxies),
-		"unread_sms":         unread,
-		"sip_registrations":  regCount,
+		"ok":                      true,
+		"version":                 s.cfg.Version,
+		"amr_nb":                  mobilecore.AMRNBAvailable(),
+		"amr_wb":                  mobilecore.AMRWBAvailable(),
+		"pcsc_available":          s.pcsc != nil && s.pcsc.Available(),
+		"lpac_available":          lpacAvail,
+		"lpac_version":            lpacVer,
+		"sing_box_available":      ps.Available,
+		"sing_box_version":        ps.Version,
+		"sing_box_running":        ps.Running,
+		"sing_box_active":         ps.ActiveCount,
+		"sip_port":                s.cfg.SIPPort,
+		"sip_advertise_ip":        effAdv,
+		"sip_advertise_effective": effAdv,
+		"sip_advertise_source":    advSrc,
+		"rtp_start":               s.cfg.RTPStart,
+		"rtp_end":                 s.cfg.RTPEnd,
+		"lines_count":             len(lines),
+		"proxies_count":           len(proxies),
+		"unread_sms":              unread,
+		"sip_registrations":       regCount,
 	})
 }
 
@@ -921,7 +925,7 @@ func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": calls})
 }
 
-func (s *Server) effectiveSIPAdvertise() (effective, source string) {
+func (s *Server) effectiveSIPAdvertiseLocked() (effective, source string) {
 	if envIP := strings.TrimSpace(s.cfg.SIPAdvertiseEnv); envIP != "" {
 		return envIP, "env"
 	}
@@ -929,14 +933,26 @@ func (s *Server) effectiveSIPAdvertise() (effective, source string) {
 		if live := strings.TrimSpace(s.sip.AdvertiseIP()); live != "" {
 			return live, "db"
 		}
+		return "", "auto"
 	}
-	if saved, err := s.store.GetSetting("sip_advertise_ip"); err == nil && strings.TrimSpace(saved) != "" {
-		return strings.TrimSpace(saved), "db"
+	if all, err := s.store.AllSettings(); err == nil {
+		if v, exists := all["sip_advertise_ip"]; exists {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed, "db"
+			}
+			return "", "auto"
+		}
 	}
 	if cfgIP := strings.TrimSpace(s.cfg.SIPAdvertise); cfgIP != "" {
 		return cfgIP, "db"
 	}
 	return "", "auto"
+}
+
+func (s *Server) effectiveSIPAdvertise() (effective, source string) {
+	s.settingsMu.RLock()
+	defer s.settingsMu.RUnlock()
+	return s.effectiveSIPAdvertiseLocked()
 }
 
 func (s *Server) handleSIPStatus(w http.ResponseWriter, _ *http.Request) {
@@ -1008,12 +1024,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	s.settingsMu.RLock()
 	all, err := s.store.AllSettings()
+	effAdv, advSrc := s.effectiveSIPAdvertiseLocked()
+	s.settingsMu.RUnlock()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	effAdv, advSrc := s.effectiveSIPAdvertise()
 	if all["sip_advertise_ip"] == "" && effAdv != "" {
 		all["sip_advertise_ip"] = effAdv
 	}
@@ -1032,23 +1050,27 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	// Serialize DB persistence + live SIP update + effective value read so
+	// concurrent PUT requests can never leave DB and runtime out of sync.
+	s.settingsMu.Lock()
 	for k, v := range req.Settings {
 		k = strings.TrimSpace(k)
 		val := strings.TrimSpace(v)
 		if k != "" {
 			if err := s.store.SetSetting(k, val); err != nil {
+				s.settingsMu.Unlock()
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
 			}
 		}
 		if k == "sip_advertise_ip" && strings.TrimSpace(s.cfg.SIPAdvertiseEnv) == "" {
-			s.cfg.SIPAdvertise = val
 			if s.sip != nil {
 				s.sip.SetAdvertiseIP(val)
 			}
 		}
 	}
-	effAdv, advSrc := s.effectiveSIPAdvertise()
+	effAdv, advSrc := s.effectiveSIPAdvertiseLocked()
+	s.settingsMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                      true,
 		"sip_advertise_effective": effAdv,

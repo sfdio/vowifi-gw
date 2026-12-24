@@ -1358,11 +1358,11 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 	}
 
 	// 2. Read 3 consecutive comfort-silence warmup packets while no carrier PCM arrives,
-	// checking deterministic send-side spacing via SetTxObserver.
+	// checking aggregate pacing window (deterministic single-tick spacing is tested separately).
 	buf := make([]byte, 512)
 	var prevSeq uint16
 	var prevTS uint32
-	var prevAt time.Time
+	var firstComfortAt, lastComfortAt time.Time
 	readTx := func() (RTPPacket, time.Time) {
 		select {
 		case ev := <-txCh:
@@ -1387,6 +1387,7 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 			if !pkt.Marker {
 				t.Fatalf("expected Marker=true on first comfort packet")
 			}
+			firstComfortAt = sentAt
 		} else {
 			if pkt.Marker {
 				t.Fatalf("expected Marker=false on comfort packet %d", i)
@@ -1397,11 +1398,12 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 			if pkt.Timestamp != prevTS+SamplesPerFrame {
 				t.Fatalf("comfort ts gap: got %d, want %d", pkt.Timestamp, prevTS+SamplesPerFrame)
 			}
-			if gap := sentAt.Sub(prevAt); gap < 12*time.Millisecond {
-				t.Fatalf("comfort send spacing too short at packet %d: %v", i, gap)
-			}
+			lastComfortAt = sentAt
 		}
-		prevSeq, prevTS, prevAt = pkt.Sequence, pkt.Timestamp, sentAt
+		prevSeq, prevTS = pkt.Sequence, pkt.Timestamp
+	}
+	if span := lastComfortAt.Sub(firstComfortAt); span < 25*time.Millisecond {
+		t.Fatalf("comfort 3-packet window too short: %v", span)
 	}
 	var st BridgeStats
 	for wait := 0; wait < 100; wait++ {
@@ -1424,6 +1426,8 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		pcm.readCh <- voice8k
 	}
+	var firstVoiceAt, lastVoiceAt time.Time
+	voiceSeen := 0
 	deadline := time.Now().Add(600 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		_ = peerConn.SetReadDeadline(deadline)
@@ -1445,16 +1449,23 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 		if pkt.Timestamp != prevTS+SamplesPerFrame {
 			t.Fatalf("transition ts gap: got %d, want %d", pkt.Timestamp, prevTS+SamplesPerFrame)
 		}
-		if gap := sentAt.Sub(prevAt); gap < 10*time.Millisecond {
-			t.Fatalf("transition send burst too fast: %v", gap)
+		prevSeq, prevTS = pkt.Sequence, pkt.Timestamp
+		if bridge.ExtendedStats().TxVoice > uint64(voiceSeen) {
+			voiceSeen = int(bridge.ExtendedStats().TxVoice)
+			if firstVoiceAt.IsZero() {
+				firstVoiceAt = sentAt
+			}
+			lastVoiceAt = sentAt
 		}
-		prevSeq, prevTS, prevAt = pkt.Sequence, pkt.Timestamp, sentAt
 		if bridge.ExtendedStats().TxVoice >= 5 {
 			break
 		}
 	}
 	if got := bridge.ExtendedStats().TxVoice; got < 5 {
 		t.Fatalf("expected TxVoice >= 5 after burst push, got %d", got)
+	}
+	if span := lastVoiceAt.Sub(firstVoiceAt); span < 55*time.Millisecond {
+		t.Fatalf("voice 5-packet burst window too short: %v", span)
 	}
 
 	// 4. Stop pushing carrier PCM for ~100ms and read >=2 packets to confirm PLC/underflow continuity.
@@ -1714,5 +1725,196 @@ func TestInDialogReInviteHoldResumePortChangeAndReject488(t *testing.T) {
 	bridge.mu.RUnlock()
 	if peerAfter != "127.0.0.1:29444" || srv.isCallClosed(callID) {
 		t.Fatalf("expected active call preserved after 488, closed=%v peer=%s", srv.isCallClosed(callID), peerAfter)
+	}
+}
+
+type fakeBridgeTicker struct {
+	ch chan time.Time
+}
+
+func (f *fakeBridgeTicker) Chan() <-chan time.Time { return f.ch }
+func (f *fakeBridgeTicker) Stop()                  {}
+
+type fakeBridgeClock struct {
+	mu      sync.Mutex
+	cur     time.Time
+	tickers []*fakeBridgeTicker
+}
+
+func newFakeBridgeClock(start time.Time) *fakeBridgeClock {
+	return &fakeBridgeClock{cur: start}
+}
+
+func (c *fakeBridgeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cur
+}
+
+func (c *fakeBridgeClock) NewTicker(time.Duration) bridgeTicker {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tk := &fakeBridgeTicker{ch: make(chan time.Time, 8)}
+	c.tickers = append(c.tickers, tk)
+	return tk
+}
+
+func (c *fakeBridgeClock) waitTickers(t *testing.T, want int) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		c.mu.Lock()
+		n := len(c.tickers)
+		c.mu.Unlock()
+		if n >= want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d ticker(s)", want)
+}
+
+func (c *fakeBridgeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.cur = c.cur.Add(d)
+	now := c.cur
+	tks := append([]*fakeBridgeTicker(nil), c.tickers...)
+	c.mu.Unlock()
+	for _, tk := range tks {
+		tk.ch <- now
+	}
+}
+
+func TestRTPBridgeDownlinkPacingDeterministicClock(t *testing.T) {
+	pool := NewPortPool(28200, 28240)
+	bConn, bPort, err := pool.AllocateUDP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_ = bConn.Close()
+		pool.Release(bPort)
+		t.Fatal(err)
+	}
+	defer peerConn.Close()
+	peerAddr := peerConn.LocalAddr().(*net.UDPAddr)
+	pcm := &fakePCM{readCh: make(chan []byte, 16)}
+	clk := newFakeBridgeClock(time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC))
+
+	bridge := NewRTPBridge(bConn, bPort, pool, peerAddr, PayloadG722, 101, pcm, nil)
+	bridge.setClock(clk)
+	type txEv struct {
+		pkt    RTPPacket
+		sentAt time.Time
+	}
+	txCh := make(chan txEv, 32)
+	bridge.SetTxObserver(func(pkt RTPPacket, sentAt time.Time) {
+		txCh <- txEv{pkt: pkt, sentAt: sentAt}
+	})
+	bridge.Start()
+	defer bridge.Close()
+	clk.waitTickers(t, 1)
+
+	// Reveal peer with one uplink packet so comfort warmup activates.
+	probe := EncodeRTP(RTPPacket{PayloadType: PayloadG722, Sequence: 1, Timestamp: 160, SSRC: 0x11223344, Payload: make([]byte, 160)})
+	if _, err := peerConn.WriteToUDP(probe, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: bPort}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100 && bridge.ExtendedStats().RxPackets == 0; i++ {
+		time.Sleep(time.Millisecond)
+	}
+	readTx := func() txEv {
+		t.Helper()
+		select {
+		case ev := <-txCh:
+			return ev
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for deterministic tx packet")
+			return txEv{}
+		}
+	}
+	expectNone := func(label string) {
+		t.Helper()
+		select {
+		case ev := <-txCh:
+			t.Fatalf("%s: unexpected packet seq=%d", label, ev.pkt.Sequence)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+
+	// 1. Exact 20 ms comfort spacing across 3 ticks.
+	var prevSeq uint16
+	var prevTS uint32
+	var prevAt time.Time
+	for i := 0; i < 3; i++ {
+		clk.advance(20 * time.Millisecond)
+		ev := readTx()
+		if i == 0 {
+			if !ev.pkt.Marker {
+				t.Fatalf("expected Marker=true on comfort packet 0")
+			}
+		} else {
+			if ev.pkt.Marker || ev.pkt.Sequence != prevSeq+1 || ev.pkt.Timestamp != prevTS+SamplesPerFrame {
+				t.Fatalf("unexpected comfort packet %d: marker=%v seq=%d(prev %d) ts=%d(prev %d)", i, ev.pkt.Marker, ev.pkt.Sequence, prevSeq, ev.pkt.Timestamp, prevTS)
+			}
+			if got := ev.sentAt.Sub(prevAt); got != 20*time.Millisecond {
+				t.Fatalf("expected exact 20ms gap, got %v", got)
+			}
+		}
+		prevSeq, prevTS, prevAt = ev.pkt.Sequence, ev.pkt.Timestamp, ev.sentAt
+	}
+
+	// 2. Burst-push 5 voice frames: zero immediate sends, strictly 1 per tick.
+	voice8k := make([]byte, PCMBytesPerFrame)
+	for i := 0; i < SamplesPerFrame; i++ {
+		s := int16(6000 * math.Sin(2*math.Pi*1000*float64(i)/8000))
+		binary.LittleEndian.PutUint16(voice8k[i*2:], uint16(s))
+	}
+	for i := 0; i < 5; i++ {
+		pcm.readCh <- voice8k
+	}
+	for i := 0; i < 100; i++ {
+		bridge.dlJB.mu.Lock()
+		queued := len(bridge.dlJB.frames)
+		bridge.dlJB.mu.Unlock()
+		if queued == 5 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	expectNone("burst push before tick")
+	for i := 0; i < 5; i++ {
+		clk.advance(20 * time.Millisecond)
+		ev := readTx()
+		if ev.pkt.Marker || ev.pkt.Sequence != prevSeq+1 || ev.pkt.Timestamp != prevTS+SamplesPerFrame {
+			t.Fatalf("unexpected voice packet %d: marker=%v seq=%d ts=%d", i, ev.pkt.Marker, ev.pkt.Sequence, ev.pkt.Timestamp)
+		}
+		prevSeq, prevTS = ev.pkt.Sequence, ev.pkt.Timestamp
+	}
+	if bridge.ExtendedStats().TxVoice != 5 {
+		t.Fatalf("expected TxVoice=5, got %d", bridge.ExtendedStats().TxVoice)
+	}
+
+	// 3. Simulated 75 ms scheduler stall emits at most 1 packet (no catch-up burst) and triggers underflow PLC.
+	clk.advance(75 * time.Millisecond)
+	ev := readTx()
+	if ev.pkt.Sequence != prevSeq+1 || ev.pkt.Timestamp != prevTS+SamplesPerFrame {
+		t.Fatalf("unexpected post-stall packet: seq=%d ts=%d", ev.pkt.Sequence, ev.pkt.Timestamp)
+	}
+	prevSeq, prevTS = ev.pkt.Sequence, ev.pkt.Timestamp
+	expectNone("no catch-up burst after stall")
+	if bridge.ExtendedStats().TxUnderflows < 1 {
+		t.Fatalf("expected TxUnderflows >= 1, got %d", bridge.ExtendedStats().TxUnderflows)
+	}
+
+	// 4. Hold suppresses sends; resume emits Marker=true.
+	bridge.SetHold(true)
+	clk.advance(20 * time.Millisecond)
+	expectNone("while held")
+	bridge.SetHold(false)
+	clk.advance(20 * time.Millisecond)
+	resumed := readTx()
+	if !resumed.pkt.Marker || resumed.pkt.Sequence != prevSeq+1 || resumed.pkt.Timestamp != prevTS+SamplesPerFrame {
+		t.Fatalf("expected Marker=true on resume packet: marker=%v seq=%d ts=%d", resumed.pkt.Marker, resumed.pkt.Sequence, resumed.pkt.Timestamp)
 	}
 }

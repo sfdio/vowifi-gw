@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,9 +20,10 @@ type cachedReaderMeta struct {
 }
 
 type nativeBackend struct {
-	sysRoot string
-	mu      sync.Mutex
-	cache   map[string]cachedReaderMeta
+	sysRoot   string
+	mu        sync.Mutex
+	cache     map[string]cachedReaderMeta
+	lastNames []string
 }
 
 func newNativeBackend() Backend {
@@ -36,6 +38,7 @@ func (b *nativeBackend) Available() bool { return true }
 func (b *nativeBackend) InvalidateCache() {
 	b.mu.Lock()
 	clear(b.cache)
+	b.lastNames = nil
 	b.mu.Unlock()
 }
 
@@ -101,6 +104,10 @@ func (b *nativeBackend) WatchOnce(ctx context.Context, prev []RawReader) ([]RawR
 	if err != nil {
 		updated = nil
 	}
+	pnpChanged := len(states) > 0 && (states[0].EventState&scard.StateChanged) != 0
+	if pnpChanged || !slices.Equal(names, updated) {
+		b.InvalidateCache()
+	}
 	return b.snapshotReaders(sctx, updated, 0)
 }
 
@@ -112,15 +119,10 @@ func (b *nativeBackend) snapshotReaders(ctx *scard.Context, names []string, time
 	if len(states) > 0 {
 		_ = ctx.GetStatusChange(states, timeout)
 	}
-	presentSet := make(map[string]bool, len(names))
-	for _, n := range names {
-		presentSet[n] = true
-	}
 	b.mu.Lock()
-	for cachedName := range b.cache {
-		if !presentSet[cachedName] {
-			delete(b.cache, cachedName)
-		}
+	if !slices.Equal(b.lastNames, names) {
+		clear(b.cache)
+		b.lastNames = append([]string(nil), names...)
 	}
 	b.mu.Unlock()
 
@@ -128,12 +130,14 @@ func (b *nativeBackend) snapshotReaders(ctx *scard.Context, names []string, time
 	for i, n := range names {
 		meta := b.lookupMetaCached(ctx, n)
 		evState := states[i].EventState
+		slot, slotKnown := ParseReaderSlotStrict(n)
 		r := RawReader{
 			Name:         n,
 			Index:        i,
 			USBPath:      meta.usbPath,
 			SerialNo:     meta.serialNo,
-			SlotNo:       ParseReaderSlot(n),
+			SlotNo:       slot,
+			SlotKnown:    slotKnown,
 			CardPresent:  (evState & scard.StatePresent) != 0,
 			EventCounter: uint16(evState >> 16),
 			ATR:          append([]byte(nil), states[i].Atr...),

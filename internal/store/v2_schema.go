@@ -428,12 +428,14 @@ func OpenV2(path string) (*V2Store, error) {
 				return nil, iErr
 			}
 			switch insp.Kind {
+			case DBKindEmpty, DBKindV2:
+				// Allowed schema kinds for v2 Store.
 			case DBKindLegacyVowifid, DBKindMixedLegacy:
 				return nil, fmt.Errorf("%w: %s (%s)", ErrLegacyVowifidDB, path, insp.Kind)
 			case DBKindV1Early, DBKindV1Full:
 				return nil, fmt.Errorf("%w: database %s is %s; run MigrateV1ToV2 first", ErrUnsupportedSchemaVersion, path, insp.Kind)
-			case DBKindUnsupportedVersion, DBKindUnknown:
-				return nil, fmt.Errorf("%w: database %s is %s", ErrUnsupportedSchemaVersion, path, insp.Kind)
+			default:
+				return nil, fmt.Errorf("%w: database %s is %s (%s)", ErrUnsupportedSchemaVersion, path, insp.Kind, insp.Message)
 			}
 		}
 		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
@@ -490,6 +492,11 @@ func (s *V2Store) UpsertReader(r Reader) (Reader, error) {
 		r.CreatedAt = now
 	}
 	r.UpdatedAt = now
+	incomingIMEI := strings.TrimSpace(r.DefaultIMEI)
+	insertIMEI := incomingIMEI
+	if insertIMEI == "" {
+		insertIMEI = generateValidIMEI()
+	}
 	var lastSeen any
 	if r.LastSeenAt != nil {
 		lastSeen = r.LastSeenAt.UnixMilli()
@@ -498,25 +505,67 @@ func (s *V2Store) UpsertReader(r Reader) (Reader, error) {
 		(id, reader_key, usb_path, serial_no, slot_no, reader_name, display_name, default_imei, default_user_agent, identity_ambiguous, last_eid, last_iccid, last_seen_at, created_at, updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(reader_key) DO UPDATE SET
-			usb_path=excluded.usb_path,
-			serial_no=excluded.serial_no,
+			usb_path=CASE WHEN excluded.usb_path!='' THEN excluded.usb_path ELSE readers.usb_path END,
+			serial_no=CASE WHEN excluded.serial_no!='' THEN excluded.serial_no ELSE readers.serial_no END,
 			slot_no=excluded.slot_no,
-			reader_name=excluded.reader_name,
+			reader_name=CASE WHEN excluded.reader_name!='' THEN excluded.reader_name ELSE readers.reader_name END,
 			display_name=CASE WHEN excluded.display_name!='' THEN excluded.display_name ELSE readers.display_name END,
-			default_imei=CASE WHEN excluded.default_imei!='' THEN excluded.default_imei ELSE readers.default_imei END,
-			default_user_agent=excluded.default_user_agent,
+			default_imei=CASE WHEN ? != '' THEN ? ELSE readers.default_imei END,
+			default_user_agent=CASE WHEN excluded.default_user_agent!='' THEN excluded.default_user_agent ELSE readers.default_user_agent END,
 			identity_ambiguous=excluded.identity_ambiguous,
 			last_eid=CASE WHEN excluded.last_eid!='' THEN excluded.last_eid ELSE readers.last_eid END,
 			last_iccid=CASE WHEN excluded.last_iccid!='' THEN excluded.last_iccid ELSE readers.last_iccid END,
 			last_seen_at=COALESCE(excluded.last_seen_at, readers.last_seen_at),
 			updated_at=excluded.updated_at`,
-		r.ID, r.ReaderKey, r.USBPath, r.SerialNo, r.SlotNo, r.ReaderName, r.DisplayName, r.DefaultIMEI, r.DefaultUserAgent,
+		r.ID, r.ReaderKey, r.USBPath, r.SerialNo, r.SlotNo, r.ReaderName, r.DisplayName, insertIMEI, r.DefaultUserAgent,
 		boolInt(r.IdentityAmbiguous), r.LastEID, r.LastICCID, lastSeen, r.CreatedAt.UnixMilli(), r.UpdatedAt.UnixMilli(),
+		incomingIMEI, incomingIMEI,
 	)
 	if err != nil {
 		return Reader{}, err
 	}
 	return s.GetReaderByKey(r.ReaderKey)
+}
+
+// ReaderConfigPatch distinguishes omitted fields (nil) from explicit clears ("").
+type ReaderConfigPatch struct {
+	DisplayName      *string
+	DefaultIMEI      *string
+	DefaultUserAgent *string
+}
+
+func (s *V2Store) UpdateReaderConfig(id string, patch ReaderConfigPatch) (Reader, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Reader{}, errors.New("store: reader id is required")
+	}
+	sets := []string{"updated_at=?"}
+	args := []any{time.Now().UTC().UnixMilli()}
+	if patch.DisplayName != nil {
+		sets = append(sets, "display_name=?")
+		args = append(args, strings.TrimSpace(*patch.DisplayName))
+	}
+	if patch.DefaultIMEI != nil {
+		imei := strings.TrimSpace(*patch.DefaultIMEI)
+		if imei == "" {
+			return Reader{}, errors.New("store: default_imei cannot be empty")
+		}
+		sets = append(sets, "default_imei=?")
+		args = append(args, imei)
+	}
+	if patch.DefaultUserAgent != nil {
+		sets = append(sets, "default_user_agent=?")
+		args = append(args, strings.TrimSpace(*patch.DefaultUserAgent))
+	}
+	args = append(args, id)
+	res, err := s.db.Exec(`UPDATE readers SET `+strings.Join(sets, ", ")+` WHERE id=?`, args...)
+	if err != nil {
+		return Reader{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Reader{}, ErrNotFound
+	}
+	return s.GetReader(id)
 }
 
 func (s *V2Store) GetReader(id string) (Reader, error) {
@@ -589,9 +638,23 @@ func (s *V2Store) UpsertSimCard(c SimCard) (SimCard, error) {
 	if c.LastSeenAt != nil {
 		lastSeen = c.LastSeenAt.UnixMilli()
 	}
+	// On rediscovery, update ONLY observation fields; preserve all user policy fields.
 	_, err := s.db.Exec(`INSERT INTO sim_cards
 		(iccid, name, eid, imsi, mcc, mnc, msisdn, smsc, spn, gid1, gid2, pin, imei, user_agent, epdg_override, apn_override, epdg_skip_cert_verify, carrier_overrides_yaml, proxy_mode, proxy_id, auto_start, policy_version, needs_review, fallback_to_reader_ext, archived_unassigned, last_reader_id, last_seen_at, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(iccid) DO UPDATE SET
+			eid=CASE WHEN excluded.eid!='' THEN excluded.eid ELSE sim_cards.eid END,
+			imsi=CASE WHEN excluded.imsi!='' THEN excluded.imsi ELSE sim_cards.imsi END,
+			mcc=CASE WHEN excluded.mcc!='' THEN excluded.mcc ELSE sim_cards.mcc END,
+			mnc=CASE WHEN excluded.mnc!='' THEN excluded.mnc ELSE sim_cards.mnc END,
+			msisdn=CASE WHEN excluded.msisdn!='' THEN excluded.msisdn ELSE sim_cards.msisdn END,
+			smsc=CASE WHEN excluded.smsc!='' THEN excluded.smsc ELSE sim_cards.smsc END,
+			spn=CASE WHEN excluded.spn!='' THEN excluded.spn ELSE sim_cards.spn END,
+			gid1=CASE WHEN excluded.gid1!='' THEN excluded.gid1 ELSE sim_cards.gid1 END,
+			gid2=CASE WHEN excluded.gid2!='' THEN excluded.gid2 ELSE sim_cards.gid2 END,
+			last_reader_id=CASE WHEN excluded.last_reader_id!='' THEN excluded.last_reader_id ELSE sim_cards.last_reader_id END,
+			last_seen_at=COALESCE(excluded.last_seen_at, sim_cards.last_seen_at),
+			updated_at=excluded.updated_at`,
 		c.ICCID, c.Name, c.EID, c.IMSI, c.MCC, c.MNC, c.MSISDN, c.SMSC, c.SPN, c.GID1, c.GID2, c.PIN, c.IMEI, c.UserAgent,
 		c.EPDGOverride, c.APNOverride, boolInt(c.EPDGSkipCertVerify), c.CarrierOverridesYAML, c.ProxyMode, c.ProxyID,
 		boolInt(c.AutoStart), c.PolicyVersion, boolInt(c.NeedsReview), boolInt(c.FallbackToReaderExt), boolInt(c.ArchivedUnassigned),
@@ -601,6 +664,101 @@ func (s *V2Store) UpsertSimCard(c SimCard) (SimCard, error) {
 		return SimCard{}, err
 	}
 	return s.GetSimCard(c.ICCID)
+}
+
+// SimCardPolicyPatch distinguishes omitted fields (nil) from explicit clears.
+type SimCardPolicyPatch struct {
+	Name                 *string
+	PIN                  *string
+	IMEI                 *string
+	UserAgent            *string
+	EPDGOverride         *string
+	APNOverride          *string
+	EPDGSkipCertVerify   *bool
+	CarrierOverridesYAML *string
+	ProxyMode            *string
+	ProxyID              *string
+	AutoStart            *bool
+	NeedsReview          *bool
+	FallbackToReaderExt  *bool
+}
+
+func (s *V2Store) UpdateSimCardPolicy(iccid string, expectedVersion int64, patch SimCardPolicyPatch) (SimCard, error) {
+	iccid = strings.TrimSpace(iccid)
+	if iccid == "" {
+		return SimCard{}, errors.New("store: card iccid is required")
+	}
+	sets := []string{"policy_version=policy_version+1", "updated_at=?"}
+	args := []any{time.Now().UTC().UnixMilli()}
+	if patch.Name != nil {
+		sets = append(sets, "name=?")
+		args = append(args, strings.TrimSpace(*patch.Name))
+	}
+	if patch.PIN != nil {
+		sets = append(sets, "pin=?")
+		args = append(args, strings.TrimSpace(*patch.PIN))
+	}
+	if patch.IMEI != nil {
+		sets = append(sets, "imei=?")
+		args = append(args, strings.TrimSpace(*patch.IMEI))
+	}
+	if patch.UserAgent != nil {
+		sets = append(sets, "user_agent=?")
+		args = append(args, strings.TrimSpace(*patch.UserAgent))
+	}
+	if patch.EPDGOverride != nil {
+		sets = append(sets, "epdg_override=?")
+		args = append(args, strings.TrimSpace(*patch.EPDGOverride))
+	}
+	if patch.APNOverride != nil {
+		sets = append(sets, "apn_override=?")
+		args = append(args, strings.TrimSpace(*patch.APNOverride))
+	}
+	if patch.EPDGSkipCertVerify != nil {
+		sets = append(sets, "epdg_skip_cert_verify=?")
+		args = append(args, boolInt(*patch.EPDGSkipCertVerify))
+	}
+	if patch.CarrierOverridesYAML != nil {
+		sets = append(sets, "carrier_overrides_yaml=?")
+		args = append(args, *patch.CarrierOverridesYAML)
+	}
+	if patch.ProxyMode != nil {
+		sets = append(sets, "proxy_mode=?")
+		args = append(args, strings.ToLower(strings.TrimSpace(*patch.ProxyMode)))
+	}
+	if patch.ProxyID != nil {
+		sets = append(sets, "proxy_id=?")
+		args = append(args, strings.TrimSpace(*patch.ProxyID))
+	}
+	if patch.AutoStart != nil {
+		sets = append(sets, "auto_start=?")
+		args = append(args, boolInt(*patch.AutoStart))
+	}
+	if patch.NeedsReview != nil {
+		sets = append(sets, "needs_review=?")
+		args = append(args, boolInt(*patch.NeedsReview))
+	}
+	if patch.FallbackToReaderExt != nil {
+		sets = append(sets, "fallback_to_reader_ext=?")
+		args = append(args, boolInt(*patch.FallbackToReaderExt))
+	}
+	args = append(args, iccid, expectedVersion)
+	res, err := s.db.Exec(`UPDATE sim_cards SET `+strings.Join(sets, ", ")+` WHERE iccid=? AND policy_version=?`, args...)
+	if err != nil {
+		return SimCard{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return SimCard{}, err
+	}
+	if n == 0 {
+		cur, gErr := s.GetSimCard(iccid)
+		if gErr != nil {
+			return SimCard{}, gErr
+		}
+		return cur, fmt.Errorf("%w: expected %d, current %d", ErrVersionConflict, expectedVersion, cur.PolicyVersion)
+	}
+	return s.GetSimCard(iccid)
 }
 
 func (s *V2Store) GetSimCard(iccid string) (SimCard, error) {

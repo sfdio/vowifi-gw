@@ -314,33 +314,47 @@ func (m *Manager) resolveReader(ctx context.Context, target Target) (pcsc.Reader
 	}
 	raw := make([]pcsc.RawReader, len(list))
 	for i, r := range list {
+		slotKnown := r.SlotNo > 0
+		if !slotKnown {
+			_, slotKnown = pcsc.ParseReaderSlotStrict(r.Name)
+		}
 		raw[i] = pcsc.RawReader{
-			Name:        r.Name,
-			Index:       r.Index,
-			USBPath:     r.USBPath,
-			CardPresent: r.CardPresent,
+			Name:              r.Name,
+			Index:             r.Index,
+			USBPath:           r.USBPath,
+			SerialNo:          r.SerialNo,
+			SlotNo:            r.SlotNo,
+			SlotKnown:         slotKnown,
+			ReaderKey:         r.ReaderKey,
+			IdentityAmbiguous: r.IdentityAmbiguous,
+			CardPresent:       r.CardPresent,
+			EventCounter:      r.EventCounter,
 		}
 	}
-	matched, ok := pcsc.MatchReader(raw, pcsc.Selector{
+	matched, err := pcsc.MatchReaderStrict(raw, pcsc.Selector{
 		USBPath: target.ReaderPort,
 		Name:    target.ReaderName,
 	})
-	if !ok {
-		return pcsc.ReaderInfo{}, pcsc.ErrReaderNotFound
+	if err != nil {
+		return pcsc.ReaderInfo{}, err
 	}
 	if !matched.CardPresent {
 		return pcsc.ReaderInfo{}, pcsc.ErrNoCard
 	}
 	return pcsc.ReaderInfo{
-		Name:        matched.Name,
-		Index:       matched.Index,
-		USBPath:     matched.USBPath,
-		CardPresent: matched.CardPresent,
+		Name:              matched.Name,
+		Index:             matched.Index,
+		USBPath:           matched.USBPath,
+		SerialNo:          matched.SerialNo,
+		SlotNo:            matched.SlotNo,
+		ReaderKey:         matched.ReaderKey,
+		IdentityAmbiguous: matched.IdentityAmbiguous,
+		CardPresent:       matched.CardPresent,
+		EventCounter:      matched.EventCounter,
 	}, nil
 }
 
-func (m *Manager) resolveLPACReaderIFID(ctx context.Context, reader pcsc.ReaderInfo) string {
-	fallback := strconv.Itoa(reader.Index)
+func (m *Manager) resolveLPACReaderIFID(ctx context.Context, reader pcsc.ReaderInfo) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, m.binPath, "driver", "apdu", "list")
@@ -350,20 +364,21 @@ func (m *Manager) resolveLPACReaderIFID(ctx context.Context, reader pcsc.ReaderI
 	})
 	out, err := cmd.Output()
 	if err != nil {
-		return fallback
+		return "", fmt.Errorf("lpac driver apdu list failed: %w", err)
 	}
 	data, _, pErr := parseLPACOutput(out, nil, nil)
 	if pErr != nil {
-		return fallback
+		return "", fmt.Errorf("lpac driver apdu list parse failed: %w", pErr)
 	}
 	var entries []struct {
 		Env  any    `json:"env"`
 		Name string `json:"name"`
 	}
 	if err := json.Unmarshal(data, &entries); err != nil {
-		return fallback
+		return "", fmt.Errorf("lpac driver apdu list JSON invalid: %w", err)
 	}
 	targetName := strings.TrimSpace(reader.Name)
+	var matches []string
 	for _, e := range entries {
 		if strings.TrimSpace(e.Name) != targetName {
 			continue
@@ -371,20 +386,26 @@ func (m *Manager) resolveLPACReaderIFID(ctx context.Context, reader pcsc.ReaderI
 		switch v := e.Env.(type) {
 		case string:
 			if s := strings.TrimSpace(v); s != "" {
-				return s
+				matches = append(matches, s)
 			}
 		case float64:
-			return strconv.Itoa(int(v))
+			matches = append(matches, strconv.Itoa(int(v)))
 		}
 	}
-	return fallback
+	if len(matches) == 0 {
+		return "", fmt.Errorf("lpac reader %q not found in driver apdu list", targetName)
+	}
+	if len(matches) > 1 {
+		return "", fmt.Errorf("lpac reader %q is ambiguous (%d entries in driver apdu list)", targetName, len(matches))
+	}
+	return matches[0], nil
 }
 
 func (m *Manager) runLPAC(
 	ctx context.Context,
 	target Target,
 	proxyID string,
-	holdPCSCLock bool,
+	_ bool,
 	timeout time.Duration,
 	args ...string,
 ) (json.RawMessage, []string, pcsc.ReaderInfo, error) {
@@ -395,46 +416,64 @@ func (m *Manager) runLPAC(
 	if err != nil {
 		return nil, nil, pcsc.ReaderInfo{}, err
 	}
-	lockKey := reader.USBPath
-	if lockKey == "" {
-		lockKey = reader.Name
-	}
-	rl := m.readerLock(lockKey)
-	rl.Lock()
-	defer rl.Unlock()
+	slotLockKey := pcsc.ReaderLockKey(pcsc.RawReader{
+		Name:      reader.Name,
+		ReaderKey: reader.ReaderKey,
+	})
 
-	ifid := m.resolveLPACReaderIFID(ctx, reader)
-	extraEnv := map[string]string{
-		"LPAC_APDU":               "pcsc",
-		"LPAC_HTTP":               "curl",
-		"LPAC_APDU_PCSC_DRV_IFID": ifid,
-		"LPAC_APDU_PCSC_DRV_NAME": reader.Name,
-	}
-	if aid := strings.TrimSpace(target.ISDRAID); aid != "" {
-		validAID, err := ValidateHexID(aid)
-		if err != nil {
-			return nil, nil, reader, fmt.Errorf("invalid isdr_aid: %w", err)
+	var (
+		stdout, stderr bytes.Buffer
+		finalReader    = reader
+	)
+	runUnderLock := func() error {
+		// Re-verify reader identity and card presence after acquiring the slot lock.
+		if m.pcsc != nil {
+			m.pcsc.InvalidateCache()
+			cur, rErr := m.resolveReader(ctx, target)
+			if rErr != nil {
+				return rErr
+			}
+			curKey := pcsc.ReaderLockKey(pcsc.RawReader{
+				Name:      cur.Name,
+				ReaderKey: cur.ReaderKey,
+			})
+			if curKey != slotLockKey {
+				return fmt.Errorf("%w: target reader changed from %s to %s while waiting for lock", pcsc.ErrAmbiguousReader, slotLockKey, curKey)
+			}
+			finalReader = cur
 		}
-		extraEnv["LPAC_CUSTOM_ISD_R_AID"] = validAID
-	}
-	if id := strings.TrimSpace(proxyID); id != "" && !strings.EqualFold(id, "direct") && m.proxies != nil {
-		socksURL, _, err := m.proxies.SOCKS5URLByID(id)
-		if err != nil {
-			return nil, nil, reader, err
+		ifid, ifErr := m.resolveLPACReaderIFID(ctx, finalReader)
+		if ifErr != nil {
+			return ifErr
 		}
-		if socksURL != "" {
-			extraEnv["http_proxy"] = socksURL
-			extraEnv["https_proxy"] = socksURL
-			extraEnv["ALL_PROXY"] = socksURL
-			extraEnv["NO_PROXY"] = ""
+		extraEnv := map[string]string{
+			"LPAC_APDU":               "pcsc",
+			"LPAC_HTTP":               "curl",
+			"LPAC_APDU_PCSC_DRV_IFID": ifid,
+			"LPAC_APDU_PCSC_DRV_NAME": finalReader.Name,
 		}
-	}
+		if aid := strings.TrimSpace(target.ISDRAID); aid != "" {
+			validAID, err := ValidateHexID(aid)
+			if err != nil {
+				return fmt.Errorf("invalid isdr_aid: %w", err)
+			}
+			extraEnv["LPAC_CUSTOM_ISD_R_AID"] = validAID
+		}
+		if id := strings.TrimSpace(proxyID); id != "" && !strings.EqualFold(id, "direct") && m.proxies != nil {
+			socksURL, _, err := m.proxies.SOCKS5URLByID(id)
+			if err != nil {
+				return err
+			}
+			if socksURL != "" {
+				extraEnv["http_proxy"] = socksURL
+				extraEnv["https_proxy"] = socksURL
+				extraEnv["ALL_PROXY"] = socksURL
+				extraEnv["NO_PROXY"] = ""
+			}
+		}
 
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	var stdout, stderr bytes.Buffer
-	execFn := func() error {
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		cmd := exec.CommandContext(cctx, m.binPath, args...)
 		cmd.Env = cleanEnv(os.Environ(), extraEnv)
 		cmd.Stdout = &stdout
@@ -443,16 +482,23 @@ func (m *Manager) runLPAC(
 	}
 
 	var runErr error
-	if holdPCSCLock && m.pcsc != nil {
-		runErr = m.pcsc.WithLock(execFn)
+	if m.pcsc != nil {
+		// Unify lpac and PC/SC card access onto the exact same per-slot mutex.
+		runErr = m.pcsc.WithReaderLock(slotLockKey, runUnderLock)
 	} else {
-		runErr = execFn()
+		rl := m.readerLock(slotLockKey)
+		rl.Lock()
+		runErr = runUnderLock()
+		rl.Unlock()
+	}
+	if stdout.Len() == 0 && stderr.Len() == 0 && runErr != nil {
+		return nil, nil, finalReader, runErr
 	}
 	data, progress, pErr := parseLPACOutput(stdout.Bytes(), stderr.Bytes(), runErr)
 	if pErr != nil {
-		return nil, progress, reader, pErr
+		return nil, progress, finalReader, pErr
 	}
-	return data, progress, reader, nil
+	return data, progress, finalReader, nil
 }
 
 func (m *Manager) scheduleResume(lineIDs []string) {

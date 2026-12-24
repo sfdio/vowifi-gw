@@ -93,6 +93,7 @@ func SenderKey(sender, kind string) string {
 
 type SMSPart struct {
 	LineID       string
+	CardICCID    string
 	SIM          string
 	MessageID    string
 	Sender       string
@@ -107,6 +108,15 @@ type SMSPart struct {
 	Payload      []byte
 	LockingShift int
 	SingleShift  int
+}
+
+func validateOwnerCol(col string) (string, error) {
+	switch col {
+	case "line_id", "card_iccid":
+		return col, nil
+	default:
+		return "", fmt.Errorf("store: invalid sms owner column %q", col)
+	}
 }
 
 type partKey struct {
@@ -166,7 +176,24 @@ func runHook(ctx context.Context, tx *sql.Tx, hook OutboxHook, msgs []Message) e
 }
 
 func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook OutboxHook, opts ...PartOption) (PartResult, error) {
+	return saveSMSPartWithCol(ctx, s.db, "line_id", p, now, hook, opts...)
+}
+
+// SaveSMSPart stores and reassembles concatenated SMS parts in the v2 schema
+// keyed by card_iccid (falling back to p.LineID when p.CardICCID is empty).
+func (s *V2Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook OutboxHook, opts ...PartOption) (PartResult, error) {
+	if strings.TrimSpace(p.CardICCID) != "" {
+		p.LineID = strings.TrimSpace(p.CardICCID)
+	}
+	return saveSMSPartWithCol(ctx, s.db, "card_iccid", p, now, hook, opts...)
+}
+
+func saveSMSPartWithCol(ctx context.Context, db *sql.DB, ownerCol string, p SMSPart, now time.Time, hook OutboxHook, opts ...PartOption) (PartResult, error) {
 	var res PartResult
+	var err error
+	if ownerCol, err = validateOwnerCol(ownerCol); err != nil {
+		return res, err
+	}
 	var cfg partOptions
 	for _, opt := range opts {
 		opt(&cfg)
@@ -184,22 +211,22 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		return res, ErrInvalidPart
 	}
 	k := p.key()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return res, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	keyWhere := `line_id=? AND sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=?`
-	waiting, err := loadParts(ctx, tx, keyWhere+` AND assembled_id=''`, k.lineID, k.sim, k.senderKey, k.refBits, k.ref, k.n)
+	keyWhere := ownerCol + `=? AND sim=? AND sender_key=? AND ref_bits=? AND ref=? AND total=?`
+	waiting, err := loadPartsWithCol(ctx, tx, ownerCol, keyWhere+` AND assembled_id=''`, k.lineID, k.sim, k.senderKey, k.refBits, k.ref, k.n)
 	if err != nil {
 		return res, err
 	}
-	settled, _, err := settleKey(ctx, tx, k, waiting, now, cfg.timeout)
+	settled, _, err := settleKeyWithCol(ctx, tx, ownerCol, k, waiting, now, cfg.timeout)
 	if err != nil {
 		return res, err
 	}
-	if err := settled.expire(ctx, tx); err != nil {
+	if err := settled.expireWithCol(ctx, tx, ownerCol); err != nil {
 		return res, err
 	}
 	res.Messages, res.Expired = settled.messages, settled.expired
@@ -217,7 +244,7 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		receivedAt: now.UnixMilli(),
 		key:        k,
 	}
-	switch id, dup, err := partStorageID(ctx, tx, k, p, me); {
+	switch id, dup, err := partStorageIDWithCol(ctx, tx, ownerCol, k, p, me); {
 	case err != nil:
 		return res, err
 	case dup:
@@ -226,7 +253,7 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 		p.MessageID, me.messageID = id, id
 	}
 
-	all, err := loadParts(ctx, tx, keyWhere, k.lineID, k.sim, k.senderKey, k.refBits, k.ref, k.n)
+	all, err := loadPartsWithCol(ctx, tx, ownerCol, keyWhere, k.lineID, k.sim, k.senderKey, k.refBits, k.ref, k.n)
 	if err != nil {
 		return res, err
 	}
@@ -244,7 +271,7 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	var open []storedPart
 	for _, o := range waitingNow {
 		if replaceable(waitingNow, o, me) {
-			m, err := assemble(ctx, tx, k, []storedPart{o})
+			m, err := assembleWithCol(ctx, tx, ownerCol, k, []storedPart{o})
 			if err != nil {
 				return res, err
 			}
@@ -261,12 +288,12 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 			return res, err
 		}
 	}
-	if me.rowID, err = insertPart(ctx, tx, k, p, now, me.ambiguous); err != nil {
+	if me.rowID, err = insertPartWithCol(ctx, tx, ownerCol, k, p, now, me.ambiguous); err != nil {
 		return res, err
 	}
 	res.Inserted = true
 	if parts := completeSet(append(open, me), me, k.n); parts != nil {
-		m, err := assemble(ctx, tx, k, parts)
+		m, err := assembleWithCol(ctx, tx, ownerCol, k, parts)
 		if err != nil {
 			return res, err
 		}
@@ -480,9 +507,9 @@ func knownEncodings(parts []storedPart) []string {
 	return out
 }
 
-func partStorageID(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, me storedPart) (id string, dup bool, err error) {
+func partStorageIDWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey, p SMSPart, me storedPart) (id string, dup bool, err error) {
 	for _, id := range []string{p.MessageID, partIdentityID(k, p), partEncodingID(k, p)} {
-		stored, found, err := partByID(ctx, tx, k.lineID, k.sim, id)
+		stored, found, err := partByIDWithCol(ctx, tx, ownerCol, k.lineID, k.sim, id)
 		if err != nil || !found {
 			return id, false, err
 		}
@@ -504,9 +531,9 @@ func (r identityRow) sameIdentity(k partKey, me storedPart) bool {
 		r.senderKey == k.senderKey && compatibleParts(r.part, me)
 }
 
-func partByID(ctx context.Context, tx *sql.Tx, lineID, sim, id string) (identityRow, bool, error) {
+func partByIDWithCol(ctx context.Context, tx *sql.Tx, ownerCol, ownerID, sim, id string) (identityRow, bool, error) {
 	var r identityRow
-	err := tx.QueryRowContext(ctx, `SELECT ref_bits, sender_key, alphabet, lang_lock, lang_shift FROM sms_parts WHERE line_id=? AND sim=? AND message_id=? LIMIT 1`, lineID, sim, id).
+	err := tx.QueryRowContext(ctx, `SELECT ref_bits, sender_key, alphabet, lang_lock, lang_shift FROM sms_parts WHERE `+ownerCol+`=? AND sim=? AND message_id=? LIMIT 1`, ownerID, sim, id).
 		Scan(&r.refBits, &r.senderKey, &r.part.alphabet, &r.part.lock, &r.part.shift)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, false, nil
@@ -549,8 +576,8 @@ func langOrNone(p SMSPart, locking bool) int {
 	return p.SingleShift
 }
 
-func insertPart(ctx context.Context, tx *sql.Tx, k partKey, p SMSPart, now time.Time, ambiguous bool) (int64, error) {
-	r, err := tx.ExecContext(ctx, `INSERT INTO sms_parts (line_id, sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, alphabet, payload, lang_lock, lang_shift, ambiguous) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+func insertPartWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey, p SMSPart, now time.Time, ambiguous bool) (int64, error) {
+	r, err := tx.ExecContext(ctx, `INSERT INTO sms_parts (`+ownerCol+`, sim, sender, sender_key, ref_bits, ref, total, seq, message_id, content, at, received_at, alphabet, payload, lang_lock, lang_shift, ambiguous) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		k.lineID, k.sim, p.Sender, k.senderKey, p.RefBits, p.Ref, p.Total, p.Seq, p.MessageID, p.Content, p.At, now.UnixMilli(), p.Alphabet, p.Payload, langOrNone(p, true), langOrNone(p, false), boolInt(ambiguous))
 	if err != nil {
 		return 0, err
@@ -578,8 +605,8 @@ func (p storedPart) encoding() string {
 	return fmt.Sprintf("%s/%d/%d", p.alphabet, p.lock, p.shift)
 }
 
-func loadParts(ctx context.Context, tx *sql.Tx, where string, args ...any) ([]storedPart, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id, line_id, sim, sender_key, ref_bits, ref, total, seq, message_id, sender, content, at, alphabet, payload, lang_lock, lang_shift, received_at, assembled_id, ambiguous FROM sms_parts WHERE `+where+` ORDER BY id`, args...)
+func loadPartsWithCol(ctx context.Context, tx *sql.Tx, ownerCol, where string, args ...any) ([]storedPart, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, `+ownerCol+`, sim, sender_key, ref_bits, ref, total, seq, message_id, sender, content, at, alphabet, payload, lang_lock, lang_shift, received_at, assembled_id, ambiguous FROM sms_parts WHERE `+where+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -629,7 +656,7 @@ func joinText(run []storedPart) string {
 	return b.String()
 }
 
-func assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart) (*Message, error) {
+func assembleWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey, parts []storedPart) (*Message, error) {
 	incomplete := len(parts) < k.n
 	var body strings.Builder
 	if incomplete {
@@ -688,7 +715,7 @@ func assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart) (*
 		}
 		digest := sha256.Sum256([]byte(seed))
 		m.DedupKey = "concat-" + hex.EncodeToString(digest[:16])
-		r, err := tx.ExecContext(ctx, `INSERT INTO messages (id, line_id, direction, peer, body, status, dedup_key, read, incomplete, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (dedup_key) DO NOTHING`,
+		r, err := tx.ExecContext(ctx, `INSERT INTO messages (id, `+ownerCol+`, direction, peer, body, status, dedup_key, read, incomplete, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (dedup_key) DO NOTHING`,
 			m.ID, m.LineID, m.Direction, m.Peer, m.Body, m.Status, m.DedupKey, boolInt(m.Read), boolInt(m.Incomplete), m.CreatedAt.UnixMilli())
 		if err != nil {
 			return nil, err
@@ -703,7 +730,7 @@ func assemble(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart) (*
 		}
 	}
 	for _, part := range parts {
-		r, err := tx.ExecContext(ctx, `UPDATE sms_parts SET assembled_id=? WHERE id=? AND line_id=? AND sim=? AND assembled_id=''`, m.DedupKey, part.rowID, k.lineID, k.sim)
+		r, err := tx.ExecContext(ctx, `UPDATE sms_parts SET assembled_id=? WHERE id=? AND `+ownerCol+`=? AND sim=? AND assembled_id=''`, m.DedupKey, part.rowID, k.lineID, k.sim)
 		if err != nil {
 			return nil, err
 		}
@@ -728,16 +755,28 @@ type SweepResult struct {
 }
 
 func (s *Store) SweepSMSParts(ctx context.Context, lineID, sim string, now time.Time, timeout time.Duration, hook OutboxHook) (SweepResult, error) {
+	return sweepSMSPartsWithCol(ctx, s.db, "line_id", lineID, sim, now, timeout, hook)
+}
+
+func (s *V2Store) SweepSMSParts(ctx context.Context, cardICCID, sim string, now time.Time, timeout time.Duration, hook OutboxHook) (SweepResult, error) {
+	return sweepSMSPartsWithCol(ctx, s.db, "card_iccid", cardICCID, sim, now, timeout, hook)
+}
+
+func sweepSMSPartsWithCol(ctx context.Context, db *sql.DB, ownerCol, ownerID, sim string, now time.Time, timeout time.Duration, hook OutboxHook) (SweepResult, error) {
 	var res SweepResult
-	if sim == "" {
-		sim = lineID
+	var err error
+	if ownerCol, err = validateOwnerCol(ownerCol); err != nil {
+		return res, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	if sim == "" {
+		sim = ownerID
+	}
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return res, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	open, err := loadParts(ctx, tx, `line_id=? AND sim=? AND assembled_id=''`, lineID, sim)
+	open, err := loadPartsWithCol(ctx, tx, ownerCol, ownerCol+`=? AND sim=? AND assembled_id=''`, ownerID, sim)
 	if err != nil {
 		return res, err
 	}
@@ -752,7 +791,7 @@ func (s *Store) SweepSMSParts(ctx context.Context, lineID, sim string, now time.
 	var next time.Time
 	var all settledKey
 	for _, k := range keys {
-		settled, n, err := settleKey(ctx, tx, k, byKey[k], now, timeout)
+		settled, n, err := settleKeyWithCol(ctx, tx, ownerCol, k, byKey[k], now, timeout)
 		if err != nil {
 			return res, err
 		}
@@ -760,11 +799,11 @@ func (s *Store) SweepSMSParts(ctx context.Context, lineID, sim string, now time.
 		all.due = append(all.due, settled.due...)
 		next = earliest(next, n)
 	}
-	if err := all.expire(ctx, tx); err != nil {
+	if err := all.expireWithCol(ctx, tx, ownerCol); err != nil {
 		return res, err
 	}
 	res.Messages, res.Expired = all.messages, all.expired
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_parts WHERE line_id=? AND sim=? AND assembled_id IN (SELECT assembled_id FROM sms_parts WHERE line_id=? AND sim=? AND assembled_id<>'' GROUP BY assembled_id HAVING MAX(received_at) < ?)`, lineID, sim, lineID, sim, now.Add(-assembledPartRetention).UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sms_parts WHERE `+ownerCol+`=? AND sim=? AND assembled_id IN (SELECT assembled_id FROM sms_parts WHERE `+ownerCol+`=? AND sim=? AND assembled_id<>'' GROUP BY assembled_id HAVING MAX(received_at) < ?)`, ownerID, sim, ownerID, sim, now.Add(-assembledPartRetention).UnixMilli()); err != nil {
 		return res, err
 	}
 	if err := commitWithHook(ctx, tx, hook, res.Messages); err != nil {
@@ -819,11 +858,11 @@ type dueParts struct {
 	parts    []storedPart
 }
 
-func (s *settledKey) expire(ctx context.Context, tx *sql.Tx) error {
+func (s *settledKey) expireWithCol(ctx context.Context, tx *sql.Tx, ownerCol string) error {
 	sort.SliceStable(s.due, func(i, j int) bool { return s.due[i].deadline < s.due[j].deadline })
 	for _, d := range s.due {
 		for _, msg := range splitExpired(d.parts) {
-			m, err := assemble(ctx, tx, d.key, msg)
+			m, err := assembleWithCol(ctx, tx, ownerCol, d.key, msg)
 			if err != nil {
 				return err
 			}
@@ -835,11 +874,11 @@ func (s *settledKey) expire(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func settleKey(ctx context.Context, tx *sql.Tx, k partKey, parts []storedPart, now time.Time, timeout time.Duration) (settledKey, time.Time, error) {
+func settleKeyWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey, parts []storedPart, now time.Time, timeout time.Duration) (settledKey, time.Time, error) {
 	var out settledKey
 	groups, rest := completeGroups(parts, k.n)
 	for _, g := range groups {
-		m, err := assemble(ctx, tx, k, g)
+		m, err := assembleWithCol(ctx, tx, ownerCol, k, g)
 		if err != nil {
 			return out, time.Time{}, err
 		}

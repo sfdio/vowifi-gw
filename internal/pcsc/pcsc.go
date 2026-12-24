@@ -75,16 +75,18 @@ type Card interface {
 }
 
 type RawReader struct {
-	Name              string
-	Index             int
-	USBPath           string
-	SerialNo          string
-	SlotNo            int
-	ReaderKey         string
-	IdentityAmbiguous bool
-	CardPresent       bool
-	EventCounter      uint16
-	ATR               []byte
+	Name                    string
+	Index                   int
+	USBPath                 string
+	SerialNo                string
+	SlotNo                  int
+	SlotKnown               bool
+	ReaderKey               string
+	IdentityAmbiguous       bool
+	CardPresent             bool
+	EventCounter            uint16
+	EventCounterUnsupported bool
+	ATR                     []byte
 }
 
 type WatchEventType string
@@ -194,23 +196,40 @@ func (s *Service) WithLock(fn func() error) error {
 	return fn()
 }
 
-// ParseReaderSlot extracts the PC/SC slot number from standard ccid reader names
-// (e.g., "Alcor Link AK9563 01 00" -> 1).
-func ParseReaderSlot(name string) int {
+func isTwoHexDigits(s string) bool {
+	if len(s) != 2 {
+		return false
+	}
+	_, err := strconv.ParseUint(s, 16, 16)
+	return err == nil
+}
+
+// ParseReaderSlotStrict extracts the pcsc-lite 2.3.3 slot number from the final
+// two-digit hex token of a standard reader name (readerfactory.c appends
+// "<instance> <slot>", e.g. "Dual 00 01" -> 1, "Dual 01 00" -> 0, "Dual 00 0A" -> 10).
+func ParseReaderSlotStrict(name string) (int, bool) {
 	fields := strings.Fields(strings.TrimSpace(name))
-	if len(fields) >= 2 {
-		if n, err := strconv.Atoi(fields[len(fields)-2]); err == nil && n >= 0 && n < 16 {
-			if _, err2 := strconv.Atoi(fields[len(fields)-1]); err2 == nil {
-				return n
-			}
+	if len(fields) >= 3 && isTwoHexDigits(fields[len(fields)-2]) && isTwoHexDigits(fields[len(fields)-1]) {
+		v, err := strconv.ParseUint(fields[len(fields)-1], 16, 16)
+		if err == nil {
+			return int(v), true
 		}
 	}
-	return 0
+	return 0, false
+}
+
+// ParseReaderSlot extracts the pcsc-lite slot number, returning 0 if absent or unparseable.
+func ParseReaderSlot(name string) int {
+	slot, _ := ParseReaderSlotStrict(name)
+	return slot
 }
 
 func populateReaderIdentity(r *RawReader) {
-	if r.SlotNo == 0 {
-		r.SlotNo = ParseReaderSlot(r.Name)
+	if !r.SlotKnown && r.SlotNo == 0 {
+		if slot, ok := ParseReaderSlotStrict(r.Name); ok {
+			r.SlotNo = slot
+			r.SlotKnown = true
+		}
 	}
 	if port := strings.ToLower(strings.TrimSpace(r.USBPath)); port != "" {
 		r.ReaderKey = fmt.Sprintf("usb:%s#%d", port, r.SlotNo)
@@ -228,11 +247,25 @@ func populateReaderIdentity(r *RawReader) {
 
 func normalizeReaders(raw []RawReader) []RawReader {
 	out := make([]RawReader, len(raw))
+	keyCounts := make(map[string]int, len(raw))
 	for i := range raw {
 		out[i] = raw[i]
 		populateReaderIdentity(&out[i])
+		if out[i].ReaderKey != "" {
+			keyCounts[out[i].ReaderKey]++
+		}
+	}
+	for i := range out {
+		if out[i].ReaderKey != "" && keyCounts[out[i].ReaderKey] > 1 {
+			out[i].IdentityAmbiguous = true
+		}
 	}
 	return out
+}
+
+// ReaderLockKey returns the canonical per-slot mutex key shared by PC/SC and eSIM.
+func ReaderLockKey(r RawReader) string {
+	return readerLockKey(r)
 }
 
 func readerLockKey(r RawReader) string {
@@ -389,7 +422,9 @@ func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
 		case old.CardPresent && !r.CardPresent:
 			events = append(events, WatchEvent{Type: WatchCardRemoved, Reader: r, Prev: &oldCopy})
 		case old.CardPresent && r.CardPresent:
-			evChanged := r.EventCounter != 0 && old.EventCounter != 0 && r.EventCounter != old.EventCounter
+			// Compare EventCounter even on uint16 wraparound (e.g. 65534 -> 0),
+			// ignoring readers explicitly marked EventCounterUnsupported.
+			evChanged := !old.EventCounterUnsupported && !r.EventCounterUnsupported && r.EventCounter != old.EventCounter
 			atrChanged := len(r.ATR) > 0 && len(old.ATR) > 0 && !bytes.Equal(old.ATR, r.ATR)
 			if evChanged || atrChanged {
 				events = append(events, WatchEvent{Type: WatchCardSwapped, Reader: r, Prev: &oldCopy})
@@ -465,23 +500,53 @@ func (s *Service) ProbeReader(ctx context.Context, sel Selector, pin string) (Re
 	return s.ProbeBoundReader(ctx, sel, "", pin)
 }
 
+// acquireLockedTarget locates sel, acquires that slot's mutex, invalidates
+// cached USB/serial metadata, and re-verifies sel after acquiring the lock so
+// a queued operation never opens a reader that moved or disappeared while waiting.
+func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawReader, func(), error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		raw, err := s.backend.ListReaders(ctx)
+		if err != nil {
+			return RawReader{}, nil, err
+		}
+		target, err := MatchReaderStrict(raw, sel)
+		if err != nil {
+			return RawReader{}, nil, err
+		}
+		lockKey := readerLockKey(target)
+		mu := s.lockForReader(lockKey)
+		mu.Lock()
+		s.InvalidateCache()
+		raw2, err := s.backend.ListReaders(ctx)
+		if err != nil {
+			mu.Unlock()
+			return RawReader{}, nil, err
+		}
+		target2, err := MatchReaderStrict(raw2, sel)
+		if err != nil {
+			mu.Unlock()
+			return RawReader{}, nil, err
+		}
+		if readerLockKey(target2) != lockKey {
+			mu.Unlock()
+			continue
+		}
+		return target2, mu.Unlock, nil
+	}
+	return RawReader{}, nil, ErrAmbiguousReader
+}
+
 // ProbeBoundReader verifies EF.ICCID read-only before sending any PIN or
 // reading USIM/ISIM files when expectedICCID is non-empty.
 func (s *Service) ProbeBoundReader(ctx context.Context, sel Selector, expectedICCID, pin string) (ReaderInfo, error) {
 	if s == nil || s.backend == nil {
 		return ReaderInfo{}, ErrUnavailable
 	}
-	raw, err := s.backend.ListReaders(ctx)
+	target, unlock, err := s.acquireLockedTarget(ctx, sel)
 	if err != nil {
 		return ReaderInfo{}, err
 	}
-	target, err := MatchReaderStrict(raw, sel)
-	if err != nil {
-		return ReaderInfo{}, err
-	}
-	mu := s.lockForReader(readerLockKey(target))
-	mu.Lock()
-	defer mu.Unlock()
+	defer unlock()
 	info := readerInfoFromRaw(target)
 	if !target.CardPresent {
 		return info, ErrNoCard
@@ -517,17 +582,11 @@ func (s *Service) ReadICCID(ctx context.Context, sel Selector) (string, error) {
 	if s == nil || s.backend == nil {
 		return "", ErrUnavailable
 	}
-	raw, err := s.backend.ListReaders(ctx)
+	target, unlock, err := s.acquireLockedTarget(ctx, sel)
 	if err != nil {
 		return "", err
 	}
-	target, err := MatchReaderStrict(raw, sel)
-	if err != nil {
-		return "", err
-	}
-	mu := s.lockForReader(readerLockKey(target))
-	mu.Lock()
-	defer mu.Unlock()
+	defer unlock()
 	if !target.CardPresent {
 		return "", ErrNoCard
 	}
@@ -569,17 +628,11 @@ func (s *Service) BatchExchange(ctx context.Context, sel Selector, expectedICCID
 		cmds[i] = b
 	}
 
-	raw, err := s.backend.ListReaders(ctx)
+	target, unlock, err := s.acquireLockedTarget(ctx, sel)
 	if err != nil {
 		return "", err
 	}
-	target, err := MatchReaderStrict(raw, sel)
-	if err != nil {
-		return "", err
-	}
-	mu := s.lockForReader(readerLockKey(target))
-	mu.Lock()
-	defer mu.Unlock()
+	defer unlock()
 	if !target.CardPresent {
 		return "", ErrNoCard
 	}

@@ -145,7 +145,7 @@ func TestV2StoreConstraintsAndCAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r2, err := v2.UpsertReader(Reader{USBPath: "1-9", SlotNo: 1, ReaderName: "AK9563 01 00", DefaultIMEI: "354912000000024"})
+	r2, err := v2.UpsertReader(Reader{USBPath: "1-9", SlotNo: 1, ReaderName: "AK9563 00 01", DefaultIMEI: "354912000000024"})
 	if err != nil || r.ReaderKey == r2.ReaderKey {
 		t.Fatalf("multi-slot reader keys collided: %q vs %q err=%v", r.ReaderKey, r2.ReaderKey, err)
 	}
@@ -363,5 +363,399 @@ func TestEarlyV1DirectUpgrade(t *testing.T) {
 	}
 	if res.IntegrityCheck != "ok" {
 		t.Fatalf("expected ok integrity, got %s", res.IntegrityCheck)
+	}
+}
+
+func seedBasicV1DB(t *testing.T, path string) {
+	t.Helper()
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateLine(Line{ID: "L1", Name: "A", ReaderPort: "1-9", ICCID: "89000000000000000001", SIPUsername: "1001", SIPPassword: "pw1", IMEI: "354912000000016", UserAgent: "CardUA-A"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateLine(Line{ID: "L2", Name: "B", ReaderPort: "1-12", ICCID: "89000000000000000002", SIPUsername: "1002", SIPPassword: "pw2"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+}
+
+func TestDryRunWorkdirIsolationSameDirAndActiveWAL(t *testing.T) {
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	srcPath := filepath.Join(srcDir, "sample.db")
+	seedBasicV1DB(t, srcPath)
+
+	// Keep an open WAL writer with a committed row to verify online backup consistency.
+	live, err := Open(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := live.SaveMessage(Message{ID: "wal-live", LineID: "L1", Direction: "in", Peer: "+1", Body: "committed-in-wal", Status: "received", CreatedAt: time.UnixMilli(100)}); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// CLI-2: workDir == srcDir must be rejected without touching srcPath.
+	if _, err := DryRunMigrateOnCopy(ctx, srcPath, srcDir, MigrateOptions{}); err == nil {
+		t.Fatal("expected same-directory dry-run to be rejected")
+	}
+	afterSameDir, err := os.ReadFile(srcPath)
+	if err != nil || string(afterSameDir) != string(beforeBytes) {
+		t.Fatalf("source DB changed on rejected same-dir dry-run")
+	}
+
+	// CLI-1: pre-existing sibling file in workDir must stay untouched with original mode.
+	reused := t.TempDir()
+	other := filepath.Join(reused, "sample.db")
+	seedBasicV1DB(t, other)
+	if err := os.Chmod(other, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// CLI-3: plant stale -wal/-shm belonging to a prior run inside reused workDir.
+	staleStage := filepath.Join(t.TempDir(), "stale.db")
+	seedBasicV1DB(t, staleStage)
+	sdb, err := Open(staleStage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = sdb.SaveMessage(Message{ID: "prev", LineID: "L1", Direction: "in", Peer: "+9", Body: "stale-wal-row", Status: "received", CreatedAt: time.UnixMilli(2)})
+	for _, sfx := range []string{"", "-wal", "-shm"} {
+		if raw, rErr := os.ReadFile(staleStage + sfx); rErr == nil {
+			_ = os.WriteFile(other+sfx, raw, 0o644)
+		}
+	}
+	_ = sdb.Close()
+	otherOrig, err := os.ReadFile(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := DryRunMigrateOnCopy(ctx, srcPath, reused, MigrateOptions{})
+	if err != nil {
+		t.Fatalf("isolated dry-run on reused dir failed: %v", err)
+	}
+	_ = live.Close()
+
+	// Verify existing file and its mode were untouched.
+	info, err := os.Stat(other)
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("existing file mode changed: %v err=%v", info.Mode().Perm(), err)
+	}
+	if got, _ := os.ReadFile(other); string(got) != string(otherOrig) {
+		t.Fatal("existing file in reused workDir was modified")
+	}
+	// Verify new isolated copy captured live WAL row and did NOT inherit stale 'prev'.
+	ro, err := openReadOnlySQLite(ctx, res.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	var liveCnt, prevCnt int
+	_ = ro.QueryRow(`SELECT COUNT(*) FROM messages WHERE id='wal-live'`).Scan(&liveCnt)
+	_ = ro.QueryRow(`SELECT COUNT(*) FROM messages WHERE id='prev'`).Scan(&prevCnt)
+	if liveCnt != 1 || prevCnt != 0 {
+		t.Fatalf("expected liveCnt=1 prevCnt=0, got liveCnt=%d prevCnt=%d", liveCnt, prevCnt)
+	}
+}
+
+func TestOpenRejectsUnknownDBReadOnly(t *testing.T) {
+	ctx := context.Background()
+	p := filepath.Join(t.TempDir(), "unrelated.db")
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE inventory(id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	before, err := InspectDatabaseReadOnly(ctx, p)
+	if err != nil || before.Kind != DBKindUnknown {
+		t.Fatalf("expected unknown before open, got %+v err=%v", before, err)
+	}
+	if s, err := Open(p); err == nil {
+		_ = s.Close()
+		t.Fatal("Store.Open must reject unknown DB")
+	}
+	if v2, err := OpenV2(p); err == nil {
+		_ = v2.Close()
+		t.Fatal("OpenV2 must reject unknown DB")
+	}
+	after, err := InspectDatabaseReadOnly(ctx, p)
+	if err != nil || after.Kind != before.Kind || after.JournalMode != before.JournalMode {
+		t.Fatalf("unknown DB was mutated: before=%+v after=%+v err=%v", before, after, err)
+	}
+}
+
+func TestHistoricalCardSwapOwnershipAttribution(t *testing.T) {
+	ctx := context.Background()
+	const ca = "89000000000000000001"
+	const cb = "89000000000000000002"
+	p := filepath.Join(t.TempDir(), "swap.db")
+	st, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateLine(Line{ID: "L1", Name: "A", ReaderPort: "1-9", ICCID: ca, SIPUsername: "1001", SIPPassword: "pw1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateLine(Line{ID: "L2", Name: "B", ReaderPort: "1-12", ICCID: cb, SIPUsername: "1002", SIPPassword: "pw2"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = st.SaveMessage(Message{ID: "m-joined", LineID: "L1", Direction: "in", Peer: "100", Body: "old", Status: "received", DedupKey: "joined-a", CreatedAt: time.UnixMilli(1)})
+	_, _, _ = st.SaveMessage(Message{ID: "m-plain", LineID: "L1", Direction: "in", Peer: "100", Body: "plain", Status: "received", CreatedAt: time.UnixMilli(2)})
+	_, _ = st.UpsertCall(CallRecord{ID: "c-l1", LineID: "L1", CallID: "cid-1", Direction: "in", Peer: "100", State: "ended", StartedAt: time.UnixMilli(3)})
+	_, err = st.db.Exec(`INSERT INTO sms_parts(line_id,sim,message_id,sender,ref,total,seq,content,received_at,assembled_id) VALUES
+		('L1',?,'p1','100',1,2,1,'o',1,'joined-a'),
+		('L1',?,'p2','100',1,2,2,'ld',1,'joined-a'),
+		('L1',?,'p3','100',2,2,1,'pending',2,''),
+		('L1','deadbeefunknownhash','p4','100',3,2,1,'unk',3,'')`,
+		iccidSHA256Hex(ca), iccidSHA256Hex(ca), iccidSHA256Hex(ca))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate card swap: L1 now holds B, L2 holds A.
+	if _, err := st.db.Exec(`UPDATE lines SET iccid=CASE WHEN id='L1' THEN ? ELSE ? END`, cb, ca); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	res, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), MigrateOptions{})
+	if err != nil {
+		t.Fatalf("migration failed: %v", err)
+	}
+	ro, err := openReadOnlySQLite(ctx, res.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	var wrongParts, wrongMsgs, wrongCalls int
+	_ = ro.QueryRow(`SELECT COUNT(*) FROM sms_parts WHERE card_iccid=?`, cb).Scan(&wrongParts)
+	_ = ro.QueryRow(`SELECT COUNT(*) FROM messages WHERE card_iccid=?`, cb).Scan(&wrongMsgs)
+	_ = ro.QueryRow(`SELECT COUNT(*) FROM calls WHERE card_iccid=?`, cb).Scan(&wrongCalls)
+	if wrongParts != 0 || wrongMsgs != 0 || wrongCalls != 0 {
+		t.Fatalf("contrary-SIM history leaked to current card B: parts=%d msgs=%d calls=%d", wrongParts, wrongMsgs, wrongCalls)
+	}
+	var joinedOwner, plainOwner, callOwner, unkPartOwner string
+	_ = ro.QueryRow(`SELECT card_iccid FROM messages WHERE id='m-joined'`).Scan(&joinedOwner)
+	_ = ro.QueryRow(`SELECT card_iccid FROM messages WHERE id='m-plain'`).Scan(&plainOwner)
+	_ = ro.QueryRow(`SELECT card_iccid FROM calls WHERE id='c-l1'`).Scan(&callOwner)
+	_ = ro.QueryRow(`SELECT card_iccid FROM sms_parts WHERE message_id='p4'`).Scan(&unkPartOwner)
+	if joinedOwner != ca || plainOwner != "unassigned:L1" || callOwner != "unassigned:L1" || unkPartOwner != "unassigned:L1" {
+		t.Fatalf("unexpected owners: joined=%q plain=%q call=%q unkPart=%q", joinedOwner, plainOwner, callOwner, unkPartOwner)
+	}
+}
+
+func TestReconcileRejectsSemanticCorruption(t *testing.T) {
+	ctx := context.Background()
+	const ca = "89000000000000000001"
+	p := filepath.Join(t.TempDir(), "reconcile.db")
+	seedBasicV1DB(t, p)
+	st, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = st.SaveMessage(Message{ID: "m1", LineID: "L1", Direction: "in", Peer: "100", Body: "old", Status: "received", DedupKey: "joined-a", CreatedAt: time.UnixMilli(1)})
+	_, _, _ = st.SaveMessage(Message{ID: "m2", LineID: "L2", Direction: "in", Peer: "101", Body: "new", Status: "received", DedupKey: "joined-b", CreatedAt: time.UnixMilli(2)})
+	_, _ = st.db.Exec(`INSERT INTO sms_parts(line_id,sim,message_id,sender,ref,total,seq,content,received_at,assembled_id) VALUES ('L1',?,'p1','100',1,2,1,'o',1,'joined-a')`, iccidSHA256Hex(ca))
+	_ = st.Close()
+
+	for _, tc := range []struct{ name, q string }{
+		{"WrongTarget", "UPDATE migration_provenance SET target_id='m2' WHERE entity_type='message' AND legacy_row_id='m1'"},
+		{"DifferentOwner", "UPDATE messages SET card_iccid=(SELECT iccid FROM legacy_lines_v1 WHERE id='L2') WHERE id='m1'"},
+		{"BrokenLink", "UPDATE sms_parts SET assembled_id='missing' WHERE message_id='p1'"},
+		{"MissingSIP", "UPDATE sip_extensions SET password='' WHERE legacy_line_id='L1'"},
+		{"ChangedPolicy", "UPDATE sim_cards SET auto_start=1 WHERE iccid=(SELECT iccid FROM legacy_lines_v1 WHERE id='L1')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			injected := false
+			_, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), MigrateOptions{
+				TestHookBeforeReconcile: func(tx *sql.Tx) error {
+					res, e := tx.Exec(tc.q)
+					if e != nil {
+						return e
+					}
+					n, _ := res.RowsAffected()
+					injected = n == 1
+					return nil
+				},
+			})
+			if !injected {
+				t.Fatal("fixture did not modify exactly one row")
+			}
+			if err == nil {
+				t.Fatalf("expected reconciliation failure for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestRollbackDrillRejectsWrongBackupAndDeltaExportCompleteness(t *testing.T) {
+	ctx := context.Background()
+	const ca = "89000000000000000001"
+	src := filepath.Join(t.TempDir(), "src.db")
+	seedBasicV1DB(t, src)
+	upgradeTime := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+	res, err := DryRunMigrateOnCopy(ctx, src, t.TempDir(), MigrateOptions{Now: func() time.Time { return upgradeTime }})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other := filepath.Join(t.TempDir(), "other.db")
+	seedBasicV1DB(t, other)
+	odb, err := sql.Open("sqlite", other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = odb.Exec(`UPDATE lines SET name='DIFFERENT' WHERE id='L1'`)
+	_ = odb.Close()
+	if _, err := RollbackDrill(ctx, res.WorkDBPath, other, t.TempDir(), upgradeTime); err == nil {
+		t.Fatal("expected different v1 backup to be rejected")
+	}
+	if _, err := RollbackDrill(ctx, res.WorkDBPath, res.WorkDBPath, t.TempDir(), upgradeTime); err == nil {
+		t.Fatal("expected v2 DB as backup to be rejected")
+	}
+
+	// Verify inclusive >= T delta export, call timestamps, open sms_parts, redacted extensions, and country_exits.
+	x := upgradeTime.UnixMilli()
+	v2, err := OpenV2(res.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = v2.db.Exec(`INSERT INTO messages (id,card_iccid,direction,peer,body,status,created_at) VALUES ('same',?,'in','100','same-ms','received',?),('later',?,'in','100','later','received',?)`, ca, x, ca, x+1)
+	_, _ = v2.db.Exec(`INSERT INTO calls(id,card_iccid,call_id,direction,peer,state,started_at,answered_at,ended_at,duration_sec) VALUES ('c1',?,'c1','in','100','ended',?,?,?,10)`, ca, x, x+2, x+10002)
+	_, _ = v2.db.Exec(`INSERT INTO sms_parts(card_iccid,sim,message_id,sender,ref,total,seq,content,received_at,assembled_id) VALUES (?,?,'open-p1','100',9,2,1,'part1',?,'')`, ca, ca, x)
+	_, _ = v2.db.Exec(`INSERT INTO proxies(id,name,protocol,outbound_json,created_at,updated_at) VALUES ('px1','US','socks5','{}',?,?)`, x, x)
+	_, _ = v2.db.Exec(`INSERT INTO country_exits(country_code,proxy_id,updated_at) VALUES ('us','px1',?)`, x)
+	_ = v2.Close()
+
+	delta, err := ExportDeltaSince(ctx, res.WorkDBPath, time.UnixMilli(x))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delta.NewMessages) != 2 {
+		t.Fatalf("expected 2 inclusive messages, got %d", len(delta.NewMessages))
+	}
+	if len(delta.NewCalls) != 1 || delta.NewCalls[0]["answered_at"] == nil || delta.NewCalls[0]["ended_at"] == nil {
+		t.Fatalf("expected call with answered_at and ended_at, got %+v", delta.NewCalls)
+	}
+	if len(delta.OpenSMSParts) != 1 || len(delta.UpdatedExtensions) == 0 || len(delta.UpdatedCountryExits) != 1 {
+		t.Fatalf("incomplete delta export: openParts=%d exts=%d exits=%d", len(delta.OpenSMSParts), len(delta.UpdatedExtensions), len(delta.UpdatedCountryExits))
+	}
+	if _, leaked := delta.UpdatedExtensions[0]["password"]; leaked {
+		t.Fatal("delta export must redact SIP password")
+	}
+}
+
+func TestReaderAndCardRefreshPreservesUserPolicyAndMigrationReaderIsolation(t *testing.T) {
+	ctx := context.Background()
+	src := filepath.Join(t.TempDir(), "src.db")
+	seedBasicV1DB(t, src)
+	res, err := DryRunMigrateOnCopy(ctx, src, t.TempDir(), MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := OpenV2(res.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+
+	// Migrated reader must NOT copy L1's IMEI or User-Agent.
+	rdr, err := v2.GetReaderByKey("usb:1-9#0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rdr.DefaultIMEI == "354912000000016" || rdr.DefaultUserAgent != "" {
+		t.Fatalf("migration leaked card identity onto reader: %+v", rdr)
+	}
+
+	// Reader refresh preserves DefaultUserAgent and DefaultIMEI; UpdateReaderConfig clears explicitly.
+	r1, err := v2.UpsertReader(Reader{USBPath: "1-20", DefaultIMEI: "354912000000016", DefaultUserAgent: "Reader-A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := v2.UpsertReader(Reader{USBPath: "1-20", ReaderName: "Enumerated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.ID != r2.ID || r2.DefaultIMEI != "354912000000016" || r2.DefaultUserAgent != "Reader-A" {
+		t.Fatalf("reader rediscovery clobbered defaults: %+v", r2)
+	}
+	empty := ""
+	r3, err := v2.UpdateReaderConfig(r1.ID, ReaderConfigPatch{DefaultUserAgent: &empty})
+	if err != nil || r3.DefaultUserAgent != "" || r3.DefaultIMEI != "354912000000016" {
+		t.Fatalf("explicit clear failed: %+v err=%v", r3, err)
+	}
+
+	// Card rediscovery updates observation only and preserves policy.
+	const iccid = "89000000000000000099"
+	if _, err := v2.UpsertSimCard(SimCard{ICCID: iccid, Name: "Card99", AutoStart: true, ProxyMode: "proxy", ProxyID: "px", PolicyVersion: 7}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.UpsertSimCard(SimCard{ICCID: iccid, LastReaderID: r1.ID, SPN: "TestSPN"}); err != nil {
+		t.Fatalf("card rediscovery failed: %v", err)
+	}
+	c, err := v2.GetSimCard(iccid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.AutoStart || c.PolicyVersion != 7 || c.ProxyID != "px" || c.Name != "Card99" || c.LastReaderID != r1.ID || c.SPN != "TestSPN" {
+		t.Fatalf("card rediscovery altered policy or skipped observation: %+v", c)
+	}
+}
+
+func TestCrossVersionConcatSMSMigrationAndReplay(t *testing.T) {
+	ctx := context.Background()
+	const ca = "89000000000000000001"
+	src := filepath.Join(t.TempDir(), "concat.db")
+	seedBasicV1DB(t, src)
+	st, err := Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 24, 4, 0, 0, 0, time.UTC)
+	simHash := iccidSHA256Hex(ca)
+	r1, err := st.SaveSMSPart(ctx, SMSPart{
+		LineID: "L1", SIM: simHash, MessageID: "seg-1", Sender: "+15551234",
+		At: now.Format(time.RFC3339), RefBits: 8, Ref: 7, Total: 2, Seq: 1, Content: "Hello ",
+	}, now, nil, ConcatTimeout(time.Hour))
+	if err != nil || len(r1.Messages) != 0 {
+		t.Fatalf("expected open part 1, got %+v err=%v", r1, err)
+	}
+	_ = st.Close()
+
+	mig, err := DryRunMigrateOnCopy(ctx, src, t.TempDir(), MigrateOptions{})
+	if err != nil {
+		t.Fatalf("migration failed: %v", err)
+	}
+	v2, err := OpenV2(mig.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+
+	p2 := SMSPart{
+		CardICCID: ca, SIM: simHash, MessageID: "seg-2", Sender: "+15551234",
+		At: now.Add(time.Second).Format(time.RFC3339), RefBits: 8, Ref: 7, Total: 2, Seq: 2, Content: "World!",
+	}
+	r2, err := v2.SaveSMSPart(ctx, p2, now.Add(time.Second), nil, ConcatTimeout(time.Hour))
+	if err != nil || len(r2.Messages) != 1 || r2.Messages[0].Body != "Hello World!" {
+		t.Fatalf("expected assembled cross-version SMS, got %+v err=%v", r2, err)
+	}
+	// Replay part 2: must NOT produce a duplicate message.
+	r3, err := v2.SaveSMSPart(ctx, p2, now.Add(2*time.Second), nil, ConcatTimeout(time.Hour))
+	if err != nil || len(r3.Messages) != 0 {
+		t.Fatalf("expected replay suppressed, got %+v err=%v", r3, err)
+	}
+	var cnt int
+	if err := v2.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE card_iccid=?`, ca).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("expected exactly 1 assembled message, got %d err=%v", cnt, err)
 	}
 }

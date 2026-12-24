@@ -18,7 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 type DBKind string
@@ -200,45 +200,175 @@ func InspectDatabaseReadOnly(ctx context.Context, path string) (DBInspection, er
 	return insp, nil
 }
 
-// CopyConsistentSnapshot copies a SQLite database file and any companion -wal/-shm
-// files into dstPath with 0600 permissions so dry-run inspection/migration never
-// writes to the source directory.
-func CopyConsistentSnapshot(srcPath, dstPath string) error {
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
-		return err
+func canonicalPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
 	}
-	if err := copyFile0600(srcPath, dstPath); err != nil {
-		return err
+	abs = filepath.Clean(abs)
+	var tail []string
+	cur := abs
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
 	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if _, err := os.Stat(srcPath + suffix); err == nil {
-			if err := copyFile0600(srcPath+suffix, dstPath+suffix); err != nil {
-				return err
+}
+
+func sameDir(a, b string) bool {
+	if ia, err1 := os.Stat(a); err1 == nil {
+		if ib, err2 := os.Stat(b); err2 == nil {
+			if os.SameFile(ia, ib) {
+				return true
 			}
 		}
 	}
-	return nil
+	ca, err1 := canonicalPath(a)
+	cb, err2 := canonicalPath(b)
+	return err1 == nil && err2 == nil && ca == cb
 }
 
-func copyFile0600(src, dst string) error {
-	in, err := os.Open(src)
+func ensureIsolatedTarget(srcPath, dstPath string) (os.FileInfo, string, string, error) {
+	if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(dstPath) == "" {
+		return nil, "", "", errors.New("store: source and destination paths are required")
+	}
+	srcAbs, err := filepath.Abs(srcPath)
+	if err != nil {
+		return nil, "", "", err
+	}
+	dstAbs, err := filepath.Abs(dstPath)
+	if err != nil {
+		return nil, "", "", err
+	}
+	srcInfo, err := os.Stat(srcAbs)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if srcInfo.IsDir() {
+		return nil, "", "", fmt.Errorf("store: source path %s is a directory", srcAbs)
+	}
+	srcCanon, err := canonicalPath(srcAbs)
+	if err != nil {
+		return nil, "", "", err
+	}
+	dstCanon, err := canonicalPath(dstAbs)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if srcCanon == dstCanon {
+		return nil, "", "", fmt.Errorf("store: refusing to overwrite source database %s", srcAbs)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(dstAbs + suffix); err == nil {
+			return nil, "", "", fmt.Errorf("store: refusing to overwrite existing target file %s", dstAbs+suffix)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, "", "", err
+		}
+	}
+	return srcInfo, srcAbs, dstAbs, nil
+}
+
+// CopyConsistentSnapshot creates a standalone 0600 snapshot of srcPath using
+// SQLite's online backup API (capturing committed WAL state from one snapshot
+// without modifying srcPath or inheriting stale -wal/-shm files in dstDir).
+func CopyConsistentSnapshot(srcPath, dstPath string) error {
+	srcInfo, srcAbs, dstAbs, err := ensureIsolatedTarget(srcPath, dstPath)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err := os.MkdirAll(filepath.Dir(dstAbs), 0o700); err != nil {
+		return err
+	}
+	// Reserve the destination atomically with 0600 before SQLite writes to it.
+	f, err := os.OpenFile(dstAbs, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
+		return fmt.Errorf("store: reserve snapshot %s: %w", dstAbs, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(dstAbs)
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
+	cleanup := func() {
+		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+			_ = os.Remove(dstAbs + suffix)
+		}
+	}
+	if srcInfo.Size() == 0 {
+		return os.Chmod(dstAbs, 0o600)
+	}
+	ctx := context.Background()
+	srcDB, err := openReadOnlySQLite(ctx, srcAbs)
+	if err != nil {
+		cleanup()
+		return fmt.Errorf("store: open snapshot source: %w", err)
+	}
+	defer func() { _ = srcDB.Close() }()
+
+	conn, err := srcDB.Conn(ctx)
+	if err != nil {
+		cleanup()
 		return err
 	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
+	defer func() { _ = conn.Close() }()
+
+	type backuper interface {
+		NewBackup(string) (*sqlite.Backup, error)
+	}
+	if err := conn.Raw(func(driverConn any) error {
+		bk, ok := driverConn.(backuper)
+		if !ok {
+			return errors.New("store: sqlite driver does not support online backup")
+		}
+		bck, err := bk.NewBackup(dstAbs)
+		if err != nil {
+			return fmt.Errorf("store: init online backup: %w", err)
+		}
+		var stepErr error
+		for {
+			more, err := bck.Step(-1)
+			if err != nil {
+				stepErr = err
+				break
+			}
+			if !more {
+				break
+			}
+		}
+		finishErr := bck.Finish()
+		if stepErr != nil {
+			return fmt.Errorf("store: online backup step: %w", stepErr)
+		}
+		if finishErr != nil {
+			return fmt.Errorf("store: online backup finish: %w", finishErr)
+		}
+		return nil
+	}); err != nil {
+		cleanup()
 		return err
 	}
-	return out.Close()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if info, statErr := os.Stat(dstAbs + suffix); statErr == nil && info.Size() == 0 {
+			_ = os.Remove(dstAbs + suffix)
+		}
+	}
+	if err := os.Chmod(dstAbs, 0o600); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 func fileSHA256(path string) (string, error) {
@@ -735,8 +865,203 @@ func strategyAReason(l v1Line, proxies map[string]bool, exits map[string]string,
 	return ""
 }
 
+// v1OwnershipPlan determines historical owner attribution BEFORE grouping,
+// deduplication, or inserting migrated rows so contrary SIM evidence can never
+// be attributed to a line's current card.
+type v1OwnershipPlan struct {
+	lineByID             map[string]v1Line
+	lineCard             map[string]string
+	lineHasContrarySIM   map[string]bool
+	partOwner            map[int64]string
+	msgOwner             map[string]string
+	callOwner            map[string]string
+	extraUnassignedCards map[string]v1Line
+	simHashChecks        []SIMHashCheck
+}
+
+func planV1Ownership(lines []v1Line, msgs []v1Message, calls []v1Call, parts []v1SMSPart) v1OwnershipPlan {
+	plan := v1OwnershipPlan{
+		lineByID:             make(map[string]v1Line, len(lines)),
+		lineCard:             make(map[string]string, len(lines)),
+		lineHasContrarySIM:   make(map[string]bool),
+		partOwner:            make(map[int64]string, len(parts)),
+		msgOwner:             make(map[string]string, len(msgs)),
+		callOwner:            make(map[string]string, len(calls)),
+		extraUnassignedCards: make(map[string]v1Line),
+	}
+	knownICCIDs := make(map[string]bool)
+	hashToSet := make(map[string]map[string]bool)
+	for _, l := range lines {
+		plan.lineByID[l.ID] = l
+		iccid := strings.TrimSpace(l.ICCID)
+		if iccid == "" {
+			plan.lineCard[l.ID] = "unassigned:" + l.ID
+			continue
+		}
+		plan.lineCard[l.ID] = iccid
+		knownICCIDs[iccid] = true
+		h := strings.ToLower(iccidSHA256Hex(iccid))
+		if hashToSet[h] == nil {
+			hashToSet[h] = make(map[string]bool)
+		}
+		hashToSet[h][iccid] = true
+	}
+	hashToICCIDs := make(map[string][]string, len(hashToSet))
+	for h, set := range hashToSet {
+		for iccid := range set {
+			hashToICCIDs[h] = append(hashToICCIDs[h], iccid)
+		}
+		sort.Strings(hashToICCIDs[h])
+	}
+
+	// Pass 1: parts carrying explicit SIM evidence (SHA-256 hash or raw ICCID).
+	seenSimCheck := make(map[string]bool)
+	var deferred []v1SMSPart
+	for _, p := range parts {
+		sim := strings.TrimSpace(p.SIM)
+		if sim == "" || sim == p.LineID {
+			deferred = append(deferred, p)
+			continue
+		}
+		l := plan.lineByID[p.LineID]
+		lineICCID := strings.TrimSpace(l.ICCID)
+		expHash := ""
+		if lineICCID != "" {
+			expHash = iccidSHA256Hex(lineICCID)
+		}
+		matches := false
+		var owner string
+		switch {
+		case lineICCID != "" && (strings.EqualFold(sim, expHash) || sim == lineICCID):
+			owner = lineICCID
+			matches = true
+		case len(hashToICCIDs[strings.ToLower(sim)]) == 1:
+			owner = hashToICCIDs[strings.ToLower(sim)][0]
+			plan.lineHasContrarySIM[p.LineID] = true
+		case knownICCIDs[sim]:
+			owner = sim
+			plan.lineHasContrarySIM[p.LineID] = true
+		default:
+			owner = "unassigned:" + p.LineID
+			plan.lineHasContrarySIM[p.LineID] = true
+		}
+		plan.partOwner[p.ID] = owner
+		if lineICCID != "" {
+			ck := p.LineID + "\x00" + sim
+			if !seenSimCheck[ck] {
+				seenSimCheck[ck] = true
+				plan.simHashChecks = append(plan.simHashChecks, SIMHashCheck{
+					LineID:       p.LineID,
+					ICCID:        lineICCID,
+					PartSIM:      sim,
+					ExpectedHash: expHash,
+					Matches:      matches,
+				})
+			}
+		}
+	}
+
+	// Pass 2: parts lacking explicit SIM evidence.
+	for _, p := range deferred {
+		l := plan.lineByID[p.LineID]
+		lineICCID := strings.TrimSpace(l.ICCID)
+		if lineICCID == "" || plan.lineHasContrarySIM[p.LineID] {
+			plan.partOwner[p.ID] = "unassigned:" + p.LineID
+		} else {
+			plan.partOwner[p.ID] = lineICCID
+		}
+	}
+
+	// Reconcile assembled_id <-> messages.dedup_key so both ends share one owner.
+	byAssembled := make(map[string][]v1SMSPart)
+	for _, p := range parts {
+		if aid := strings.TrimSpace(p.AssembledID); aid != "" {
+			byAssembled[aid] = append(byAssembled[aid], p)
+		}
+	}
+	assembledOwner := make(map[string]string, len(byAssembled))
+	newlyFlagged := false
+	for aid, grp := range byAssembled {
+		owners := make(map[string]bool)
+		for _, p := range grp {
+			owners[plan.partOwner[p.ID]] = true
+		}
+		if len(owners) == 1 {
+			for sole := range owners {
+				assembledOwner[aid] = sole
+			}
+			continue
+		}
+		// Conflicting owners among parts sharing one assembled_id -> isolate all to unassigned.
+		sort.Slice(grp, func(i, j int) bool { return grp[i].ID < grp[j].ID })
+		fallback := "unassigned:" + grp[0].LineID
+		for _, p := range grp {
+			if !plan.lineHasContrarySIM[p.LineID] {
+				plan.lineHasContrarySIM[p.LineID] = true
+				newlyFlagged = true
+			}
+			plan.partOwner[p.ID] = fallback
+		}
+		assembledOwner[aid] = fallback
+	}
+	if newlyFlagged {
+		for _, p := range deferred {
+			if plan.lineHasContrarySIM[p.LineID] {
+				plan.partOwner[p.ID] = "unassigned:" + p.LineID
+			}
+		}
+	}
+
+	for _, m := range msgs {
+		if m.DedupKey.Valid {
+			if aid := strings.TrimSpace(m.DedupKey.String); aid != "" {
+				if owner, ok := assembledOwner[aid]; ok {
+					plan.msgOwner[m.ID] = owner
+					continue
+				}
+			}
+		}
+		lineICCID := strings.TrimSpace(plan.lineByID[m.LineID].ICCID)
+		if lineICCID == "" || plan.lineHasContrarySIM[m.LineID] {
+			plan.msgOwner[m.ID] = "unassigned:" + m.LineID
+		} else {
+			plan.msgOwner[m.ID] = lineICCID
+		}
+	}
+	for _, c := range calls {
+		lineICCID := strings.TrimSpace(plan.lineByID[c.LineID].ICCID)
+		if lineICCID == "" || plan.lineHasContrarySIM[c.LineID] {
+			plan.callOwner[c.ID] = "unassigned:" + c.LineID
+		} else {
+			plan.callOwner[c.ID] = lineICCID
+		}
+	}
+
+	existingCards := make(map[string]bool)
+	for _, cardKey := range plan.lineCard {
+		existingCards[cardKey] = true
+	}
+	recordExtra := func(cardKey string) {
+		if !strings.HasPrefix(cardKey, "unassigned:") || existingCards[cardKey] {
+			return
+		}
+		lid := strings.TrimPrefix(cardKey, "unassigned:")
+		plan.extraUnassignedCards[cardKey] = plan.lineByID[lid]
+	}
+	for _, owner := range plan.partOwner {
+		recordExtra(owner)
+	}
+	for _, owner := range plan.msgOwner {
+		recordExtra(owner)
+	}
+	for _, owner := range plan.callOwner {
+		recordExtra(owner)
+	}
+	return plan
+}
+
 // PreflightV1ToV2 runs a pure read-only preflight analysis using a file://?mode=ro
-// SQLite URI. It never writes to the database or creates missing files.
+// SQLite URI and a single consistent read transaction. It never writes to the DB.
 func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) (PreflightReport, error) {
 	insp, err := InspectDatabaseReadOnly(ctx, dbPath)
 	if err != nil {
@@ -755,25 +1080,31 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 	}
 	defer func() { _ = db.Close() }()
 
-	tbls, err := tableSet(ctx, db)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return PreflightReport{}, err
 	}
-	lines, err := loadV1Lines(ctx, db, "lines")
+	defer func() { _ = tx.Rollback() }()
+
+	tbls, err := tableSet(ctx, tx)
 	if err != nil {
 		return PreflightReport{}, err
 	}
-	msgs, err := loadV1Messages(ctx, db, "messages")
+	lines, err := loadV1Lines(ctx, tx, "lines")
 	if err != nil {
 		return PreflightReport{}, err
 	}
-	calls, err := loadV1Calls(ctx, db, "calls")
+	msgs, err := loadV1Messages(ctx, tx, "messages")
+	if err != nil {
+		return PreflightReport{}, err
+	}
+	calls, err := loadV1Calls(ctx, tx, "calls")
 	if err != nil {
 		return PreflightReport{}, err
 	}
 	var parts []v1SMSPart
 	if tbls["sms_parts"] {
-		parts, err = loadV1SMSParts(ctx, db, "sms_parts")
+		parts, err = loadV1SMSParts(ctx, tx, "sms_parts")
 		if err != nil {
 			return PreflightReport{}, err
 		}
@@ -781,7 +1112,7 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 	enabledProxies := make(map[string]bool)
 	totalProxies := 0
 	if tbls["proxies"] {
-		rows, err := db.QueryContext(ctx, `SELECT id, enabled FROM proxies`)
+		rows, err := tx.QueryContext(ctx, `SELECT id, enabled FROM proxies`)
 		if err == nil {
 			for rows.Next() {
 				var id string
@@ -798,7 +1129,7 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 	}
 	exits := make(map[string]string)
 	if tbls["country_exits"] {
-		rows, err := db.QueryContext(ctx, `SELECT country_code, proxy_id FROM country_exits`)
+		rows, err := tx.QueryContext(ctx, `SELECT country_code, proxy_id FROM country_exits`)
 		if err == nil {
 			for rows.Next() {
 				var cc, pid string
@@ -821,6 +1152,7 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 		countryFn = defaultMCCCountry
 	}
 
+	plan := planV1Ownership(lines, msgs, calls, parts)
 	rep := PreflightReport{
 		Inspection: insp,
 		Counts: MigrationCounts{
@@ -832,20 +1164,16 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 			Proxies:        totalProxies,
 			CountryExits:   len(exits),
 		},
+		SIMHashChecks: plan.simHashChecks,
 	}
 
-	lineToCard := make(map[string]string, len(lines))
-	lineByID := make(map[string]v1Line, len(lines))
 	byICCID := make(map[string][]v1Line)
 	for _, l := range lines {
-		lineByID[l.ID] = l
 		iccid := strings.TrimSpace(l.ICCID)
-		cardKey := iccid
+		cardKey := plan.lineCard[l.ID]
 		if iccid == "" {
-			cardKey = "unassigned:" + l.ID
 			rep.UnassignedLines = append(rep.UnassignedLines, l.ID)
 		}
-		lineToCard[l.ID] = cardKey
 		byICCID[cardKey] = append(byICCID[cardKey], l)
 
 		if _, amb := BuildReaderKey(l.ReaderPort, "", 0); amb {
@@ -864,7 +1192,7 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 				})
 			}
 		}
-		plan := ExtensionPlan{
+		planExt := ExtensionPlan{
 			LegacyLineID: l.ID,
 			Username:     l.SIPUsername,
 			BindType:     "card",
@@ -873,9 +1201,9 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 			Reason:       "preserve legacy ICCID-bound extension as card-bound",
 		}
 		if iccid == "" {
-			plan.Reason = "unassigned legacy line extension archived disabled"
+			planExt.Reason = "unassigned legacy line extension archived disabled"
 		}
-		rep.SIPExtensionsPlan = append(rep.SIPExtensionsPlan, plan)
+		rep.SIPExtensionsPlan = append(rep.SIPExtensionsPlan, planExt)
 	}
 
 	iccids := make([]string, 0, len(byICCID))
@@ -898,10 +1226,10 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 		}
 	}
 
-	// Call collision preview
+	// Call collision preview using planned historical owners.
 	callGroups := make(map[string][]v1Call)
 	for _, c := range calls {
-		ck := lineToCard[c.LineID] + "\x00" + c.CallID
+		ck := plan.callOwner[c.ID] + "\x00" + c.CallID
 		callGroups[ck] = append(callGroups[ck], c)
 	}
 	for ck, grp := range callGroups {
@@ -931,27 +1259,11 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 		})
 	}
 
-	// SMS part collision & SHA-256 sim_id check
+	// SMS part collision preview using planned historical owners.
 	partGroups := make(map[string][]v1SMSPart)
-	seenSimCheck := make(map[string]bool)
 	for _, p := range parts {
-		card := lineToCard[p.LineID]
-		pk := card + "\x00" + p.SIM + "\x00" + p.MessageID
+		pk := plan.partOwner[p.ID] + "\x00" + p.SIM + "\x00" + p.MessageID
 		partGroups[pk] = append(partGroups[pk], p)
-		if l, ok := lineByID[p.LineID]; ok && strings.TrimSpace(l.ICCID) != "" && p.SIM != "" {
-			key := p.LineID + "\x00" + p.SIM
-			if !seenSimCheck[key] {
-				seenSimCheck[key] = true
-				exp := iccidSHA256Hex(strings.TrimSpace(l.ICCID))
-				rep.SIMHashChecks = append(rep.SIMHashChecks, SIMHashCheck{
-					LineID:       p.LineID,
-					ICCID:        strings.TrimSpace(l.ICCID),
-					PartSIM:      p.SIM,
-					ExpectedHash: exp,
-					Matches:      strings.EqualFold(p.SIM, exp),
-				})
-			}
-		}
 	}
 	for pk, grp := range partGroups {
 		if len(grp) <= 1 {
@@ -982,24 +1294,65 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 	return rep, nil
 }
 
-// DryRunMigrateOnCopy copies srcPath (plus any -wal/-shm) into workDir and runs
-// the full v1 -> v2 migration with backup and 3-step reconciliation against the copy.
+// DryRunMigrateOnCopy creates an isolated 0700 subdirectory inside workDir
+// (refusing when workDir matches the source database's directory), snapshots
+// srcPath via SQLite online backup, and migrates only that isolated copy.
 func DryRunMigrateOnCopy(ctx context.Context, srcPath, workDir string, opts MigrateOptions) (MigrationResult, error) {
+	if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(workDir) == "" {
+		return MigrationResult{}, errors.New("store: source path and workDir are required")
+	}
+	srcAbs, err := filepath.Abs(srcPath)
+	if err != nil {
+		return MigrationResult{}, err
+	}
+	srcInfo, err := os.Stat(srcAbs)
+	if err != nil {
+		return MigrationResult{}, err
+	}
+	if srcInfo.IsDir() {
+		return MigrationResult{}, fmt.Errorf("store: source path %s is a directory", srcAbs)
+	}
+	if sameDir(workDir, filepath.Dir(srcAbs)) {
+		return MigrationResult{}, fmt.Errorf("store: workDir must be distinct from source database directory")
+	}
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return MigrationResult{}, err
 	}
-	copyPath := filepath.Join(workDir, filepath.Base(srcPath))
-	if err := CopyConsistentSnapshot(srcPath, copyPath); err != nil {
+	runDir, err := os.MkdirTemp(workDir, "dryrun-*")
+	if err != nil {
 		return MigrationResult{}, err
 	}
-	opts.BackupDir = workDir
+	if err := os.Chmod(runDir, 0o700); err != nil {
+		return MigrationResult{}, err
+	}
+	copyPath := filepath.Join(runDir, filepath.Base(srcAbs))
+	if err := CopyConsistentSnapshot(srcAbs, copyPath); err != nil {
+		return MigrationResult{}, err
+	}
+	opts.BackupDir = runDir
 	return MigrateV1ToV2(ctx, copyPath, opts)
+}
+
+type expectedSimCard struct {
+	iccid                string
+	autoStart            int
+	needsReview          int
+	archivedUnassigned   int
+	pin                  string
+	proxyMode            string
+	proxyID              string
+	epdgOverride         string
+	apnOverride          string
+	epdgSkipCertVerify   int
+	carrierOverridesYAML string
+	imei                 string
+	userAgent            string
 }
 
 // MigrateV1ToV2 creates a verified 0600 backup, renames v1 tables to legacy_*_v1
 // (never dropping them), builds the revised v2 schema with idx_v2_* indexes,
 // migrates all rows with provenance and conflict archiving, and enforces the
-// 3-step reconciliation check inside the same transaction.
+// 3-step + semantic reconciliation checks inside the same transaction.
 func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (MigrationResult, error) {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -1025,6 +1378,9 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		return MigrationResult{Preflight: preflight}, err
 	}
 	backupPath := filepath.Join(backupDir, fmt.Sprintf("%s.v1-backup-%s.db", filepath.Base(absPath), now.Format("20060102-150405.000")))
+	if _, _, _, err := ensureIsolatedTarget(absPath, backupPath); err != nil {
+		return MigrationResult{Preflight: preflight}, fmt.Errorf("store: backup path unsafe: %w", err)
+	}
 
 	dsn := absPath + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 	db, err := sql.Open("sqlite", dsn)
@@ -1095,7 +1451,10 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		}
 	}
 
-	// Build physical readers (never use transient index; never merge two distinct USB ports).
+	plan := planV1Ownership(lines, msgs, calls, parts)
+
+	// Build physical readers independently from card IMEI/UA so sibling profiles
+	// never inherit another legacy line's device identity.
 	readerIDByLine := make(map[string]string, len(lines))
 	readerIDByKey := make(map[string]string)
 	for _, l := range lines {
@@ -1113,10 +1472,6 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 			continue
 		}
 		rid := "rdr-" + uuid.NewString()[:8]
-		imei := strings.TrimSpace(l.IMEI)
-		if !isValidLuhnIMEI(imei) {
-			imei = generateValidIMEI()
-		}
 		display := name
 		if display == "" {
 			display = port
@@ -1124,7 +1479,7 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		if _, err := tx.ExecContext(ctx, `INSERT INTO readers
 			(id, reader_key, usb_path, serial_no, slot_no, reader_name, display_name, default_imei, default_user_agent, identity_ambiguous, created_at, updated_at)
 			VALUES (?,?,?,?,0,?,?,?,?,?,?,?)`,
-			rid, key, port, "", name, display, imei, strings.TrimSpace(l.UserAgent), boolInt(amb), nowMs, nowMs,
+			rid, key, port, "", name, display, generateValidIMEI(), "", boolInt(amb), nowMs, nowMs,
 		); err != nil {
 			return MigrationResult{Preflight: preflight}, fmt.Errorf("store: insert reader for %s: %w", l.ID, err)
 		}
@@ -1132,16 +1487,10 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		readerIDByLine[l.ID] = rid
 	}
 
-	// Group lines by ICCID (or unassigned:<line_id>) and insert sim_cards + conflicts.
+	// Group lines by current card key and insert sim_cards + conflicts.
 	byICCID := make(map[string][]v1Line)
-	lineToCard := make(map[string]string, len(lines))
 	for _, l := range lines {
-		iccid := strings.TrimSpace(l.ICCID)
-		cardKey := iccid
-		if iccid == "" {
-			cardKey = "unassigned:" + l.ID
-		}
-		lineToCard[l.ID] = cardKey
+		cardKey := plan.lineCard[l.ID]
 		byICCID[cardKey] = append(byICCID[cardKey], l)
 	}
 	cardKeys := make([]string, 0, len(byICCID))
@@ -1150,6 +1499,7 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 	}
 	sort.Strings(cardKeys)
 
+	expectedCards := make(map[string]expectedSimCard, len(byICCID)+len(plan.extraUnassignedCards))
 	for _, cardKey := range cardKeys {
 		grp := byICCID[cardKey]
 		base := grp[0]
@@ -1159,7 +1509,6 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		autoStart := base.Enabled != 0 && !needsReview && !archived
 		pin := base.PIN
 		if needsReview {
-			// Do not guess a winning PIN across conflicting legacy rows.
 			pin = ""
 		}
 		proxyMode := strings.ToLower(strings.TrimSpace(base.ProxyMode))
@@ -1175,6 +1524,21 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 			boolInt(autoStart), boolInt(needsReview), boolInt(archived), readerIDByLine[base.ID], nowMs, nowMs,
 		); err != nil {
 			return MigrationResult{Preflight: preflight}, fmt.Errorf("store: insert sim_card %s: %w", cardKey, err)
+		}
+		expectedCards[cardKey] = expectedSimCard{
+			iccid:                cardKey,
+			autoStart:            boolInt(autoStart),
+			needsReview:          boolInt(needsReview),
+			archivedUnassigned:   boolInt(archived),
+			pin:                  pin,
+			proxyMode:            proxyMode,
+			proxyID:              base.ProxyID,
+			epdgOverride:         base.EPDGOverride,
+			apnOverride:          base.APNOverride,
+			epdgSkipCertVerify:   base.EPDGSkipCertVerify,
+			carrierOverridesYAML: base.CarrierOverridesYAML,
+			imei:                 base.IMEI,
+			userAgent:            base.UserAgent,
 		}
 		if needsReview {
 			cJSON, _ := json.Marshal(conflicts)
@@ -1202,9 +1566,34 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		}
 	}
 
+	// Insert archived unassigned buckets needed by contrary-SIM historical rows.
+	extraKeys := make([]string, 0, len(plan.extraUnassignedCards))
+	for k := range plan.extraUnassignedCards {
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+	for _, cardKey := range extraKeys {
+		orig := plan.extraUnassignedCards[cardKey]
+		bucketName := "Unassigned history (" + orig.ID + ")"
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sim_cards
+			(iccid, name, proxy_mode, auto_start, policy_version, needs_review, fallback_to_reader_ext, archived_unassigned, last_reader_id, created_at, updated_at)
+			VALUES (?,?,'auto',0,1,0,0,1,?,?,?)`,
+			cardKey, bucketName, readerIDByLine[orig.ID], nowMs, nowMs,
+		); err != nil {
+			return MigrationResult{Preflight: preflight}, fmt.Errorf("store: insert archive card %s: %w", cardKey, err)
+		}
+		expectedCards[cardKey] = expectedSimCard{
+			iccid:              cardKey,
+			autoStart:          0,
+			needsReview:        0,
+			archivedUnassigned: 1,
+			proxyMode:          "auto",
+		}
+	}
+
 	// Preserve every legacy SIP extension as card-bound (disabled if unassigned).
 	for _, l := range lines {
-		cardKey := lineToCard[l.ID]
+		cardKey := plan.lineCard[l.ID]
 		enabled := !strings.HasPrefix(cardKey, "unassigned:")
 		extID := "ext-" + uuid.NewString()[:8]
 		if _, err := tx.ExecContext(ctx, `INSERT INTO sip_extensions
@@ -1221,9 +1610,9 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		}
 	}
 
-	// Migrate messages 1:1.
+	// Migrate messages 1:1 using planned historical ownership.
 	for _, m := range msgs {
-		cardKey := lineToCard[m.LineID]
+		cardKey := plan.msgOwner[m.ID]
 		var dedup any
 		if m.DedupKey.Valid && m.DedupKey.String != "" {
 			dedup = m.DedupKey.String
@@ -1242,7 +1631,7 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		}
 	}
 
-	// Migrate calls with exact dedup_merged vs conflict_archived provenance.
+	// Migrate calls with planned historical ownership and exact provenance.
 	type seenCall struct {
 		targetID string
 		sig      string
@@ -1252,7 +1641,7 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 	}
 	seenCalls := make(map[string]*seenCall)
 	for _, c := range calls {
-		cardKey := lineToCard[c.LineID]
+		cardKey := plan.callOwner[c.ID]
 		key := cardKey + "\x00" + c.CallID
 		sig := callBusinessSig(c)
 		if first, exists := seenCalls[key]; !exists {
@@ -1313,10 +1702,10 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		}
 	}
 
-	// Migrate sms_parts (if present in source v1).
+	// Migrate sms_parts with planned historical ownership.
 	seenParts := make(map[string]*seenCall)
 	for _, p := range parts {
-		cardKey := lineToCard[p.LineID]
+		cardKey := plan.partOwner[p.ID]
 		key := cardKey + "\x00" + p.SIM + "\x00" + p.MessageID
 		sig := smsPartBusinessSig(p)
 		oldRowID := fmt.Sprintf("%d", p.ID)
@@ -1390,7 +1779,10 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		}
 	}
 
-	reconcile, verifiedIdx, integ, fkCount, err := reconcileMigrationTx(ctx, tx, hasSMSParts, preflight.Counts.UnreadMessages, preflight.Counts.CountryExits)
+	reconcile, verifiedIdx, integ, fkCount, err := reconcileMigrationTx(
+		ctx, tx, hasSMSParts, preflight.Counts.UnreadMessages, preflight.Counts.CountryExits,
+		plan, expectedCards, lines, msgs, calls, parts,
+	)
 	if err != nil {
 		return MigrationResult{Preflight: preflight}, err
 	}
@@ -1411,7 +1803,18 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 	}, nil
 }
 
-func reconcileMigrationTx(ctx context.Context, tx *sql.Tx, hasSMSParts bool, expectedUnread, expectedCountryExits int) ([]ReconciliationCounts, []string, string, int, error) {
+func reconcileMigrationTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	hasSMSParts bool,
+	expectedUnread, expectedCountryExits int,
+	plan v1OwnershipPlan,
+	expectedCards map[string]expectedSimCard,
+	lines []v1Line,
+	msgs []v1Message,
+	calls []v1Call,
+	parts []v1SMSPart,
+) ([]ReconciliationCounts, []string, string, int, error) {
 	type spec struct {
 		entity   string
 		oldQuery string
@@ -1467,41 +1870,314 @@ func reconcileMigrationTx(ctx context.Context, tx *sql.Tx, hasSMSParts bool, exp
 		out = append(out, rc)
 	}
 
-	// Step 3: verify every provenance target row exists.
-	targetPK := map[string]string{
-		"sim_cards":                    "iccid",
-		"sip_extensions":               "id",
-		"messages":                     "id",
-		"calls":                        "id",
-		"sms_parts":                    "CAST(id AS TEXT)",
-		"migration_conflict_calls":     "CAST(archive_id AS TEXT)",
-		"migration_conflict_sms_parts": "CAST(archive_id AS TEXT)",
+	// Step 3a: validate allowed (entity_type, target_table) pairs and integer PK joins.
+	var badPair int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM migration_provenance WHERE NOT (
+		(entity_type='line'     AND target_table='sim_cards') OR
+		(entity_type='sip_ext'  AND target_table='sip_extensions') OR
+		(entity_type='message'  AND target_table='messages') OR
+		(entity_type='call'     AND target_table IN ('calls','migration_conflict_calls')) OR
+		(entity_type='sms_part' AND target_table IN ('sms_parts','migration_conflict_sms_parts'))
+	)`).Scan(&badPair); err != nil {
+		return nil, nil, "", 0, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT entity_type, target_table, target_id FROM migration_provenance`)
+	if badPair != 0 {
+		return nil, nil, "", 0, fmt.Errorf("reconcile: %d provenance rows have invalid entity/target_table pairs", badPair)
+	}
+	var badIntTarget int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM migration_provenance
+		WHERE target_table IN ('migration_conflict_calls','sms_parts','migration_conflict_sms_parts')
+		AND (target_id = '' OR target_id GLOB '*[^0-9]*')`).Scan(&badIntTarget); err != nil {
+		return nil, nil, "", 0, err
+	}
+	if badIntTarget != 0 {
+		return nil, nil, "", 0, fmt.Errorf("reconcile: %d integer-PK provenance target_ids are malformed", badIntTarget)
+	}
+
+	// Step 3b: set-based dangling target checks using integer PKs where applicable.
+	danglingChecks := []struct {
+		label string
+		sql   string
+	}{
+		{"sim_cards", `SELECT COUNT(*) FROM migration_provenance mp WHERE mp.target_table='sim_cards' AND NOT EXISTS (SELECT 1 FROM sim_cards t WHERE t.iccid = mp.target_id)`},
+		{"sip_extensions", `SELECT COUNT(*) FROM migration_provenance mp WHERE mp.target_table='sip_extensions' AND NOT EXISTS (SELECT 1 FROM sip_extensions t WHERE t.id = mp.target_id)`},
+		{"messages", `SELECT COUNT(*) FROM migration_provenance mp WHERE mp.target_table='messages' AND NOT EXISTS (SELECT 1 FROM messages t WHERE t.id = mp.target_id)`},
+		{"calls", `SELECT COUNT(*) FROM migration_provenance mp WHERE mp.target_table='calls' AND NOT EXISTS (SELECT 1 FROM calls t WHERE t.id = mp.target_id)`},
+		{"migration_conflict_calls", `SELECT COUNT(*) FROM migration_provenance mp WHERE mp.target_table='migration_conflict_calls' AND NOT EXISTS (SELECT 1 FROM migration_conflict_calls t WHERE t.archive_id = CAST(mp.target_id AS INTEGER))`},
+		{"sms_parts", `SELECT COUNT(*) FROM migration_provenance mp WHERE mp.target_table='sms_parts' AND NOT EXISTS (SELECT 1 FROM sms_parts t WHERE t.id = CAST(mp.target_id AS INTEGER))`},
+		{"migration_conflict_sms_parts", `SELECT COUNT(*) FROM migration_provenance mp WHERE mp.target_table='migration_conflict_sms_parts' AND NOT EXISTS (SELECT 1 FROM migration_conflict_sms_parts t WHERE t.archive_id = CAST(mp.target_id AS INTEGER))`},
+	}
+	for _, dc := range danglingChecks {
+		var n int
+		if err := tx.QueryRowContext(ctx, dc.sql).Scan(&n); err != nil {
+			return nil, nil, "", 0, err
+		}
+		if n != 0 {
+			return nil, nil, "", 0, fmt.Errorf("reconcile: %d dangling provenance targets in %s", n, dc.label)
+		}
+	}
+
+	// Step 3c: ensure no target row exists without provenance backing.
+	orphanChecks := []struct {
+		label string
+		sql   string
+	}{
+		{"sip_extensions", `SELECT COUNT(*) FROM sip_extensions t WHERE NOT EXISTS (SELECT 1 FROM migration_provenance mp WHERE mp.target_table='sip_extensions' AND mp.target_id = t.id)`},
+		{"messages", `SELECT COUNT(*) FROM messages t WHERE NOT EXISTS (SELECT 1 FROM migration_provenance mp WHERE mp.target_table='messages' AND mp.target_id = t.id)`},
+		{"calls", `SELECT COUNT(*) FROM calls t WHERE NOT EXISTS (SELECT 1 FROM migration_provenance mp WHERE mp.target_table='calls' AND mp.target_id = t.id)`},
+		{"migration_conflict_calls", `SELECT COUNT(*) FROM migration_conflict_calls t WHERE NOT EXISTS (SELECT 1 FROM migration_provenance mp WHERE mp.target_table='migration_conflict_calls' AND CAST(mp.target_id AS INTEGER) = t.archive_id)`},
+		{"sms_parts", `SELECT COUNT(*) FROM sms_parts t WHERE NOT EXISTS (SELECT 1 FROM migration_provenance mp WHERE mp.target_table='sms_parts' AND CAST(mp.target_id AS INTEGER) = t.id)`},
+		{"migration_conflict_sms_parts", `SELECT COUNT(*) FROM migration_conflict_sms_parts t WHERE NOT EXISTS (SELECT 1 FROM migration_provenance mp WHERE mp.target_table='migration_conflict_sms_parts' AND CAST(mp.target_id AS INTEGER) = t.archive_id)`},
+	}
+	for _, oc := range orphanChecks {
+		var n int
+		if err := tx.QueryRowContext(ctx, oc.sql).Scan(&n); err != nil {
+			return nil, nil, "", 0, err
+		}
+		if n != 0 {
+			return nil, nil, "", 0, fmt.Errorf("reconcile: %d unreferenced target rows in %s", n, oc.label)
+		}
+	}
+
+	// Step 3d: semantic content & ownership checks for messages.
+	var badMsgProv int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM migration_provenance WHERE entity_type='message' AND target_id != legacy_row_id`).Scan(&badMsgProv); err != nil {
+		return nil, nil, "", 0, err
+	}
+	if badMsgProv != 0 {
+		return nil, nil, "", 0, fmt.Errorf("reconcile: %d message provenance target_ids do not match legacy_row_id", badMsgProv)
+	}
+	msgByID := make(map[string]v1Message, len(msgs))
+	legacyDedupKeys := make(map[string]bool)
+	for _, m := range msgs {
+		msgByID[m.ID] = m
+		if m.DedupKey.Valid && strings.TrimSpace(m.DedupKey.String) != "" {
+			legacyDedupKeys[strings.TrimSpace(m.DedupKey.String)] = true
+		}
+	}
+	mRows, err := tx.QueryContext(ctx, `SELECT id, card_iccid, legacy_line_id, direction, peer, body, status, dedup_key, read, incomplete, created_at FROM messages`)
 	if err != nil {
 		return nil, nil, "", 0, err
 	}
-	type ref struct{ entity, tbl, id string }
-	var refs []ref
-	for rows.Next() {
-		var r ref
-		if err := rows.Scan(&r.entity, &r.tbl, &r.id); err != nil {
-			_ = rows.Close()
+	msgCount := 0
+	for mRows.Next() {
+		var id, card, legLine, dir, peer, body, status string
+		var dedup sql.NullString
+		var rd, inc int
+		var createdAt int64
+		if err := mRows.Scan(&id, &card, &legLine, &dir, &peer, &body, &status, &dedup, &rd, &inc, &createdAt); err != nil {
+			_ = mRows.Close()
 			return nil, nil, "", 0, err
 		}
-		refs = append(refs, r)
-	}
-	_ = rows.Close()
-	for _, r := range refs {
-		pkExpr, ok := targetPK[r.tbl]
+		orig, ok := msgByID[id]
 		if !ok {
-			return nil, nil, "", 0, fmt.Errorf("reconcile: unknown target_table %q", r.tbl)
+			_ = mRows.Close()
+			return nil, nil, "", 0, fmt.Errorf("reconcile: message %s missing in legacy_messages_v1", id)
 		}
-		var one int
-		q := fmt.Sprintf(`SELECT 1 FROM %s WHERE %s = ?`, r.tbl, pkExpr)
-		if err := tx.QueryRowContext(ctx, q, r.id).Scan(&one); err != nil {
-			return nil, nil, "", 0, fmt.Errorf("reconcile: dangling target %s.%s=%s for %s", r.tbl, pkExpr, r.id, r.entity)
+		wantCard := plan.msgOwner[id]
+		if card != wantCard || legLine != orig.LineID || dir != orig.Direction || peer != orig.Peer || body != orig.Body ||
+			status != orig.Status || dedup.String != orig.DedupKey.String || rd != orig.Read || inc != orig.Incomplete || createdAt != orig.CreatedAt {
+			_ = mRows.Close()
+			return nil, nil, "", 0, fmt.Errorf("reconcile: message %s content or owner mismatch", id)
 		}
+		msgCount++
+	}
+	_ = mRows.Close()
+	if msgCount != len(msgs) {
+		return nil, nil, "", 0, fmt.Errorf("reconcile: message count mismatch got=%d want=%d", msgCount, len(msgs))
+	}
+
+	// Step 3e: semantic content & ownership checks for calls & conflict calls.
+	callByID := make(map[string]v1Call, len(calls))
+	for _, c := range calls {
+		callByID[c.ID] = c
+	}
+	checkCallProv := func(table, pkExpr string) error {
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(
+			`SELECT mp.legacy_row_id, t.card_iccid, t.call_id, t.direction, t.peer, t.state, t.codec, t.reason, t.started_at, t.answered_at, t.ended_at, t.duration_sec
+			 FROM migration_provenance mp
+			 JOIN %s t ON %s
+			 WHERE mp.entity_type='call' AND mp.target_table='%s'`, table, pkExpr, table))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var legID, card, callID, dir, peer, state, codec, reason string
+			var started int64
+			var ans, end sql.NullInt64
+			var dur int
+			if err := rows.Scan(&legID, &card, &callID, &dir, &peer, &state, &codec, &reason, &started, &ans, &end, &dur); err != nil {
+				return err
+			}
+			orig, ok := callByID[legID]
+			if !ok {
+				return fmt.Errorf("reconcile: call provenance references unknown legacy row %s", legID)
+			}
+			if card != plan.callOwner[legID] || callID != orig.CallID || dir != orig.Direction || peer != orig.Peer ||
+				state != orig.State || codec != orig.Codec || reason != orig.Reason || started != orig.StartedAt ||
+				ans.Valid != orig.AnsweredAt.Valid || (ans.Valid && ans.Int64 != orig.AnsweredAt.Int64) ||
+				end.Valid != orig.EndedAt.Valid || (end.Valid && end.Int64 != orig.EndedAt.Int64) || dur != orig.DurationSec {
+				return fmt.Errorf("reconcile: call %s in %s mismatches legacy row or planned owner", legID, table)
+			}
+		}
+		return rows.Err()
+	}
+	if err := checkCallProv("calls", "t.id = mp.target_id"); err != nil {
+		return nil, nil, "", 0, err
+	}
+	if err := checkCallProv("migration_conflict_calls", "t.archive_id = CAST(mp.target_id AS INTEGER)"); err != nil {
+		return nil, nil, "", 0, err
+	}
+
+	// Step 3f: semantic content, ownership, and assembled_id link checks for sms_parts.
+	if hasSMSParts {
+		partByID := make(map[string]v1SMSPart, len(parts))
+		for _, p := range parts {
+			partByID[fmt.Sprintf("%d", p.ID)] = p
+		}
+		checkPartProv := func(table, pkExpr string) error {
+			rows, err := tx.QueryContext(ctx, fmt.Sprintf(
+				`SELECT mp.legacy_row_id, t.card_iccid, t.sim, t.message_id, t.sender, t.ref_bits, t.ref, t.total, t.seq, t.content, t.assembled_id
+				 FROM migration_provenance mp
+				 JOIN %s t ON %s
+				 WHERE mp.entity_type='sms_part' AND mp.target_table='%s'`, table, pkExpr, table))
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var legID, card, sim, mid, sender, content, aid string
+				var refBits, refNum, total, seq int
+				if err := rows.Scan(&legID, &card, &sim, &mid, &sender, &refBits, &refNum, &total, &seq, &content, &aid); err != nil {
+					return err
+				}
+				orig, ok := partByID[legID]
+				if !ok {
+					return fmt.Errorf("reconcile: sms_part provenance references unknown legacy row %s", legID)
+				}
+				if card != plan.partOwner[orig.ID] || sim != orig.SIM || mid != orig.MessageID || sender != orig.Sender ||
+					refBits != orig.RefBits || refNum != orig.Ref || total != orig.Total || seq != orig.Seq ||
+					content != orig.Content || aid != orig.AssembledID {
+					return fmt.Errorf("reconcile: sms_part %s in %s mismatches legacy row or planned owner", legID, table)
+				}
+				if strings.TrimSpace(aid) != "" && legacyDedupKeys[strings.TrimSpace(aid)] {
+					var match int
+					if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE dedup_key=? AND card_iccid=?`, aid, card).Scan(&match); err != nil {
+						return err
+					}
+					if match != 1 {
+						return fmt.Errorf("reconcile: sms_part %s assembled_id link missing or owner mismatch", legID)
+					}
+				}
+			}
+			return rows.Err()
+		}
+		if err := checkPartProv("sms_parts", "t.id = CAST(mp.target_id AS INTEGER)"); err != nil {
+			return nil, nil, "", 0, err
+		}
+		if err := checkPartProv("migration_conflict_sms_parts", "t.archive_id = CAST(mp.target_id AS INTEGER)"); err != nil {
+			return nil, nil, "", 0, err
+		}
+	}
+
+	// Step 3g: verify SIP extension credentials and bindings inside the tx without logging secrets.
+	lineByID := make(map[string]v1Line, len(lines))
+	for _, l := range lines {
+		lineByID[l.ID] = l
+	}
+	extRows, err := tx.QueryContext(ctx, `SELECT mp.legacy_row_id, e.username, e.password, e.bind_type, e.reader_id, e.card_iccid, e.enabled, e.legacy_line_id
+		FROM migration_provenance mp
+		JOIN sip_extensions e ON e.id = mp.target_id
+		WHERE mp.entity_type='sip_ext'`)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+	badExtCreds := 0
+	extSeen := 0
+	for extRows.Next() {
+		var legID, user, pass, bindType, rdrID, card, legLine string
+		var en int
+		if err := extRows.Scan(&legID, &user, &pass, &bindType, &rdrID, &card, &en, &legLine); err != nil {
+			_ = extRows.Close()
+			return nil, nil, "", 0, err
+		}
+		extSeen++
+		orig, ok := lineByID[legID]
+		wantCard := plan.lineCard[legID]
+		wantEn := boolInt(!strings.HasPrefix(wantCard, "unassigned:"))
+		if !ok || user != orig.SIPUsername || pass != orig.SIPPassword || bindType != "card" || rdrID != "" || card != wantCard || en != wantEn || legLine != legID {
+			badExtCreds++
+		}
+	}
+	_ = extRows.Close()
+	if badExtCreds != 0 || extSeen != len(lines) {
+		return nil, nil, "", 0, fmt.Errorf("reconcile: sip_extensions credential/binding mismatch (bad=%d seen=%d want=%d)", badExtCreds, extSeen, len(lines))
+	}
+
+	// Step 3h: verify sim_cards policy fields match migration plan without logging PIN values.
+	cRows, err := tx.QueryContext(ctx, `SELECT iccid, auto_start, needs_review, archived_unassigned, pin, proxy_mode, proxy_id, epdg_override, apn_override, epdg_skip_cert_verify, carrier_overrides_yaml, imei, user_agent FROM sim_cards`)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+	seenCards := 0
+	for cRows.Next() {
+		var got expectedSimCard
+		if err := cRows.Scan(&got.iccid, &got.autoStart, &got.needsReview, &got.archivedUnassigned, &got.pin, &got.proxyMode, &got.proxyID, &got.epdgOverride, &got.apnOverride, &got.epdgSkipCertVerify, &got.carrierOverridesYAML, &got.imei, &got.userAgent); err != nil {
+			_ = cRows.Close()
+			return nil, nil, "", 0, err
+		}
+		want, ok := expectedCards[got.iccid]
+		if !ok {
+			_ = cRows.Close()
+			return nil, nil, "", 0, fmt.Errorf("reconcile: unexpected sim_cards row %s", got.iccid)
+		}
+		var diffs []string
+		if got.autoStart != want.autoStart {
+			diffs = append(diffs, "auto_start")
+		}
+		if got.needsReview != want.needsReview {
+			diffs = append(diffs, "needs_review")
+		}
+		if got.archivedUnassigned != want.archivedUnassigned {
+			diffs = append(diffs, "archived_unassigned")
+		}
+		if got.pin != want.pin {
+			diffs = append(diffs, "pin")
+		}
+		if got.proxyMode != want.proxyMode {
+			diffs = append(diffs, "proxy_mode")
+		}
+		if got.proxyID != want.proxyID {
+			diffs = append(diffs, "proxy_id")
+		}
+		if got.epdgOverride != want.epdgOverride {
+			diffs = append(diffs, "epdg_override")
+		}
+		if got.apnOverride != want.apnOverride {
+			diffs = append(diffs, "apn_override")
+		}
+		if got.epdgSkipCertVerify != want.epdgSkipCertVerify {
+			diffs = append(diffs, "epdg_skip_cert_verify")
+		}
+		if got.carrierOverridesYAML != want.carrierOverridesYAML {
+			diffs = append(diffs, "carrier_overrides_yaml")
+		}
+		if got.imei != want.imei {
+			diffs = append(diffs, "imei")
+		}
+		if got.userAgent != want.userAgent {
+			diffs = append(diffs, "user_agent")
+		}
+		if len(diffs) > 0 {
+			_ = cRows.Close()
+			return nil, nil, "", 0, fmt.Errorf("reconcile: sim_cards %s policy mismatch on fields %v", got.iccid, diffs)
+		}
+		seenCards++
+	}
+	_ = cRows.Close()
+	if seenCards != len(expectedCards) {
+		return nil, nil, "", 0, fmt.Errorf("reconcile: sim_cards count mismatch got=%d want=%d", seenCards, len(expectedCards))
 	}
 
 	// Verify all idx_v2_* indexes point strictly to new v2 tables (never legacy_*_v1).
@@ -1586,32 +2262,56 @@ func reconcileMigrationTx(ctx context.Context, tx *sql.Tx, hasSMSParts bool, exp
 }
 
 type DeltaExport struct {
-	Since        time.Time        `json:"since"`
-	ExportedAt   time.Time        `json:"exported_at"`
-	NewMessages  []map[string]any `json:"new_messages"`
-	NewCalls     []map[string]any `json:"new_calls"`
-	UpdatedCards []map[string]any `json:"updated_cards"`
-	Caveat       string           `json:"caveat"`
+	Since               time.Time        `json:"since"`
+	ExportedAt          time.Time        `json:"exported_at"`
+	RestorePoint        string           `json:"restore_point,omitempty"`
+	Scope               string           `json:"scope"`
+	NewMessages         []map[string]any `json:"new_messages"`
+	NewCalls            []map[string]any `json:"new_calls"`
+	UpdatedCards        []map[string]any `json:"updated_cards"`
+	OpenSMSParts        []map[string]any `json:"open_sms_parts"`
+	UpdatedExtensions   []map[string]any `json:"updated_extensions"`
+	UpdatedCountryExits []map[string]any `json:"updated_country_exits"`
+	Caveat              string           `json:"caveat"`
 }
 
-// ExportDeltaSince reads post-upgrade messages, calls, and card updates strictly
-// read-only (redacting PINs) so operators preserve post-upgrade data before rollback.
+// ExportDeltaSince reads post-upgrade records strictly read-only inside one
+// read transaction using inclusive >= sinceMs boundaries (redacting PINs and
+// SIP passwords). Keep the full pre-rollback v2 snapshot for complete recovery.
 func ExportDeltaSince(ctx context.Context, v2DBPath string, since time.Time) (DeltaExport, error) {
 	db, err := openReadOnlySQLite(ctx, v2DBPath)
 	if err != nil {
 		return DeltaExport{}, err
 	}
 	defer func() { _ = db.Close() }()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return DeltaExport{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	tbls, err := tableSet(ctx, tx)
+	if err != nil {
+		return DeltaExport{}, err
+	}
 	sinceMs := since.UTC().UnixMilli()
 	out := DeltaExport{
-		Since:        since.UTC(),
-		ExportedAt:   time.Now().UTC(),
-		NewMessages:  []map[string]any{},
-		NewCalls:     []map[string]any{},
-		UpdatedCards: []map[string]any{},
-		Caveat:       "Database backup rollback only restores DB state at backup time; it cannot undo physical eUICC profile changes (enable/disable/delete/download).",
+		Since:               since.UTC(),
+		ExportedAt:          time.Now().UTC(),
+		Scope:               "inclusive_timestamp_delta_since_upgrade (retain pre-rollback-v2.db for full point-in-time recovery)",
+		NewMessages:         []map[string]any{},
+		NewCalls:            []map[string]any{},
+		UpdatedCards:        []map[string]any{},
+		OpenSMSParts:        []map[string]any{},
+		UpdatedExtensions:   []map[string]any{},
+		UpdatedCountryExits: []map[string]any{},
+		Caveat:              "Database backup rollback only restores DB state at backup time; it cannot undo physical eUICC profile changes (enable/disable/delete/download).",
 	}
-	mRows, err := db.QueryContext(ctx, `SELECT id, card_iccid, direction, peer, body, status, read, incomplete, created_at FROM messages WHERE created_at > ? ORDER BY created_at`, sinceMs)
+	if tbls["schema_meta"] {
+		_ = tx.QueryRowContext(ctx, `SELECT value FROM schema_meta WHERE key='migrated_at'`).Scan(&out.RestorePoint)
+	}
+
+	mRows, err := tx.QueryContext(ctx, `SELECT id, card_iccid, direction, peer, body, status, read, incomplete, created_at FROM messages WHERE created_at >= ? ORDER BY created_at, id`, sinceMs)
 	if err != nil {
 		return DeltaExport{}, err
 	}
@@ -1630,26 +2330,38 @@ func ExportDeltaSince(ctx context.Context, v2DBPath string, since time.Time) (De
 	}
 	_ = mRows.Close()
 
-	cRows, err := db.QueryContext(ctx, `SELECT id, card_iccid, call_id, direction, peer, state, codec, reason, started_at, duration_sec FROM calls WHERE started_at > ? ORDER BY started_at`, sinceMs)
+	cRows, err := tx.QueryContext(ctx, `SELECT id, card_iccid, call_id, direction, peer, state, codec, reason, started_at, answered_at, ended_at, duration_sec FROM calls WHERE started_at >= ? OR (ended_at IS NOT NULL AND ended_at >= ?) ORDER BY started_at, id`, sinceMs, sinceMs)
 	if err != nil {
 		return DeltaExport{}, err
 	}
 	for cRows.Next() {
 		var id, iccid, cid, dir, peer, state, codec, reason string
 		var ms int64
+		var ans, end sql.NullInt64
 		var dur int
-		if err := cRows.Scan(&id, &iccid, &cid, &dir, &peer, &state, &codec, &reason, &ms, &dur); err != nil {
+		if err := cRows.Scan(&id, &iccid, &cid, &dir, &peer, &state, &codec, &reason, &ms, &ans, &end, &dur); err != nil {
 			_ = cRows.Close()
 			return DeltaExport{}, err
 		}
+		var ansVal, endVal any
+		if ans.Valid {
+			ansVal = time.UnixMilli(ans.Int64).UTC().Format(time.RFC3339Nano)
+		}
+		if end.Valid {
+			endVal = time.UnixMilli(end.Int64).UTC().Format(time.RFC3339Nano)
+		}
 		out.NewCalls = append(out.NewCalls, map[string]any{
 			"id": id, "card_iccid": iccid, "call_id": cid, "direction": dir, "peer": peer,
-			"state": state, "codec": codec, "reason": reason, "started_at": time.UnixMilli(ms).UTC().Format(time.RFC3339Nano), "duration_sec": dur,
+			"state": state, "codec": codec, "reason": reason,
+			"started_at":   time.UnixMilli(ms).UTC().Format(time.RFC3339Nano),
+			"answered_at":  ansVal,
+			"ended_at":     endVal,
+			"duration_sec": dur,
 		})
 	}
 	_ = cRows.Close()
 
-	cardRows, err := db.QueryContext(ctx, `SELECT iccid, name, proxy_mode, proxy_id, auto_start, policy_version, needs_review, updated_at FROM sim_cards WHERE updated_at > ? ORDER BY updated_at`, sinceMs)
+	cardRows, err := tx.QueryContext(ctx, `SELECT iccid, name, proxy_mode, proxy_id, auto_start, policy_version, needs_review, updated_at FROM sim_cards WHERE updated_at >= ? ORDER BY updated_at, iccid`, sinceMs)
 	if err != nil {
 		return DeltaExport{}, err
 	}
@@ -1668,6 +2380,71 @@ func ExportDeltaSince(ctx context.Context, v2DBPath string, since time.Time) (De
 		})
 	}
 	_ = cardRows.Close()
+
+	if tbls["sms_parts"] {
+		pRows, err := tx.QueryContext(ctx, `SELECT id, card_iccid, sim, message_id, sender, ref_bits, ref, total, seq, content, received_at FROM sms_parts WHERE assembled_id='' ORDER BY id`)
+		if err != nil {
+			return DeltaExport{}, err
+		}
+		for pRows.Next() {
+			var id, ms int64
+			var refBits, refNum, total, seq int
+			var iccid, sim, mid, sender, content string
+			if err := pRows.Scan(&id, &iccid, &sim, &mid, &sender, &refBits, &refNum, &total, &seq, &content, &ms); err != nil {
+				_ = pRows.Close()
+				return DeltaExport{}, err
+			}
+			out.OpenSMSParts = append(out.OpenSMSParts, map[string]any{
+				"id": id, "card_iccid": iccid, "sim": sim, "message_id": mid,
+				"sender": sender, "ref_bits": refBits, "ref": refNum, "total": total, "seq": seq,
+				"content": content, "received_at": time.UnixMilli(ms).UTC().Format(time.RFC3339Nano),
+			})
+		}
+		_ = pRows.Close()
+	}
+
+	if tbls["sip_extensions"] {
+		eRows, err := tx.QueryContext(ctx, `SELECT id, username, password, bind_type, reader_id, card_iccid, priority, enabled, updated_at FROM sip_extensions WHERE updated_at >= ? ORDER BY updated_at, id`, sinceMs)
+		if err != nil {
+			return DeltaExport{}, err
+		}
+		for eRows.Next() {
+			var id, user, pass, bindType, rdrID, card string
+			var prio, en int
+			var ms int64
+			if err := eRows.Scan(&id, &user, &pass, &bindType, &rdrID, &card, &prio, &en, &ms); err != nil {
+				_ = eRows.Close()
+				return DeltaExport{}, err
+			}
+			out.UpdatedExtensions = append(out.UpdatedExtensions, map[string]any{
+				"id": id, "username": user, "has_password": pass != "",
+				"bind_type": bindType, "reader_id": rdrID, "card_iccid": card,
+				"priority": prio, "enabled": en != 0,
+				"updated_at": time.UnixMilli(ms).UTC().Format(time.RFC3339Nano),
+			})
+		}
+		_ = eRows.Close()
+	}
+
+	if tbls["country_exits"] {
+		ceRows, err := tx.QueryContext(ctx, `SELECT country_code, proxy_id, updated_at FROM country_exits WHERE updated_at >= ? ORDER BY updated_at, country_code`, sinceMs)
+		if err != nil {
+			return DeltaExport{}, err
+		}
+		for ceRows.Next() {
+			var cc, pid string
+			var ms int64
+			if err := ceRows.Scan(&cc, &pid, &ms); err != nil {
+				_ = ceRows.Close()
+				return DeltaExport{}, err
+			}
+			out.UpdatedCountryExits = append(out.UpdatedCountryExits, map[string]any{
+				"country_code": cc, "proxy_id": pid,
+				"updated_at": time.UnixMilli(ms).UTC().Format(time.RFC3339Nano),
+			})
+		}
+		_ = ceRows.Close()
+	}
 	return out, nil
 }
 
@@ -1679,37 +2456,125 @@ type RollbackDrillResult struct {
 	Delta               DeltaExport `json:"delta"`
 }
 
-// RollbackDrill captures a 0600 pre-rollback snapshot of the v2 database,
-// exports incremental post-upgrade data, and verifies the v1 backup read-only
-// without overwriting any live database file.
+func writeFile0600Exclusive(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	return f.Close()
+}
+
+// RollbackDrill verifies backup provenance (schema_meta backup_sha256,
+// migrated_from, DB kind, integrity_check) strictly read-only, then captures an
+// isolated 0600 pre-rollback v2 snapshot and inclusive post-upgrade delta JSON.
 func RollbackDrill(ctx context.Context, v2DBPath, backupPath, outDir string, upgradeTime time.Time) (RollbackDrillResult, error) {
+	if strings.TrimSpace(outDir) == "" {
+		return RollbackDrillResult{}, errors.New("store: rollback output directory is required")
+	}
+	v2Abs, err := filepath.Abs(v2DBPath)
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	backupAbs, err := filepath.Abs(backupPath)
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	if sameDir(outDir, filepath.Dir(v2Abs)) || sameDir(outDir, filepath.Dir(backupAbs)) {
+		return RollbackDrillResult{}, errors.New("store: rollback output directory must be distinct from v2 and backup directories")
+	}
+	v2Info, err := os.Stat(v2Abs)
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	bInfo, err := os.Stat(backupAbs)
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	if os.SameFile(v2Info, bInfo) {
+		return RollbackDrillResult{}, errors.New("store: backup path cannot be the v2 database itself")
+	}
+
+	v2Insp, err := InspectDatabaseReadOnly(ctx, v2Abs)
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	if v2Insp.Kind != DBKindV2 {
+		return RollbackDrillResult{}, fmt.Errorf("store: rollback source %s is %s, expected v2", v2Abs, v2Insp.Kind)
+	}
+	v2RO, err := openReadOnlySQLite(ctx, v2Abs)
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	var expectedSHA, migratedFrom string
+	_ = v2RO.QueryRowContext(ctx, `SELECT value FROM schema_meta WHERE key='backup_sha256'`).Scan(&expectedSHA)
+	_ = v2RO.QueryRowContext(ctx, `SELECT value FROM schema_meta WHERE key='migrated_from'`).Scan(&migratedFrom)
+	_ = v2RO.Close()
+	if strings.TrimSpace(expectedSHA) == "" {
+		return RollbackDrillResult{}, errors.New("store: v2 schema_meta missing backup_sha256 provenance")
+	}
+
+	bInsp, err := InspectDatabaseReadOnly(ctx, backupAbs)
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	if bInsp.Kind != DBKindV1Full && bInsp.Kind != DBKindV1Early {
+		return RollbackDrillResult{}, fmt.Errorf("store: invalid backup database kind %s", bInsp.Kind)
+	}
+	if migratedFrom != "" && string(bInsp.Kind) != migratedFrom {
+		return RollbackDrillResult{}, fmt.Errorf("store: backup kind %s does not match migrated_from %s", bInsp.Kind, migratedFrom)
+	}
+	actualSHA, err := fileSHA256(backupAbs)
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	if !strings.EqualFold(actualSHA, expectedSHA) {
+		return RollbackDrillResult{}, fmt.Errorf("store: backup sha256 mismatch (backup does not belong to this migration)")
+	}
+	bDB, err := openReadOnlySQLite(ctx, backupAbs)
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	var integ string
+	iErr := bDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integ)
+	_ = bDB.Close()
+	if iErr != nil {
+		return RollbackDrillResult{}, fmt.Errorf("store: backup integrity_check failed: %w", iErr)
+	}
+	if integ != "ok" {
+		return RollbackDrillResult{}, fmt.Errorf("store: backup integrity_check=%q", integ)
+	}
+
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
 		return RollbackDrillResult{}, err
 	}
-	snapPath := filepath.Join(outDir, "pre-rollback-v2.db")
-	if err := CopyConsistentSnapshot(v2DBPath, snapPath); err != nil {
+	runDir, err := os.MkdirTemp(outDir, "rollback-*")
+	if err != nil {
+		return RollbackDrillResult{}, err
+	}
+	if err := os.Chmod(runDir, 0o700); err != nil {
+		return RollbackDrillResult{}, err
+	}
+	snapPath := filepath.Join(runDir, "pre-rollback-v2.db")
+	if err := CopyConsistentSnapshot(v2Abs, snapPath); err != nil {
 		return RollbackDrillResult{}, err
 	}
 	delta, err := ExportDeltaSince(ctx, snapPath, upgradeTime)
 	if err != nil {
 		return RollbackDrillResult{}, err
 	}
-	deltaPath := filepath.Join(outDir, "post-upgrade-delta.json")
+	deltaPath := filepath.Join(runDir, "post-upgrade-delta.json")
 	rawDelta, _ := json.MarshalIndent(delta, "", "  ")
-	if err := os.WriteFile(deltaPath, rawDelta, 0o600); err != nil {
-		return RollbackDrillResult{}, err
-	}
-	bInsp, err := InspectDatabaseReadOnly(ctx, backupPath)
-	if err != nil {
-		return RollbackDrillResult{}, err
-	}
-	bDB, err := openReadOnlySQLite(ctx, backupPath)
-	if err != nil {
-		return RollbackDrillResult{}, err
-	}
-	defer func() { _ = bDB.Close() }()
-	var integ string
-	if err := bDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integ); err != nil {
+	if err := writeFile0600Exclusive(deltaPath, rawDelta); err != nil {
 		return RollbackDrillResult{}, err
 	}
 	return RollbackDrillResult{

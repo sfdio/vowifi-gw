@@ -114,9 +114,11 @@ func Open(path string) (*Store, error) {
 				return nil, fmt.Errorf("store: inspect %s: %w", path, iErr)
 			}
 			switch insp.Kind {
+			case DBKindEmpty, DBKindV1Early, DBKindV1Full:
+				// Allowed schema kinds for v1 Store.
 			case DBKindLegacyVowifid, DBKindMixedLegacy:
 				return nil, fmt.Errorf("%w: refused to open %s (%s)", ErrLegacyVowifidDB, path, insp.Message)
-			case DBKindV2, DBKindUnsupportedVersion:
+			default:
 				return nil, fmt.Errorf("%w: database %s is %s (%s)", ErrUnsupportedSchemaVersion, path, insp.Kind, insp.Message)
 			}
 		}

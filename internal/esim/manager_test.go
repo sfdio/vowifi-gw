@@ -462,3 +462,118 @@ func jsonInt(v int) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+type slotOpenRecorder struct {
+	opens chan string
+}
+
+func (b *slotOpenRecorder) Available() bool { return true }
+func (b *slotOpenRecorder) ListReaders(context.Context) ([]pcsc.RawReader, error) {
+	return []pcsc.RawReader{
+		{USBPath: "1-9", Name: "Mock 00 00", CardPresent: true},
+		{USBPath: "1-12", Name: "Other 00 00", CardPresent: true},
+	}, nil
+}
+func (b *slotOpenRecorder) Open(_ context.Context, name string) (pcsc.Card, error) {
+	b.opens <- name
+	return nil, pcsc.ErrNoCard
+}
+
+func TestLPACSameSlotMutexBlocksSameReaderAllowsOther(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "lpac")
+	script := `#!/bin/sh
+case "$1 $2" in
+ "version ") echo '{"type":"lpa","payload":{"code":0,"data":"2.3.0"}}' ;;
+ "driver apdu") echo '{"type":"lpa","payload":{"code":0,"data":[{"name":"Mock 00 00","env":"0"}]}}' ;;
+ "chip info")
+     touch "$LPACTMP/entered"
+     while [ ! -f "$LPACTMP/release" ]; do sleep .01; done
+     echo '{"type":"lpa","payload":{"code":0,"data":{"eidValue":"89049032000000000000000000000001"}}}' ;;
+ *) exit 1 ;;
+esac
+`
+	t.Setenv("LPACTMP", dir)
+	if err := os.WriteFile(f, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b := &slotOpenRecorder{opens: make(chan string, 2)}
+	svc := pcsc.NewWithBackend(b)
+	m := NewManager(svc, nil, nil, f, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := m.runLPAC(ctx, Target{ReaderPort: "1-9"}, "", true, 5*time.Second, "chip", "info")
+		done <- err
+	}()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "entered")); err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("mock lpac did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	readsDone := make(chan struct{}, 2)
+	for _, port := range []string{"1-12", "1-9"} {
+		go func() {
+			_, _ = svc.ReadICCID(ctx, pcsc.Selector{USBPath: port})
+			readsDone <- struct{}{}
+		}()
+	}
+	seen := map[string]bool{}
+	timer := time.NewTimer(300 * time.Millisecond)
+	defer timer.Stop()
+wait:
+	for len(seen) < 2 {
+		select {
+		case n := <-b.opens:
+			seen[n] = true
+		case <-timer.C:
+			break wait
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		<-readsDone
+	}
+	if seen["Mock 00 00"] || !seen["Other 00 00"] {
+		t.Fatalf("expected only other slot to enter Open during lpac; seen=%v", seen)
+	}
+}
+
+func TestResolveLPACReaderIFIDRejectsAmbiguousOrMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		list string
+	}{
+		{"missing", `[]`},
+		{"duplicate", `[{"name":"Mock 00 00","env":"0"},{"name":"Mock 00 00","env":"1"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := filepath.Join(t.TempDir(), "lpac")
+			script := `#!/bin/sh
+case "$1 $2" in
+ "version ") echo '{"type":"lpa","payload":{"code":0,"data":"2.3.0"}}' ;;
+ "driver apdu") echo '{"type":"lpa","payload":{"code":0,"data":` + tc.list + `}}' ;;
+ *) exit 1 ;;
+esac
+`
+			if err := os.WriteFile(f, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			svc := pcsc.NewWithBackend(&fakePCSCBackend{readers: []pcsc.RawReader{{USBPath: "1-9", Name: "Mock 00 00", CardPresent: true}}})
+			m := NewManager(svc, nil, nil, f, nil)
+			if _, err := m.resolveLPACReaderIFID(context.Background(), pcsc.ReaderInfo{Name: "Mock 00 00", Index: 0}); err == nil {
+				t.Fatalf("expected explicit error for %s driver apdu list", tc.name)
+			}
+		})
+	}
+}

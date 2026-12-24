@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 type fakeCard struct {
@@ -307,7 +308,7 @@ func TestStrictMatchingMultiSlotAndEmptySelector(t *testing.T) {
 		{Name: "AK9563 00 00", Index: 0, USBPath: "1-9", CardPresent: true},
 		{Name: "AK9563 00 00", Index: 1, USBPath: "1-12", CardPresent: true},
 		{Name: "DualSlot 00 00", Index: 2, USBPath: "1-13", CardPresent: true},
-		{Name: "DualSlot 01 00", Index: 3, USBPath: "1-13", CardPresent: true},
+		{Name: "DualSlot 00 01", Index: 3, USBPath: "1-13", CardPresent: true},
 	}
 	// Empty selector rejected
 	if _, err := MatchReaderStrict(readers, Selector{}); !errors.Is(err, ErrInvalidSelector) {
@@ -379,5 +380,115 @@ func TestQuickCardSwapDiffDetection(t *testing.T) {
 	swappedATR := []RawReader{{Name: "AK9563 00 00", USBPath: "1-9", CardPresent: true, EventCounter: 2, ATR: []byte{0x3B, 0x00}}}
 	if evs := DiffReaderSnapshots(prev, swappedATR); len(evs) != 1 || evs[0].Type != WatchCardSwapped {
 		t.Fatalf("expected WatchCardSwapped on ATR change, got %+v", evs)
+	}
+	// uint16 wraparound (65534 -> 0) must emit WatchCardSwapped.
+	wrapPrev := RawReader{Name: "Mock 00 00", USBPath: "1-9", CardPresent: true, EventCounter: 65534, ATR: []byte{0x3B}}
+	wrapCur := wrapPrev
+	wrapCur.EventCounter = 0
+	if evs := DiffReaderSnapshots([]RawReader{wrapPrev}, []RawReader{wrapCur}); len(evs) != 1 || evs[0].Type != WatchCardSwapped {
+		t.Fatalf("expected WatchCardSwapped on counter wraparound 65534->0, got %+v", evs)
+	}
+	// Readers explicitly marked EventCounterUnsupported emit no counter-only swap.
+	unsupPrev := wrapPrev
+	unsupPrev.EventCounterUnsupported = true
+	unsupCur := wrapCur
+	unsupCur.EventCounterUnsupported = true
+	if evs := DiffReaderSnapshots([]RawReader{unsupPrev}, []RawReader{unsupCur}); len(evs) != 0 {
+		t.Fatalf("expected 0 events when counter unsupported, got %+v", evs)
+	}
+}
+
+func TestPCSCLiteSlotSuffixParsingAndInstanceRenameStability(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want int
+		ok   bool
+	}{
+		{"Dual 00 00", 0, true},
+		{"Dual 00 01", 1, true},
+		{"Dual 01 00", 0, true},
+		{"Dual 00 0A", 10, true},
+		{"NonStandard", 0, false},
+	} {
+		got, ok := ParseReaderSlotStrict(tc.name)
+		if got != tc.want || ok != tc.ok || ParseReaderSlot(tc.name) != tc.want {
+			t.Fatalf("%q got (%d,%v), want (%d,%v)", tc.name, got, ok, tc.want, tc.ok)
+		}
+	}
+	old := []RawReader{{USBPath: "1-9", Name: "Same 00 00", CardPresent: true}}
+	cur := []RawReader{{USBPath: "1-9", Name: "Same 01 00", CardPresent: true}}
+	if evs := DiffReaderSnapshots(old, cur); len(evs) != 0 {
+		t.Fatalf("expected 0 events on instance index rename, got %+v", evs)
+	}
+	// Unparseable multi-slot names sharing one USBPath must be marked ambiguous.
+	colliding := normalizeReaders([]RawReader{
+		{USBPath: "1-9", Name: "CustomA"},
+		{USBPath: "1-9", Name: "CustomB"},
+	})
+	if !colliding[0].IdentityAmbiguous || !colliding[1].IdentityAmbiguous {
+		t.Fatalf("expected colliding reader keys marked ambiguous, got %+v", colliding)
+	}
+}
+
+type queuedMoveBackend struct {
+	signal chan struct{}
+	moved  chan struct{}
+	opened chan string
+}
+
+func (b *queuedMoveBackend) Available() bool { return true }
+func (b *queuedMoveBackend) ListReaders(context.Context) ([]RawReader, error) {
+	select {
+	case <-b.moved:
+		return []RawReader{{USBPath: "1-12", Name: "Mock 00 00", CardPresent: true}}, nil
+	default:
+		select {
+		case b.signal <- struct{}{}:
+		default:
+		}
+		return []RawReader{{USBPath: "1-9", Name: "Mock 00 00", CardPresent: true}}, nil
+	}
+}
+func (b *queuedMoveBackend) Open(_ context.Context, name string) (Card, error) {
+	b.opened <- name
+	return nil, errors.New("unexpected Open")
+}
+
+func TestQueuedOperationReverifiesTargetAfterLock(t *testing.T) {
+	b := &queuedMoveBackend{
+		signal: make(chan struct{}, 1),
+		moved:  make(chan struct{}),
+		opened: make(chan string, 1),
+	}
+	svc := NewWithBackend(b)
+	done := make(chan error, 1)
+	err := svc.WithReaderLock("usb:1-9#0", func() error {
+		go func() {
+			_, rErr := svc.ReadICCID(context.Background(), Selector{USBPath: "1-9"})
+			done <- rErr
+		}()
+		select {
+		case <-b.signal:
+		case <-time.After(2 * time.Second):
+			return errors.New("enumeration timeout")
+		}
+		close(b.moved)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rErr := <-done:
+		if !errors.Is(rErr, ErrReaderNotFound) {
+			t.Fatalf("expected ErrReaderNotFound after move, got %v", rErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("operation timeout")
+	}
+	select {
+	case name := <-b.opened:
+		t.Fatalf("Open(%q) called after device moved to 1-12", name)
+	default:
 	}
 }
