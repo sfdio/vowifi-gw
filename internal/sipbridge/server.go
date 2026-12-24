@@ -1289,8 +1289,12 @@ func (s *Server) cleanupCall(callID string) {
 	}
 	if bridge != nil {
 		bridge.Close()
-		rx, rxVoice, tx, txVoice, peer := bridge.DetailedStats()
-		s.emitLog("info", lineID, fmt.Sprintf("SIP RTP bridge closed (%s): rx=%d(voice=%d) tx=%d(voice=%d) peer=%s", direction, rx, rxVoice, tx, txVoice, peer))
+		st := bridge.ExtendedStats()
+		s.emitLog("info", lineID, fmt.Sprintf(
+			"SIP RTP bridge closed (%s): rx=%d(voice=%d,ul_drop=%d,first_rx=%dms) tx=%d(voice=%d,comfort=%d,underflow=%d,dl_drop=%d,first_dl=%dms,dl_max_gap=%dms) peer=%s",
+			direction, st.RxPackets, st.RxVoice, st.UlDrops, st.FirstRxMs,
+			st.TxPackets, st.TxVoice, st.TxComfort, st.TxUnderflows, st.DlDrops, st.FirstDlMs, st.DlMaxGapMs, st.Peer,
+		))
 	} else if rtpConn != nil {
 		_ = rtpConn.Close()
 		if s.pool != nil {

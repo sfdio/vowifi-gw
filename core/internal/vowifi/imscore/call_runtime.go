@@ -144,10 +144,33 @@ type callRuntime struct {
 	sessionTimer     *time.Timer
 	sessionTimerUnit time.Duration // test override; zero means time.Second.
 	requestedSE      int           // Session-Expires we offer in our INVITE.
+
+	// Downlink RTP diagnostics (guarded by c.mu, read-only telemetry).
+	mediaStartedAt  time.Time
+	rxFirstMs       int64
+	rxLost          uint64
+	rxLate          uint64
+	rxSSRCChanges   uint64
+	rxMaxGapMs      int64
+	rxFirst2sGaps   uint64
+	rxFirst2sMaxGap int64
+}
+
+func (c *callRuntime) resetDownlinkDiagLocked() {
+	c.mediaStartedAt = time.Time{}
+	c.rxFirstMs = -1
+	c.rxLost = 0
+	c.rxLate = 0
+	c.rxSSRCChanges = 0
+	c.rxMaxGapMs = 0
+	c.rxFirst2sGaps = 0
+	c.rxFirst2sMaxGap = 0
 }
 
 func newCallRuntime(service *Service) *callRuntime {
-	return &callRuntime{service: service, state: CallState{State: "idle", SignalingOK: true}, amrMode: 7}
+	rt := &callRuntime{service: service, state: CallState{State: "idle", SignalingOK: true}, amrMode: 7}
+	rt.resetDownlinkDiagLocked()
+	return rt
 }
 
 func (c *callRuntime) armIncomingDecisionTimer(req *sip.Request, toTag string) {
@@ -326,6 +349,7 @@ func (c *callRuntime) dial(ctx context.Context, peer string) error {
 	c.resetDialogExtrasLocked()
 	c.pracked = make(map[string]bool)
 	c.dtmfPayload, c.dtmfReady, c.dtmfSending = 101, false, false
+	c.resetDownlinkDiagLocked()
 	callID := c.state.CallID
 	c.cseq++
 	cseq := c.cseq
@@ -1042,6 +1066,7 @@ func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 	c.incomingAnswerSDP = nil
 	c.incomingAnswerPreparing = false
 	c.state = CallState{State: "incoming", Direction: "incoming", Peer: peer, CallID: callID, Codec: c.state.Codec, SignalingOK: true}
+	c.resetDownlinkDiagLocked()
 	c.recordIncomingDialogLocked(req, toTag)
 	c.pendingSession = sessionDecision
 	c.remoteDirection = sdpDirection(req.Body())
@@ -1401,6 +1426,13 @@ func (c *callRuntime) finish(state string, err error) {
 	prevRX := c.state.RTPReceived
 	prevDecErr := c.state.AudioDecodeErrors
 	prevTxErr := c.state.AudioTransportErrors
+	prevRxFirstMs := c.rxFirstMs
+	prevRxLost := c.rxLost
+	prevRxLate := c.rxLate
+	prevRxSSRCChanges := c.rxSSRCChanges
+	prevRxMaxGapMs := c.rxMaxGapMs
+	prevRxFirst2sGaps := c.rxFirst2sGaps
+	prevRxFirst2sMaxGap := c.rxFirst2sMaxGap
 	emitStats := prevCallID != "" && (prevState == "active" || prevState == "connecting" || prevState == "early" || prevState == "outgoing" || prevState == "incoming")
 	c.stopIncomingTimersLocked()
 	if c.cancel != nil {
@@ -1436,6 +1468,7 @@ func (c *callRuntime) finish(state string, err error) {
 	c.remoteTarget, c.routeSet, c.pracked = "", nil, nil
 	c.dtmfPayload, c.dtmfReady, c.dtmfSending = 101, false, false
 	c.resetDialogExtrasLocked()
+	c.resetDownlinkDiagLocked()
 	c.state.State = state
 	c.state.MediaReady = false
 	c.state.EarlyMedia = false
@@ -1445,18 +1478,25 @@ func (c *callRuntime) finish(state string, err error) {
 	c.mu.Unlock()
 	if emitStats {
 		c.emitCallSignaling("call_media_stats", map[string]string{
-			"call_id":       prevCallID,
-			"direction":     prevDir,
-			"state":         prevState,
-			"codec":         prevCodec,
-			"pt":            strconv.Itoa(int(prevPT)),
-			"amr_oa":        strconv.FormatBool(prevOA),
-			"amr_mode":      strconv.Itoa(prevMode),
-			"remote_rtp":    prevRemote,
-			"rtp_tx":        strconv.FormatUint(prevTX, 10),
-			"rtp_rx":        strconv.FormatUint(prevRX, 10),
-			"decode_err":    strconv.FormatUint(prevDecErr, 10),
-			"transport_err": strconv.FormatUint(prevTxErr, 10),
+			"call_id":               prevCallID,
+			"direction":             prevDir,
+			"state":                 prevState,
+			"codec":                 prevCodec,
+			"pt":                    strconv.Itoa(int(prevPT)),
+			"amr_oa":                strconv.FormatBool(prevOA),
+			"amr_mode":              strconv.Itoa(prevMode),
+			"remote_rtp":            prevRemote,
+			"rtp_tx":                strconv.FormatUint(prevTX, 10),
+			"rtp_rx":                strconv.FormatUint(prevRX, 10),
+			"decode_err":            strconv.FormatUint(prevDecErr, 10),
+			"transport_err":         strconv.FormatUint(prevTxErr, 10),
+			"rx_first_ms":           strconv.FormatInt(prevRxFirstMs, 10),
+			"rx_lost":               strconv.FormatUint(prevRxLost, 10),
+			"rx_late":               strconv.FormatUint(prevRxLate, 10),
+			"rx_ssrc_changes":       strconv.FormatUint(prevRxSSRCChanges, 10),
+			"rx_max_gap_ms":         strconv.FormatInt(prevRxMaxGapMs, 10),
+			"rx_first2s_gaps":       strconv.FormatUint(prevRxFirst2sGaps, 10),
+			"rx_first2s_max_gap_ms": strconv.FormatInt(prevRxFirst2sMaxGap, 10),
 		})
 	}
 	if amr != nil {
@@ -2394,6 +2434,10 @@ func (c *callRuntime) startMedia() {
 		c.rtpSeq = binary.BigEndian.Uint16(seed[:2])
 		c.rtpTimestamp = binary.BigEndian.Uint32(seed[2:6])
 		c.ssrc = binary.BigEndian.Uint32(seed[6:10])
+		c.mu.Lock()
+		c.mediaStartedAt = time.Now()
+		c.rxFirstMs = -1
+		c.mu.Unlock()
 		go c.runAudioUplink(audio, media, remote)
 		go c.runRTPDownlink(media, audio)
 	})
@@ -2633,6 +2677,9 @@ func (c *callRuntime) runRTPDownlink(media net.PacketConn, audio *net.UDPConn) {
 	var lastSequence uint16
 	var haveSequence bool
 	var currentSSRC uint32
+	var seenSSRC bool
+	var firstPktAt time.Time
+	var lastPktAt time.Time
 	var lastPCM []byte
 	for {
 		n, _, err := media.ReadFrom(buf)
@@ -2649,10 +2696,22 @@ func (c *callRuntime) runRTPDownlink(media net.PacketConn, audio *net.UDPConn) {
 		if decoded.payloadType != expectedPT {
 			continue
 		}
-		c.mu.Lock()
-		c.state.RTPReceived++
-		c.mu.Unlock()
+		now := time.Now()
+		isFirst := firstPktAt.IsZero()
+		var gapMs int64
+		if isFirst {
+			firstPktAt = now
+		} else {
+			gapMs = now.Sub(lastPktAt).Milliseconds()
+		}
+		lastPktAt = now
+		inFirst2s := now.Sub(firstPktAt) <= 2*time.Second
+		ssrcChanged := false
 		if !haveSequence || decoded.ssrc != currentSSRC {
+			if seenSSRC && decoded.ssrc != currentSSRC {
+				ssrcChanged = true
+			}
+			seenSSRC = true
 			// A media gateway handover can legitimately replace the SSRC and
 			// restart sequence numbering. Treat it as a new stream, not as a
 			// flood of stale/out-of-order packets.
@@ -2661,18 +2720,51 @@ func (c *callRuntime) runRTPDownlink(media net.PacketConn, audio *net.UDPConn) {
 			lastPCM = lastPCM[:0]
 		}
 		missing := 0
+		late := false
+		var lost uint64
 		if haveSequence {
 			delta := int16(decoded.sequence - lastSequence)
 			if delta <= 0 {
 				// Late and duplicated packets are more harmful than a concealed
 				// frame: decoding them would replay stale speech as a loud click.
-				continue
-			}
-			if delta > 1 {
+				late = true
+			} else if delta > 1 {
 				// Bound latency while still giving the local playback buffer a
 				// smooth decay for ordinary and burst packet loss.
+				lost = uint64(delta - 1)
 				missing = min(int(delta)-1, 3)
 			}
+		}
+		c.mu.Lock()
+		c.state.RTPReceived++
+		if isFirst && !c.mediaStartedAt.IsZero() {
+			c.rxFirstMs = now.Sub(c.mediaStartedAt).Milliseconds()
+		}
+		if !isFirst {
+			if gapMs > c.rxMaxGapMs {
+				c.rxMaxGapMs = gapMs
+			}
+			if inFirst2s {
+				if gapMs > c.rxFirst2sMaxGap {
+					c.rxFirst2sMaxGap = gapMs
+				}
+				if gapMs > 45 {
+					c.rxFirst2sGaps++
+				}
+			}
+		}
+		if ssrcChanged {
+			c.rxSSRCChanges++
+		}
+		if late {
+			c.rxLate++
+		}
+		if lost > 0 {
+			c.rxLost += lost
+		}
+		c.mu.Unlock()
+		if late {
+			continue
 		}
 		lastSequence, haveSequence = decoded.sequence, true
 		c.mu.Lock()

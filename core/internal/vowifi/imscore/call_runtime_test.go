@@ -1994,6 +1994,13 @@ func TestCallMediaStatsEmittedOnFinish(t *testing.T) {
 	rt.payloadType = 97
 	rt.amrMode = 4
 	rt.amrOctetAligned = false
+	rt.rxFirstMs = 142
+	rt.rxLost = 2
+	rt.rxLate = 1
+	rt.rxSSRCChanges = 1
+	rt.rxMaxGapMs = 180
+	rt.rxFirst2sGaps = 3
+	rt.rxFirst2sMaxGap = 155
 	rt.mu.Unlock()
 
 	rt.finish("ended", nil)
@@ -2005,5 +2012,8 @@ func TestCallMediaStatsEmittedOnFinish(t *testing.T) {
 	}
 	if stats["call_id"] != "stats-call@example.test" || stats["codec"] != "AMR" || stats["rtp_tx"] != "120" || stats["rtp_rx"] != "95" || stats["decode_err"] != "3" || stats["amr_mode"] != "4" || stats["amr_oa"] != "false" {
 		t.Fatalf("unexpected call_media_stats: %+v", stats)
+	}
+	if stats["rx_first_ms"] != "142" || stats["rx_lost"] != "2" || stats["rx_late"] != "1" || stats["rx_ssrc_changes"] != "1" || stats["rx_max_gap_ms"] != "180" || stats["rx_first2s_gaps"] != "3" || stats["rx_first2s_max_gap_ms"] != "155" {
+		t.Fatalf("unexpected call_media_stats downlink diag: %+v", stats)
 	}
 }

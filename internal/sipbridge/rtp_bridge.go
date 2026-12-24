@@ -2,8 +2,10 @@ package sipbridge
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"net"
 	"sync"
 	"time"
@@ -56,15 +58,18 @@ func (p *PortPool) Release(port int) {
 }
 
 type jitterBuffer struct {
-	mu     sync.Mutex
-	frames [][]byte
-	max    int
-	target int
-	primed bool
+	mu            sync.Mutex
+	frames        [][]byte
+	max           int
+	target        int
+	maxPrimeWait  time.Duration
+	firstQueuedAt time.Time
+	primed        bool
+	drops         uint64
 }
 
-func newJitterBuffer(target, max int) *jitterBuffer {
-	return &jitterBuffer{target: target, max: max}
+func newJitterBuffer(target, max int, maxPrimeWait time.Duration) *jitterBuffer {
+	return &jitterBuffer{target: target, max: max, maxPrimeWait: maxPrimeWait}
 }
 
 func (j *jitterBuffer) push(frame []byte) {
@@ -72,6 +77,10 @@ func (j *jitterBuffer) push(frame []byte) {
 	defer j.mu.Unlock()
 	if len(j.frames) >= j.max {
 		j.frames = j.frames[1:]
+		j.drops++
+	}
+	if len(j.frames) == 0 {
+		j.firstQueuedAt = time.Now()
 	}
 	cp := make([]byte, len(frame))
 	copy(cp, frame)
@@ -84,21 +93,55 @@ func (j *jitterBuffer) push(frame []byte) {
 func (j *jitterBuffer) pop() ([]byte, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if !j.primed {
-		return nil, false
-	}
 	if len(j.frames) == 0 {
 		j.primed = false
+		j.firstQueuedAt = time.Time{}
 		return nil, false
+	}
+	if !j.primed {
+		if j.maxPrimeWait > 0 && !j.firstQueuedAt.IsZero() && time.Since(j.firstQueuedAt) >= j.maxPrimeWait {
+			j.primed = true
+		} else {
+			return nil, false
+		}
 	}
 	f := j.frames[0]
 	j.frames = j.frames[1:]
+	if len(j.frames) == 0 {
+		j.firstQueuedAt = time.Time{}
+	}
 	return f, true
 }
 
+func (j *jitterBuffer) dropCount() uint64 {
+	if j == nil {
+		return 0
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.drops
+}
+
+// BridgeStats summarizes bidirectional RTP bridge counters and timing telemetry.
+type BridgeStats struct {
+	RxPackets    uint64
+	RxVoice      uint64
+	TxPackets    uint64
+	TxVoice      uint64
+	TxComfort    uint64
+	TxUnderflows uint64
+	DlDrops      uint64
+	UlDrops      uint64
+	FirstRxMs    int64
+	FirstDlMs    int64
+	DlMaxGapMs   int64
+	Peer         string
+}
+
 // RTPBridge pumps bidirectional 20ms G.722 (16 kHz) / G.711 (8 kHz) RTP <->
-// s16le PCM frames with symmetric RTP peer learning, ring jitter buffering,
-// automatic 8 kHz <-> 16 kHz resampling, and RFC 4733 DTMF hooks.
+// s16le PCM frames with symmetric RTP peer learning, bidirectional jitter
+// buffering, comfort-silence warmup, PLC decay, automatic 8 kHz <-> 16 kHz
+// resampling, and RFC 4733 DTMF hooks.
 type RTPBridge struct {
 	conn      *net.UDPConn
 	localPort int
@@ -107,21 +150,29 @@ type RTPBridge struct {
 	dtmfPT    byte
 	onDTMF    func(digit string)
 	stream    PCMStream
-	g722Enc   *G722Encoder // owned exclusively by sendLoop
+	g722Enc   *G722Encoder // owned exclusively by dlSendLoop
 	g722Dec   *G722Decoder // owned exclusively by recvLoop
 
-	mu        sync.RWMutex
-	peer      *net.UDPAddr
-	ssrc      uint32
-	seq       uint16
-	ts        uint32
-	closed    bool
-	lastDTMF  uint32
-	hasDTMF   bool
-	rxPackets uint64
-	rxVoice   uint64
-	txPackets uint64
-	txVoice   uint64
+	mu           sync.RWMutex
+	peer         *net.UDPAddr
+	ssrc         uint32
+	seq          uint16
+	ts           uint32
+	closed       bool
+	lastDTMF     uint32
+	hasDTMF      bool
+	rxPackets    uint64
+	rxVoice      uint64
+	txPackets    uint64
+	txVoice      uint64
+	txComfort    uint64
+	txUnderflows uint64
+	startedAt    time.Time
+	firstRxMs    int64
+	firstDlMs    int64
+	dlMaxGapMs   int64
+	ulJB         *jitterBuffer
+	dlJB         *jitterBuffer
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -130,6 +181,8 @@ type RTPBridge struct {
 
 func NewRTPBridge(conn *net.UDPConn, localPort int, pool *PortPool, peer *net.UDPAddr, codecPT, dtmfPT byte, stream PCMStream, onDTMF func(string)) *RTPBridge {
 	ctx, cancel := context.WithCancel(context.Background())
+	var seed [6]byte
+	_, _ = rand.Read(seed[:])
 	return &RTPBridge{
 		conn:      conn,
 		localPort: localPort,
@@ -142,6 +195,10 @@ func NewRTPBridge(conn *net.UDPConn, localPort int, pool *PortPool, peer *net.UD
 		g722Dec:   NewG722Decoder(),
 		peer:      peer,
 		ssrc:      RandomSSRC(),
+		seq:       binary.BigEndian.Uint16(seed[:2]),
+		ts:        binary.BigEndian.Uint32(seed[2:6]),
+		firstRxMs: -1,
+		firstDlMs: -1,
 		ctx:       ctx,
 		cancel:    cancel,
 	}
@@ -159,11 +216,17 @@ func (b *RTPBridge) Start() {
 	if drainer, ok := b.stream.(interface{ DrainPCM() }); ok {
 		drainer.DrainPCM()
 	}
-	jb := newJitterBuffer(2, 8)
-	b.wg.Add(3)
-	go b.recvLoop(jb)
-	go b.playoutLoop(jb)
-	go b.sendLoop()
+	b.mu.Lock()
+	b.startedAt = time.Now()
+	b.ulJB = newJitterBuffer(3, 10, 60*time.Millisecond)
+	b.dlJB = newJitterBuffer(3, 10, 60*time.Millisecond)
+	ulJB, dlJB := b.ulJB, b.dlJB
+	b.mu.Unlock()
+	b.wg.Add(4)
+	go b.recvLoop(ulJB)
+	go b.playoutLoop(ulJB)
+	go b.dlRecvLoop(dlJB)
+	go b.dlSendLoop(dlJB)
 }
 
 func (b *RTPBridge) recvLoop(jb *jitterBuffer) {
@@ -188,6 +251,9 @@ func (b *RTPBridge) recvLoop(jb *jitterBuffer) {
 		// Symmetric RTP: learn the softphone's actual NAT/source endpoint.
 		b.mu.Lock()
 		b.rxPackets++
+		if b.firstRxMs < 0 && !b.startedAt.IsZero() {
+			b.firstRxMs = time.Since(b.startedAt).Milliseconds()
+		}
 		if addr != nil {
 			b.peer = addr
 		}
@@ -267,87 +333,192 @@ func (b *RTPBridge) playoutLoop(jb *jitterBuffer) {
 	}
 }
 
-func (b *RTPBridge) sendLoop() {
+func (b *RTPBridge) dlRecvLoop(dlJB *jitterBuffer) {
 	defer b.wg.Done()
-	var up resampler8to16
-	var down resampler16to8
-	var lastPeer string
-	var lastSend time.Time
+	var lastArr time.Time
 	for {
 		if b.ctx.Err() != nil {
 			return
 		}
 		if b.stream == nil {
-			time.Sleep(20 * time.Millisecond)
+			timer := time.NewTimer(20 * time.Millisecond)
+			select {
+			case <-b.ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			continue
 		}
 		pcm := b.stream.ReadPCM()
 		if len(pcm) != PCMBytesPerFrame && len(pcm) != PCMBytesPerFrameWB {
 			continue
 		}
+		now := time.Now()
+		var gapMs int64
+		if !lastArr.IsZero() {
+			gapMs = now.Sub(lastArr).Milliseconds()
+		}
+		lastArr = now
 		b.mu.Lock()
-		peer := b.peer
-		pt := b.codecPT
-		seq := b.seq
-		ts := b.ts
-		ssrc := b.ssrc
-		b.seq++
-		// Per RFC 3551, G.722, PCMA, and PCMU all advance RTP timestamp by 160 per 20 ms.
-		b.ts += SamplesPerFrame
+		if b.firstDlMs < 0 && !b.startedAt.IsZero() {
+			b.firstDlMs = time.Since(b.startedAt).Milliseconds()
+		}
+		if gapMs > b.dlMaxGapMs {
+			b.dlMaxGapMs = gapMs
+		}
 		b.mu.Unlock()
+		dlJB.push(pcm)
+	}
+}
 
-		if peer == nil {
-			continue
-		}
-		peerStr := peer.String()
-		marker := peerStr != lastPeer
-		if marker {
-			if pt == PayloadG722 {
-				b.g722Enc = NewG722Encoder()
+func (b *RTPBridge) dlSendLoop(dlJB *jitterBuffer) {
+	defer b.wg.Done()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	var up resampler8to16
+	var down resampler16to8
+	var lastPeer string
+	var lastPCM []byte
+	hadAudio := false
+	underflowDepth := 0
+	silence8k := make([]byte, PCMBytesPerFrame)
+	silence16k := make([]byte, PCMBytesPerFrameWB)
+	for {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-ticker.C:
+			if b.stream == nil {
+				continue
 			}
-			lastPeer = peerStr
-		}
-		if !lastSend.IsZero() {
-			if wait := 15*time.Millisecond - time.Since(lastSend); wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-b.ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
+			b.mu.RLock()
+			peer := b.peer
+			pt := b.codecPT
+			rxCount := b.rxPackets
+			txCount := b.txPackets
+			b.mu.RUnlock()
+			if peer == nil {
+				continue
+			}
+			pcm, ok := dlJB.pop()
+			isComfort := false
+			isUnderflow := false
+			if ok {
+				if underflowDepth > 0 {
+					fadeInPCM(pcm, len(pcm)/8)
+				}
+				hadAudio = true
+				underflowDepth = 0
+				lastPCM = append(lastPCM[:0], pcm...)
+			} else {
+				// Avoid sending comfort silence to an unverified initial_peer
+				// before any softphone RTP or carrier audio has flowed.
+				if rxCount == 0 && txCount == 0 {
+					continue
+				}
+				isComfort = true
+				if hadAudio {
+					isUnderflow = true
+					underflowDepth++
+					if underflowDepth <= 3 && len(lastPCM) > 0 {
+						pcm = concealPCM(lastPCM, underflowDepth, len(lastPCM))
+					} else if pt == PayloadG722 {
+						pcm = silence16k
+					} else {
+						pcm = silence8k
+					}
+				} else if pt == PayloadG722 {
+					pcm = silence16k
+				} else {
+					pcm = silence8k
 				}
 			}
-		}
-		voice := pcmHasVoice(pcm)
-		var encoded []byte
-		if pt == PayloadG722 {
-			if len(pcm) == PCMBytesPerFrame {
-				pcm = up.process(pcm)
-			}
-			encoded = b.g722Enc.Encode(pcm)
-		} else {
-			if len(pcm) == PCMBytesPerFrameWB {
-				pcm = down.process(pcm)
-			}
-			encoded = EncodePCMFrame(pcm, pt)
-		}
-		raw := EncodeRTP(RTPPacket{
-			Marker:      marker,
-			PayloadType: pt,
-			Sequence:    seq,
-			Timestamp:   ts,
-			SSRC:        ssrc,
-			Payload:     encoded,
-		})
-		if _, err := b.conn.WriteToUDP(raw, peer); err == nil {
-			lastSend = time.Now()
 			b.mu.Lock()
-			b.txPackets++
-			if voice {
-				b.txVoice++
-			}
+			seq := b.seq
+			ts := b.ts
+			ssrc := b.ssrc
+			b.seq++
+			// Per RFC 3551, G.722, PCMA, and PCMU all advance RTP timestamp by 160 per 20 ms.
+			b.ts += SamplesPerFrame
 			b.mu.Unlock()
+
+			peerStr := peer.String()
+			marker := peerStr != lastPeer
+			if marker {
+				if pt == PayloadG722 {
+					b.g722Enc = NewG722Encoder()
+				}
+				lastPeer = peerStr
+			}
+			voice := !isComfort && pcmHasVoice(pcm)
+			var encoded []byte
+			if pt == PayloadG722 {
+				if len(pcm) == PCMBytesPerFrame {
+					pcm = up.process(pcm)
+				}
+				encoded = b.g722Enc.Encode(pcm)
+			} else {
+				if len(pcm) == PCMBytesPerFrameWB {
+					pcm = down.process(pcm)
+				}
+				encoded = EncodePCMFrame(pcm, pt)
+			}
+			raw := EncodeRTP(RTPPacket{
+				Marker:      marker,
+				PayloadType: pt,
+				Sequence:    seq,
+				Timestamp:   ts,
+				SSRC:        ssrc,
+				Payload:     encoded,
+			})
+			if _, err := b.conn.WriteToUDP(raw, peer); err == nil {
+				b.mu.Lock()
+				b.txPackets++
+				if voice {
+					b.txVoice++
+				}
+				if isComfort {
+					b.txComfort++
+				}
+				if isUnderflow {
+					b.txUnderflows++
+				}
+				b.mu.Unlock()
+			}
 		}
+	}
+}
+
+func concealPCM(previous []byte, depth, frameBytes int) []byte {
+	out := make([]byte, frameBytes)
+	if len(previous) < len(out) || len(out) < 2 {
+		return out
+	}
+	startGain := []float64{0.90, 0.30, 0.08}[min(max(depth-1, 0), 2)]
+	endGain := []float64{0.30, 0.08, 0.00}[min(max(depth-1, 0), 2)]
+	lastSample := int16(binary.LittleEndian.Uint16(previous[len(out)-2:]))
+	denom := float64(frameBytes/2 - 1)
+	for offset := 0; offset < len(out); offset += 2 {
+		position := float64(offset/2) / denom
+		weight := 0.5 - 0.5*math.Cos(math.Pi*position)
+		gain := startGain + (endGain-startGain)*weight
+		binary.LittleEndian.PutUint16(out[offset:], uint16(int16(float64(lastSample)*gain)))
+	}
+	return out
+}
+
+func fadeInPCM(frame []byte, samples int) {
+	count := min(len(frame)/2, samples)
+	if count <= 0 {
+		return
+	}
+	for index := 0; index < count; index++ {
+		position := float64(index+1) / float64(count)
+		gain := 0.5 - 0.5*math.Cos(math.Pi*position)
+		offset := index * 2
+		sample := int16(binary.LittleEndian.Uint16(frame[offset:]))
+		binary.LittleEndian.PutUint16(frame[offset:], uint16(int16(float64(sample)*gain)))
 	}
 }
 
@@ -377,6 +548,29 @@ func (b *RTPBridge) DetailedStats() (rx, rxVoice, tx, txVoice uint64, peer strin
 		peer = b.peer.String()
 	}
 	return b.rxPackets, b.rxVoice, b.txPackets, b.txVoice, peer
+}
+
+func (b *RTPBridge) ExtendedStats() BridgeStats {
+	b.mu.RLock()
+	st := BridgeStats{
+		RxPackets:    b.rxPackets,
+		RxVoice:      b.rxVoice,
+		TxPackets:    b.txPackets,
+		TxVoice:      b.txVoice,
+		TxComfort:    b.txComfort,
+		TxUnderflows: b.txUnderflows,
+		FirstRxMs:    b.firstRxMs,
+		FirstDlMs:    b.firstDlMs,
+		DlMaxGapMs:   b.dlMaxGapMs,
+	}
+	if b.peer != nil {
+		st.Peer = b.peer.String()
+	}
+	ulJB, dlJB := b.ulJB, b.dlJB
+	b.mu.RUnlock()
+	st.UlDrops = ulJB.dropCount()
+	st.DlDrops = dlJB.dropCount()
+	return st
 }
 
 func (b *RTPBridge) Close() {

@@ -1315,3 +1315,153 @@ func TestRTPBridgeStartupDrainMarkerAndPeerSwitchReset(t *testing.T) {
 		t.Fatalf("unexpected peer2 packet: marker=%v pt=%d len=%d err=%v", p3.Marker, p3.PayloadType, len(p3.Payload), err)
 	}
 }
+
+func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
+	pool := NewPortPool(26420, 26430)
+	bConn, bPort, err := pool.AllocateUDP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerConn.Close()
+
+	pcm := &fakePCM{readCh: make(chan []byte, 16)}
+	bridge := NewRTPBridge(bConn, bPort, pool, peerConn.LocalAddr().(*net.UDPAddr), PayloadG722, 101, pcm, nil)
+	bridge.Start()
+	defer bridge.Close()
+
+	// 1. Simulate softphone sending 1 uplink RTP packet after 183 (reveals NAT endpoint).
+	bridgeAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: bPort}
+	probe := EncodeRTP(RTPPacket{
+		PayloadType: PayloadG722,
+		Sequence:    10,
+		Timestamp:   1600,
+		SSRC:        0x44556677,
+		Payload:     make([]byte, 160),
+	})
+	if _, err := peerConn.WriteToUDP(probe, bridgeAddr); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Read 3 consecutive comfort-silence warmup packets while no carrier PCM arrives.
+	buf := make([]byte, 512)
+	var prevSeq uint16
+	var prevTS uint32
+	var prevAt time.Time
+	for i := 0; i < 3; i++ {
+		_ = peerConn.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, err := peerConn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read comfort packet %d: %v", i, err)
+		}
+		now := time.Now()
+		pkt, err := DecodeRTP(buf[:n])
+		if err != nil {
+			t.Fatalf("decode comfort packet %d: %v", i, err)
+		}
+		if i == 0 {
+			if !pkt.Marker {
+				t.Fatalf("expected Marker=true on first comfort packet")
+			}
+		} else {
+			if pkt.Marker {
+				t.Fatalf("expected Marker=false on comfort packet %d", i)
+			}
+			if pkt.Sequence != prevSeq+1 {
+				t.Fatalf("comfort seq gap: got %d, want %d", pkt.Sequence, prevSeq+1)
+			}
+			if pkt.Timestamp != prevTS+SamplesPerFrame {
+				t.Fatalf("comfort ts gap: got %d, want %d", pkt.Timestamp, prevTS+SamplesPerFrame)
+			}
+			if gap := now.Sub(prevAt); gap < 12*time.Millisecond {
+				t.Fatalf("comfort spacing too short at packet %d: %v", i, gap)
+			}
+		}
+		prevSeq, prevTS, prevAt = pkt.Sequence, pkt.Timestamp, now
+	}
+	var st BridgeStats
+	for wait := 0; wait < 100; wait++ {
+		st = bridge.ExtendedStats()
+		if st.TxComfort >= 3 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if st.TxComfort < 3 || st.TxVoice != 0 {
+		t.Fatalf("unexpected stats after comfort warmup: comfort=%d voice=%d", st.TxComfort, st.TxVoice)
+	}
+
+	// 3. Burst-push 5 voice 8 kHz PCM frames simultaneously and verify smooth monotonic playout.
+	voice8k := make([]byte, PCMBytesPerFrame)
+	for i := 0; i < SamplesPerFrame; i++ {
+		s := int16(6000 * math.Sin(2*math.Pi*1000*float64(i)/8000))
+		binary.LittleEndian.PutUint16(voice8k[i*2:], uint16(s))
+	}
+	for i := 0; i < 5; i++ {
+		pcm.readCh <- voice8k
+	}
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		_ = peerConn.SetReadDeadline(deadline)
+		n, _, err := peerConn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read transition packet: %v", err)
+		}
+		now := time.Now()
+		pkt, err := DecodeRTP(buf[:n])
+		if err != nil {
+			t.Fatalf("decode transition packet: %v", err)
+		}
+		if pkt.Marker {
+			t.Fatalf("expected Marker=false across comfort->speech transition (seq=%d)", pkt.Sequence)
+		}
+		if pkt.Sequence != prevSeq+1 {
+			t.Fatalf("transition seq gap: got %d, want %d", pkt.Sequence, prevSeq+1)
+		}
+		if pkt.Timestamp != prevTS+SamplesPerFrame {
+			t.Fatalf("transition ts gap: got %d, want %d", pkt.Timestamp, prevTS+SamplesPerFrame)
+		}
+		if gap := now.Sub(prevAt); gap < 10*time.Millisecond {
+			t.Fatalf("transition burst too fast: %v", gap)
+		}
+		prevSeq, prevTS, prevAt = pkt.Sequence, pkt.Timestamp, now
+		if bridge.ExtendedStats().TxVoice >= 5 {
+			break
+		}
+	}
+	if got := bridge.ExtendedStats().TxVoice; got < 5 {
+		t.Fatalf("expected TxVoice >= 5 after burst push, got %d", got)
+	}
+
+	// 4. Stop pushing carrier PCM for ~100ms and read >=2 packets to confirm PLC/underflow continuity.
+	time.Sleep(100 * time.Millisecond)
+	for i := 0; i < 2; i++ {
+		_ = peerConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		n, _, err := peerConn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read underflow packet %d: %v", i, err)
+		}
+		pkt, err := DecodeRTP(buf[:n])
+		if err != nil {
+			t.Fatalf("decode underflow packet %d: %v", i, err)
+		}
+		if pkt.Sequence != prevSeq+1 || pkt.Timestamp != prevTS+SamplesPerFrame {
+			t.Fatalf("underflow seq/ts discontinuity: got seq=%d ts=%d, want seq=%d ts=%d",
+				pkt.Sequence, pkt.Timestamp, prevSeq+1, prevTS+SamplesPerFrame)
+		}
+		prevSeq, prevTS = pkt.Sequence, pkt.Timestamp
+	}
+	for wait := 0; wait < 100; wait++ {
+		st = bridge.ExtendedStats()
+		if st.TxUnderflows > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if st.TxUnderflows == 0 {
+		t.Fatalf("expected TxUnderflows > 0 after carrier PCM stopped, got %+v", st)
+	}
+}
