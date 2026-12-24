@@ -7,7 +7,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -579,5 +581,115 @@ func TestAmbiguousDuplicateSerialWatchStabilityAndDisambiguation(t *testing.T) {
 	ev := DiffReaderSnapshots(a, resolved)
 	if len(ev) < 2 {
 		t.Fatalf("expected reader_added events after disambiguation, got %+v", ev)
+	}
+}
+
+type dynamicListBackend struct {
+	list   func(context.Context) []RawReader
+	opened atomic.Bool
+}
+
+func (b *dynamicListBackend) Available() bool { return true }
+func (b *dynamicListBackend) ListReaders(ctx context.Context) ([]RawReader, error) {
+	return b.list(ctx), nil
+}
+func (b *dynamicListBackend) Open(context.Context, string) (Card, error) {
+	b.opened.Store(true)
+	return nil, errors.New("unexpected Open")
+}
+
+func TestThirdSnapshotPortChangeRejectsOpen(t *testing.T) {
+	var calls atomic.Int32
+	b := &dynamicListBackend{list: func(context.Context) []RawReader {
+		i := calls.Add(1)
+		path := "1-12"
+		if i == 1 {
+			path = ""
+		} else if i == 2 {
+			path = "1-9"
+		}
+		return []RawReader{{Name: "Mock 00 00", USBPath: path, SerialNo: "StableSerial", CardPresent: true}}
+	}}
+	s := NewWithBackend(b)
+	_, err := s.ReadICCID(context.Background(), Selector{Name: "Mock 00 00"})
+	if !errors.Is(err, ErrReaderChanged) {
+		t.Fatalf("expected ErrReaderChanged on 3rd snapshot port move, got %v", err)
+	}
+	if b.opened.Load() {
+		t.Fatal("Open called after port changed from 1-9 to 1-12")
+	}
+}
+
+func TestComplementaryPartialIdentityLeaseNoDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var phase atomic.Int32
+		gate := make(chan struct{})
+		b := &dynamicListBackend{list: func(context.Context) []RawReader {
+			switch phase.Add(1) {
+			case 1:
+				return []RawReader{{Name: "Mock 00 00", SerialNo: "StableSerial", CardPresent: true}}
+			case 3:
+				return []RawReader{{Name: "Mock 00 00", USBPath: "1-9", CardPresent: true}}
+			case 2:
+				<-gate
+			}
+			return []RawReader{{Name: "Mock 00 00", USBPath: "1-9", SerialNo: "StableSerial", CardPresent: true}}
+		}}
+		s := NewWithBackend(b)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 2)
+		var entered atomic.Int32
+		run := func() {
+			done <- s.WithTargetLock(ctx, Selector{Name: "Mock 00 00"}, func(RawReader) error {
+				entered.Add(1)
+				return nil
+			})
+		}
+		go run()
+		synctest.Wait()
+		go run()
+		synctest.Wait()
+		close(gate)
+		synctest.Wait()
+		if got := len(done); got != 2 {
+			cancel()
+			t.Fatalf("expected 2/2 requests returned without cancellation, got %d/2", got)
+		}
+		if e1, e2 := <-done, <-done; e1 != nil || e2 != nil || entered.Load() != 2 {
+			t.Fatalf("unexpected outcomes: e1=%v e2=%v entered=%d", e1, e2, entered.Load())
+		}
+	})
+}
+
+func TestListReadersPropagatesKeyCollisionAmbiguity(t *testing.T) {
+	readers := []RawReader{
+		{Name: "Mock 00 00", SerialNo: "Shared", CardPresent: true},
+		{Name: "Mock 01 00", SerialNo: "Shared", CardPresent: true},
+	}
+	s := NewWithBackend(&dynamicListBackend{list: func(context.Context) []RawReader { return readers }})
+	info, err := s.ListReaders(context.Background())
+	if err != nil || len(info) != 2 {
+		t.Fatalf("ListReaders failed: info=%+v err=%v", info, err)
+	}
+	if info[0].ReaderKey != info[1].ReaderKey || !info[0].IdentityAmbiguous || !info[1].IdentityAmbiguous {
+		t.Fatalf("expected colliding keys marked ambiguous in ListReaders, got %+v", info)
+	}
+}
+
+func TestStrongAndWeakLeaseConflictRules(t *testing.T) {
+	strongA := makeSlotLeaseSpec([]string{"usb:1-9#0"}, []string{"Same 00 00"})
+	strongB := makeSlotLeaseSpec([]string{"usb:1-12#0"}, []string{"Same 00 00"})
+	weakA := makeSlotLeaseSpec([]string{"name:Same 00 00"}, nil)
+	weakOther := makeSlotLeaseSpec([]string{"name:Other 00 00"}, nil)
+
+	if leasesConflict(strongA, strongB) {
+		t.Fatal("distinct strong USB ports sharing a mock name must not conflict")
+	}
+	if !leasesConflict(weakA, strongA) || !leasesConflict(strongA, weakA) {
+		t.Fatal("weak name-only lease must conflict with strong lease sharing that name")
+	}
+	if leasesConflict(weakA, weakOther) {
+		t.Fatal("weak leases with different names must not conflict")
 	}
 }

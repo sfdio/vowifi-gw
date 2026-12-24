@@ -338,6 +338,9 @@ func (m *Manager) resolveReader(ctx context.Context, target Target) (pcsc.Reader
 	if err != nil {
 		return pcsc.ReaderInfo{}, err
 	}
+	if matched.IdentityAmbiguous && matched.ReaderKey != "" {
+		return pcsc.ReaderInfo{}, fmt.Errorf("%w: target reader identity is ambiguous", pcsc.ErrAmbiguousReader)
+	}
 	if !matched.CardPresent {
 		return pcsc.ReaderInfo{}, pcsc.ErrNoCard
 	}

@@ -175,14 +175,14 @@ type tableShapeSpec struct {
 
 var requiredV2Tables = []tableShapeSpec{
 	{"schema_meta", []string{"key", "value", "updated_at"}, []string{"key"}},
-	{"readers", []string{"id", "reader_key", "usb_path", "slot_no", "default_imei"}, []string{"id"}},
-	{"sim_cards", []string{"iccid", "proxy_mode", "auto_start", "policy_version", "needs_review", "archived_unassigned"}, []string{"iccid"}},
-	{"euiccs", []string{"eid", "last_reader_id"}, []string{"eid"}},
-	{"esim_profiles", []string{"eid", "iccid", "state"}, []string{"eid", "iccid"}},
-	{"sip_extensions", []string{"id", "username", "password", "bind_type", "reader_id", "card_iccid"}, []string{"id"}},
-	{"messages", []string{"id", "card_iccid", "direction", "peer", "body", "created_at"}, []string{"id"}},
-	{"sms_parts", []string{"id", "card_iccid", "sim", "message_id", "sender", "ref", "total", "seq", "content", "received_at", "assembled_id"}, []string{"id"}},
-	{"calls", []string{"id", "card_iccid", "call_id", "direction", "peer", "started_at"}, []string{"id"}},
+	{"readers", []string{"id", "reader_key", "usb_path", "serial_no", "slot_no", "reader_name", "display_name", "default_imei", "default_user_agent", "identity_ambiguous", "last_eid", "last_iccid", "last_seen_at", "created_at", "updated_at"}, []string{"id"}},
+	{"sim_cards", []string{"iccid", "name", "eid", "imsi", "mcc", "mnc", "msisdn", "smsc", "spn", "gid1", "gid2", "pin", "imei", "user_agent", "epdg_override", "apn_override", "epdg_skip_cert_verify", "carrier_overrides_yaml", "proxy_mode", "proxy_id", "auto_start", "policy_version", "needs_review", "fallback_to_reader_ext", "archived_unassigned", "last_reader_id", "last_seen_at", "created_at", "updated_at"}, []string{"iccid"}},
+	{"euiccs", []string{"eid", "last_reader_id", "default_smdp", "root_smds", "profile_version", "firmware_version", "free_nv_mem", "free_vol_mem", "last_synced_at", "created_at", "updated_at"}, []string{"eid"}},
+	{"esim_profiles", []string{"eid", "iccid", "isdp_aid", "state", "nickname", "provider", "profile_name", "profile_class", "updated_at"}, []string{"eid", "iccid"}},
+	{"sip_extensions", []string{"id", "username", "password", "bind_type", "reader_id", "card_iccid", "priority", "enabled", "legacy_line_id", "created_at", "updated_at"}, []string{"id"}},
+	{"messages", []string{"id", "card_iccid", "reader_id", "legacy_line_id", "direction", "peer", "body", "status", "dedup_key", "read", "incomplete", "created_at", "persisted_at"}, []string{"id"}},
+	{"sms_parts", []string{"id", "card_iccid", "sim", "message_id", "legacy_line_id", "legacy_part_id", "sender", "sender_key", "ref_bits", "ref", "total", "seq", "content", "alphabet", "payload", "lang_lock", "lang_shift", "ambiguous", "at", "received_at", "assembled_id"}, []string{"id"}},
+	{"calls", []string{"id", "card_iccid", "reader_id", "legacy_line_id", "call_id", "direction", "peer", "state", "codec", "reason", "started_at", "answered_at", "ended_at", "duration_sec"}, []string{"id"}},
 }
 
 var requiredV1Tables = []tableShapeSpec{
@@ -918,7 +918,7 @@ func callBusinessSig(c v1Call) string {
 }
 
 func smsPartBusinessSig(p v1SMSPart) string {
-	raw, _ := json.Marshal([]any{p.Sender, p.SenderKey, p.RefBits, p.Ref, p.Total, p.Seq, p.Content, p.Alphabet, hex.EncodeToString(p.Payload), p.LangLock, p.LangShift, p.Ambiguous, p.At, p.ReceivedAt, p.AssembledID})
+	raw, _ := json.Marshal([]any{p.Sender, p.SenderKey, p.RefBits, p.Ref, p.Total, p.Seq, p.Content, p.Alphabet, p.Payload == nil, hex.EncodeToString(p.Payload), p.LangLock, p.LangShift, p.Ambiguous, p.At, p.ReceivedAt, p.AssembledID})
 	return string(raw)
 }
 

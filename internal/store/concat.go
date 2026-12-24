@@ -180,27 +180,36 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 	return saveSMSPartWithCol(ctx, s.db, "line_id", p, now, hook, opts...)
 }
 
+func normalizeV2CardAndSIM(cardICCID, fallbackLineID, sim string) (string, string, error) {
+	card := strings.TrimSpace(cardICCID)
+	if card == "" {
+		card = strings.TrimSpace(fallbackLineID)
+	}
+	if card == "" {
+		return "", "", ErrEmptyLineID
+	}
+	if strings.HasPrefix(card, "unassigned:") {
+		return "", "", ErrInvalidTarget
+	}
+	canonicalSIM := strings.ToLower(iccidSHA256Hex(card))
+	trimmedSIM := strings.TrimSpace(sim)
+	if trimmedSIM == "" || strings.EqualFold(trimmedSIM, canonicalSIM) || trimmedSIM == card {
+		return card, canonicalSIM, nil
+	}
+	return "", "", fmt.Errorf("%w: card=%s", ErrSIMOwnerMismatch, card)
+}
+
 // SaveSMSPart stores and reassembles concatenated SMS parts in the v2 schema
 // keyed by card_iccid (falling back to p.LineID when p.CardICCID is empty).
-// Contradictory SIM evidence is rejected before writing to SQLite.
+// Contradictory SIM evidence is rejected before writing to SQLite, and accepted
+// equivalent representations are canonicalized to lowercase SHA-256 hex.
 func (s *V2Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook OutboxHook, opts ...PartOption) (PartResult, error) {
-	cardICCID := strings.TrimSpace(p.CardICCID)
-	if cardICCID == "" {
-		cardICCID = strings.TrimSpace(p.LineID)
-	}
-	if cardICCID == "" {
-		return PartResult{}, ErrEmptyLineID
-	}
-	if strings.HasPrefix(cardICCID, "unassigned:") {
-		return PartResult{}, ErrInvalidTarget
-	}
-	sim := strings.TrimSpace(p.SIM)
-	if sim == "" {
-		p.SIM = iccidSHA256Hex(cardICCID)
-	} else if !strings.EqualFold(sim, iccidSHA256Hex(cardICCID)) && sim != cardICCID {
-		return PartResult{}, fmt.Errorf("%w: card=%s", ErrSIMOwnerMismatch, cardICCID)
+	cardICCID, canonicalSIM, err := normalizeV2CardAndSIM(p.CardICCID, p.LineID, p.SIM)
+	if err != nil {
+		return PartResult{}, err
 	}
 	p.LineID = cardICCID
+	p.SIM = canonicalSIM
 	return saveSMSPartWithCol(ctx, s.db, "card_iccid", p, now, hook, opts...)
 }
 
@@ -786,7 +795,11 @@ func (s *Store) SweepSMSParts(ctx context.Context, lineID, sim string, now time.
 }
 
 func (s *V2Store) SweepSMSParts(ctx context.Context, cardICCID, sim string, now time.Time, timeout time.Duration, hook OutboxHook) (SweepResult, error) {
-	return sweepSMSPartsWithCol(ctx, s.db, "card_iccid", cardICCID, sim, now, timeout, hook)
+	card, canonicalSIM, err := normalizeV2CardAndSIM(cardICCID, "", sim)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	return sweepSMSPartsWithCol(ctx, s.db, "card_iccid", card, canonicalSIM, now, timeout, hook)
 }
 
 func sweepSMSPartsWithCol(ctx context.Context, db *sql.DB, ownerCol, ownerID, sim string, now time.Time, timeout time.Duration, hook OutboxHook) (SweepResult, error) {

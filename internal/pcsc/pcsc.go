@@ -124,8 +124,18 @@ type CacheInvalidator interface {
 }
 
 type slotLease struct {
-	keys map[string]struct{}
+	strongKeys map[string]struct{}
+	weakNames  map[string]struct{}
+	global     bool
 }
+
+type leaseExpandResult int
+
+const (
+	leaseAlreadyCovered leaseExpandResult = iota
+	leaseExpandedInPlace
+	leaseReleasedOnConflict
+)
 
 type Service struct {
 	backend      Backend
@@ -176,45 +186,120 @@ func (s *Service) ensureSlotCondLocked() *sync.Cond {
 	return s.slotCond
 }
 
-func normalizeLockKey(key string) string {
-	k := strings.ToLower(strings.TrimSpace(key))
-	if k == "" {
-		return "__default__"
+func makeSlotLeaseSpec(strong []string, weakNames []string) *slotLease {
+	spec := &slotLease{
+		strongKeys: make(map[string]struct{}),
+		weakNames:  make(map[string]struct{}),
 	}
-	return k
-}
-
-func makeKeySet(keys []string) map[string]struct{} {
-	set := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		nk := normalizeLockKey(k)
-		set[nk] = struct{}{}
-	}
-	if len(set) == 0 {
-		set["__default__"] = struct{}{}
-	}
-	return set
-}
-
-func (s *Service) hasOverlapLocked(keys map[string]struct{}, ignore *slotLease) bool {
-	for l := range s.activeLeases {
-		if l == ignore {
+	for _, k := range strong {
+		nk := strings.ToLower(strings.TrimSpace(k))
+		if nk == "" {
 			continue
 		}
-		for k := range keys {
-			if _, ok := l.keys[k]; ok {
-				return true
+		if strings.HasPrefix(nk, "name:") {
+			if wn := strings.TrimSpace(strings.TrimPrefix(nk, "name:")); wn != "" {
+				spec.weakNames[wn] = struct{}{}
 			}
+			continue
+		}
+		spec.strongKeys[nk] = struct{}{}
+	}
+	for _, n := range weakNames {
+		if wn := strings.ToLower(strings.TrimSpace(n)); wn != "" {
+			spec.weakNames[wn] = struct{}{}
+		}
+	}
+	if len(spec.strongKeys) == 0 && len(spec.weakNames) == 0 {
+		spec.global = true
+	}
+	return spec
+}
+
+func cloneSlotLease(src *slotLease) *slotLease {
+	cp := &slotLease{
+		strongKeys: make(map[string]struct{}, len(src.strongKeys)),
+		weakNames:  make(map[string]struct{}, len(src.weakNames)),
+		global:     src.global,
+	}
+	for k := range src.strongKeys {
+		cp.strongKeys[k] = struct{}{}
+	}
+	for n := range src.weakNames {
+		cp.weakNames[n] = struct{}{}
+	}
+	return cp
+}
+
+func unionSlotLease(a, b *slotLease) *slotLease {
+	out := cloneSlotLease(a)
+	out.global = a.global || b.global
+	for k := range b.strongKeys {
+		out.strongKeys[k] = struct{}{}
+	}
+	for n := range b.weakNames {
+		out.weakNames[n] = struct{}{}
+	}
+	return out
+}
+
+func (l *slotLease) covers(want *slotLease) bool {
+	if l.global {
+		return true
+	}
+	if want.global {
+		return false
+	}
+	for k := range want.strongKeys {
+		if _, ok := l.strongKeys[k]; !ok {
+			return false
+		}
+	}
+	for n := range want.weakNames {
+		if _, ok := l.weakNames[n]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func setsOverlap(a, b map[string]struct{}) bool {
+	for k := range a {
+		if _, ok := b[k]; ok {
+			return true
 		}
 	}
 	return false
 }
 
-func (s *Service) acquireSlotLease(ctx context.Context, keys []string) (*slotLease, error) {
+func leasesConflict(a, b *slotLease) bool {
+	if a.global || b.global {
+		return true
+	}
+	if setsOverlap(a.strongKeys, b.strongKeys) {
+		return true
+	}
+	if len(a.strongKeys) == 0 || len(b.strongKeys) == 0 {
+		return setsOverlap(a.weakNames, b.weakNames)
+	}
+	return false
+}
+
+func (s *Service) hasOverlapLocked(want *slotLease, ignore *slotLease) bool {
+	for l := range s.activeLeases {
+		if l == ignore {
+			continue
+		}
+		if leasesConflict(want, l) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) acquireSlotLease(ctx context.Context, want *slotLease) (*slotLease, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	want := makeKeySet(keys)
 	stop := context.AfterFunc(ctx, func() {
 		s.metaMu.Lock()
 		s.ensureSlotCondLocked().Broadcast()
@@ -234,51 +319,30 @@ func (s *Service) acquireSlotLease(ctx context.Context, keys []string) (*slotLea
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	lease := &slotLease{keys: want}
+	lease := cloneSlotLease(want)
 	s.activeLeases[lease] = struct{}{}
 	return lease, nil
 }
 
-func (s *Service) expandSlotLease(ctx context.Context, lease *slotLease, extraKeys []string) error {
-	if lease == nil || len(extraKeys) == 0 {
-		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	stop := context.AfterFunc(ctx, func() {
-		s.metaMu.Lock()
-		s.ensureSlotCondLocked().Broadcast()
-		s.metaMu.Unlock()
-	})
-	defer stop()
-
+// ensureLeaseCovers never holds existing keys while blocking on new ones:
+// if expanding would conflict with another lease, it releases the current lease
+// immediately and returns the merged spec for an atomic re-acquire.
+func (s *Service) ensureLeaseCovers(lease *slotLease, needed *slotLease) (leaseExpandResult, *slotLease) {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
-	cond := s.ensureSlotCondLocked()
-	missing := make(map[string]struct{})
-	for _, k := range extraKeys {
-		nk := normalizeLockKey(k)
-		if _, held := lease.keys[nk]; !held {
-			missing[nk] = struct{}{}
-		}
+	if lease.covers(needed) {
+		return leaseAlreadyCovered, lease
 	}
-	if len(missing) == 0 {
-		return nil
+	merged := unionSlotLease(lease, needed)
+	if !s.hasOverlapLocked(merged, lease) {
+		lease.strongKeys = merged.strongKeys
+		lease.weakNames = merged.weakNames
+		lease.global = merged.global
+		return leaseExpandedInPlace, merged
 	}
-	for s.hasOverlapLocked(missing, lease) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		cond.Wait()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	for k := range missing {
-		lease.keys[k] = struct{}{}
-	}
-	return nil
+	delete(s.activeLeases, lease)
+	s.ensureSlotCondLocked().Broadcast()
+	return leaseReleasedOnConflict, merged
 }
 
 func (s *Service) releaseSlotLease(lease *slotLease) {
@@ -299,7 +363,7 @@ func (s *Service) WithReaderKeysLock(ctx context.Context, keys []string, fn func
 	if s == nil {
 		return fn()
 	}
-	lease, err := s.acquireSlotLease(ctx, keys)
+	lease, err := s.acquireSlotLease(ctx, makeSlotLeaseSpec(keys, nil))
 	if err != nil {
 		return err
 	}
@@ -557,7 +621,9 @@ func MatchReader(readers []RawReader, sel Selector) (RawReader, bool) {
 }
 
 func readerInfoFromRaw(r RawReader) ReaderInfo {
-	populateReaderIdentity(&r)
+	if r.ReaderKey == "" && !r.IdentityAmbiguous {
+		populateReaderIdentity(&r)
+	}
 	return ReaderInfo{
 		Name:              r.Name,
 		Index:             r.Index,
@@ -580,8 +646,9 @@ func (s *Service) ListReaders(ctx context.Context) ([]ReaderInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]ReaderInfo, 0, len(raw))
-	for _, r := range raw {
+	norm := normalizeReaders(raw)
+	out := make([]ReaderInfo, 0, len(norm))
+	for _, r := range norm {
 		out = append(out, readerInfoFromRaw(r))
 	}
 	return out, nil
@@ -700,10 +767,86 @@ func (s *Service) ProbeReader(ctx context.Context, sel Selector, pin string) (Re
 	return s.ProbeBoundReader(ctx, sel, "", pin)
 }
 
-// acquireLockedTarget locates sel, acquires a multi-key lease covering all
-// strong slot identities (USB path and serial), invalidates cached metadata,
-// and re-verifies continuity after locking. Port moves or identity loss fail
-// explicitly with ErrReaderChanged instead of retrying on another device.
+type slotIdentity struct {
+	slotNo    int
+	usbPath   string
+	serialNo  string
+	name      string
+	hasStrong bool
+}
+
+func initialSlotIdentity(r RawReader) slotIdentity {
+	port := strings.ToLower(strings.TrimSpace(r.USBPath))
+	sn := strings.TrimSpace(r.SerialNo)
+	return slotIdentity{
+		slotNo:    r.SlotNo,
+		usbPath:   port,
+		serialNo:  sn,
+		name:      strings.TrimSpace(r.Name),
+		hasStrong: port != "" || sn != "",
+	}
+}
+
+func (id slotIdentity) describe() string {
+	if id.usbPath != "" {
+		return fmt.Sprintf("usb:%s#%d", id.usbPath, id.slotNo)
+	}
+	if id.serialNo != "" {
+		return fmt.Sprintf("serial:%s#%d", id.serialNo, id.slotNo)
+	}
+	return "name:" + id.name
+}
+
+func mergeSlotIdentity(prev slotIdentity, next RawReader) (slotIdentity, bool) {
+	if isKeyCollision(next) || next.SlotNo != prev.slotNo {
+		return slotIdentity{}, false
+	}
+	nPort := strings.ToLower(strings.TrimSpace(next.USBPath))
+	nSN := strings.TrimSpace(next.SerialNo)
+	nName := strings.TrimSpace(next.Name)
+	if prev.usbPath != "" && nPort != "" && prev.usbPath != nPort {
+		return slotIdentity{}, false
+	}
+	if prev.serialNo != "" && nSN != "" && prev.serialNo != nSN {
+		return slotIdentity{}, false
+	}
+	usbMatch := prev.usbPath != "" && nPort != "" && prev.usbPath == nPort
+	snMatch := prev.serialNo != "" && nSN != "" && prev.serialNo == nSN
+	weakMatch := !prev.hasStrong && nPort == "" && nSN == "" && prev.name != "" && prev.name == nName
+	if !usbMatch && !snMatch && !weakMatch {
+		return slotIdentity{}, false
+	}
+	merged := prev
+	if nPort != "" {
+		merged.usbPath = nPort
+		merged.hasStrong = true
+	}
+	if nSN != "" {
+		merged.serialNo = nSN
+		merged.hasStrong = true
+	}
+	if nName != "" {
+		merged.name = nName
+	}
+	return merged, true
+}
+
+func leaseSpecForSlot(id slotIdentity, cur RawReader) *slotLease {
+	var strong []string
+	if id.usbPath != "" {
+		strong = append(strong, fmt.Sprintf("usb:%s#%d", id.usbPath, id.slotNo))
+	}
+	if id.serialNo != "" {
+		strong = append(strong, fmt.Sprintf("serial:%s#%d", strings.ToLower(id.serialNo), id.slotNo))
+	}
+	return makeSlotLeaseSpec(strong, []string{cur.Name, id.name})
+}
+
+// acquireLockedTarget locates sel, acquires a deadlock-free multi-key lease
+// covering all confirmed strong slot identities plus weak reader names,
+// invalidates cached metadata, and monotonically re-verifies every attribute
+// across re-enumerations. Any contradiction with a previously confirmed identity
+// fails explicitly with ErrReaderChanged.
 func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawReader, func(), error) {
 	raw, err := s.backend.ListReaders(ctx)
 	if err != nil {
@@ -716,48 +859,54 @@ func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawRea
 	if isKeyCollision(target) {
 		return RawReader{}, nil, fmt.Errorf("%w: target reader identity is ambiguous", ErrAmbiguousReader)
 	}
-	lease, err := s.acquireSlotLease(ctx, ReaderLockKeys(target))
-	if err != nil {
-		return RawReader{}, nil, err
+	confirmed := initialSlotIdentity(target)
+	if !confirmed.hasStrong && confirmed.name == "" {
+		return RawReader{}, nil, fmt.Errorf("%w: target reader has no stable identity", ErrAmbiguousReader)
 	}
-	s.InvalidateCache()
-	raw2, err := s.backend.ListReaders(ctx)
-	if err != nil {
-		s.releaseSlotLease(lease)
-		return RawReader{}, nil, err
-	}
-	target2, err := MatchReaderStrict(raw2, sel)
-	if err != nil {
-		s.releaseSlotLease(lease)
-		return RawReader{}, nil, err
-	}
-	if !SamePhysicalSlot(target, target2) {
-		s.releaseSlotLease(lease)
-		return RawReader{}, nil, fmt.Errorf("%w: %s -> %s", ErrReaderChanged, readerLockKey(target), readerLockKey(target2))
-	}
-	newKeys := ReaderLockKeys(target2)
-	if len(newKeys) > len(lease.keys) {
-		if err := s.expandSlotLease(ctx, lease, newKeys); err != nil {
-			s.releaseSlotLease(lease)
-			return RawReader{}, nil, err
+	want := leaseSpecForSlot(confirmed, target)
+	var lease *slotLease
+
+	const maxRounds = 8
+	for round := 0; round < maxRounds; round++ {
+		if lease == nil {
+			lease, err = s.acquireSlotLease(ctx, want)
+			if err != nil {
+				return RawReader{}, nil, err
+			}
 		}
-		raw3, err := s.backend.ListReaders(ctx)
+		s.InvalidateCache()
+		curRaw, err := s.backend.ListReaders(ctx)
 		if err != nil {
 			s.releaseSlotLease(lease)
 			return RawReader{}, nil, err
 		}
-		target3, err := MatchReaderStrict(raw3, sel)
+		curTarget, err := MatchReaderStrict(curRaw, sel)
 		if err != nil {
 			s.releaseSlotLease(lease)
 			return RawReader{}, nil, err
 		}
-		if !SamePhysicalSlot(target, target3) {
+		nextConfirmed, ok := mergeSlotIdentity(confirmed, curTarget)
+		if !ok {
 			s.releaseSlotLease(lease)
-			return RawReader{}, nil, fmt.Errorf("%w: %s -> %s", ErrReaderChanged, readerLockKey(target), readerLockKey(target3))
+			return RawReader{}, nil, fmt.Errorf("%w: %s -> %s", ErrReaderChanged, confirmed.describe(), readerLockKey(curTarget))
 		}
-		target2 = target3
+		confirmed = nextConfirmed
+		needed := leaseSpecForSlot(confirmed, curTarget)
+		status, nextSpec := s.ensureLeaseCovers(lease, needed)
+		switch status {
+		case leaseAlreadyCovered:
+			return curTarget, func() { s.releaseSlotLease(lease) }, nil
+		case leaseExpandedInPlace:
+			want = nextSpec
+		case leaseReleasedOnConflict:
+			lease = nil
+			want = nextSpec
+		}
 	}
-	return target2, func() { s.releaseSlotLease(lease) }, nil
+	if lease != nil {
+		s.releaseSlotLease(lease)
+	}
+	return RawReader{}, nil, fmt.Errorf("%w: reader identity did not stabilize", ErrReaderChanged)
 }
 
 // WithTargetLock acquires the same multi-key slot lease and continuity guard

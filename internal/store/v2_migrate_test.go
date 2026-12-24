@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1035,5 +1036,174 @@ func TestV2SaveSMSPartRejectsContradictorySIMOwner(t *testing.T) {
 	_ = v2.db.QueryRow(`SELECT COUNT(*) FROM sms_parts`).Scan(&cnt)
 	if cnt != 0 {
 		t.Fatalf("expected 0 parts persisted, got %d", cnt)
+	}
+}
+
+func TestV2SaveSMSPartCanonicalizesEquivalentSIMForms(t *testing.T) {
+	ctx := context.Background()
+	const card = "89000000000000000001"
+	h := iccidSHA256Hex(card)
+	when := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct{ name, sim string }{
+		{"canonical_hash", h},
+		{"raw_iccid", card},
+		{"uppercase_hash", strings.ToUpper(h)},
+		{"padded_hash", " " + h + " "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v2, err := OpenV2(filepath.Join(t.TempDir(), "simforms.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v2.Close()
+			if _, err := v2.UpsertSimCard(SimCard{ICCID: card}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := v2.SaveSMSPart(ctx, SMSPart{CardICCID: card, SIM: h, MessageID: "a", Sender: "123", RefBits: 8, Ref: 17, Total: 2, Seq: 1, Content: "hello "}, when, nil); err != nil {
+				t.Fatal(err)
+			}
+			res, err := v2.SaveSMSPart(ctx, SMSPart{CardICCID: card, SIM: tc.sim, MessageID: "b", Sender: "123", RefBits: 8, Ref: 17, Total: 2, Seq: 2, Content: "world"}, when.Add(time.Second), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var openParts int
+			if err := v2.db.QueryRow(`SELECT COUNT(*) FROM sms_parts WHERE assembled_id=''`).Scan(&openParts); err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Messages) != 1 || res.Messages[0].Body != "hello world" || openParts != 0 {
+				t.Fatalf("expected 1 assembled message and 0 open parts, got msgs=%+v open=%d", res.Messages, openParts)
+			}
+		})
+	}
+}
+
+func TestV2SweepSMSPartsDefaultSIMMatchesSavedDefault(t *testing.T) {
+	ctx := context.Background()
+	const card = "89000000000000000001"
+	when := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	v2, err := OpenV2(filepath.Join(t.TempDir(), "sweep.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+	if _, err := v2.UpsertSimCard(SimCard{ICCID: card}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.SaveSMSPart(ctx, SMSPart{CardICCID: card, SIM: "", MessageID: "p1", Sender: "123", RefBits: 8, Ref: 17, Total: 2, Seq: 1, Content: "hello "}, when, nil); err != nil {
+		t.Fatal(err)
+	}
+	later := when.Add(time.Hour)
+	res, err := v2.SweepSMSParts(ctx, card, "", later, time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var openParts int
+	if err := v2.db.QueryRow(`SELECT COUNT(*) FROM sms_parts WHERE assembled_id=''`).Scan(&openParts); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 || openParts != 0 {
+		t.Fatalf("expected default sweep to expire saved default part, got msgs=%d open=%d", len(res.Messages), openParts)
+	}
+	explicit, err := v2.SweepSMSParts(ctx, card, iccidSHA256Hex(card), later, time.Minute, nil)
+	if err != nil || len(explicit.Messages) != 0 {
+		t.Fatalf("expected explicit sweep to see no remaining parts, got msgs=%d err=%v", len(explicit.Messages), err)
+	}
+}
+
+func TestMigrationDistinguishesNullAndEmptyBlobSMSPartPayload(t *testing.T) {
+	ctx := context.Background()
+	const card = "89000000000000000001"
+	p := filepath.Join(t.TempDir(), "nullblob.db")
+	seedBasicV1DB(t, p)
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := iccidSHA256Hex(card)
+	_, err = db.Exec(`UPDATE lines SET iccid=?, imei='', user_agent=''`, card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO sms_parts(line_id,sim,message_id,sender,ref,total,seq,content,received_at,payload) VALUES ('L1',?,'p','123',1,2,1,'x',1,NULL), ('L2',?,'p','123',1,2,1,'x',1,X'')`, h, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	pf, err := PreflightV1ToV2(ctx, p, PreflightOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pf.SMSPartCollisions) != 1 || pf.SMSPartCollisions[0].ConflictArchived != 1 || pf.SMSPartCollisions[0].DedupMergedRows != 0 {
+		t.Fatalf("expected 1 conflict archived and 0 merged, got %+v", pf.SMSPartCollisions)
+	}
+	res, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := OpenV2(res.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+	var distinctTypes int
+	if err := v2.db.QueryRow(`SELECT count(distinct typeof(payload)) FROM (SELECT payload FROM sms_parts UNION ALL SELECT payload FROM migration_conflict_sms_parts)`).Scan(&distinctTypes); err != nil {
+		t.Fatal(err)
+	}
+	if distinctTypes != 2 {
+		t.Fatalf("expected both null and blob payload types preserved, got %d", distinctTypes)
+	}
+}
+
+func TestOpenV2RejectsLegacyV2WithoutPersistedAt(t *testing.T) {
+	ctx := context.Background()
+	p := filepath.Join(t.TempDir(), "old_v2.db")
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced := false
+	for _, stmt := range append(append([]string(nil), V2SharedTables...), V2SchemaStatements...) {
+		if strings.Contains(stmt, "persisted_at") {
+			next := strings.Replace(stmt, ",\n\t\tpersisted_at   INTEGER NOT NULL DEFAULT 0", "", 1)
+			if next == stmt {
+				_ = db.Close()
+				t.Fatal("failed to strip persisted_at from messages DDL fixture")
+			}
+			stmt = next
+			replaced = true
+		}
+		if _, err := db.Exec(stmt); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+	}
+	if !replaced {
+		_ = db.Close()
+		t.Fatal("messages DDL did not contain persisted_at")
+	}
+	if _, err := db.Exec(`INSERT INTO schema_meta(key,value,updated_at) VALUES('version','2',1)`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	before, err := InspectDatabaseReadOnly(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Kind != DBKindUnknown {
+		t.Fatalf("expected legacy v2 schema without persisted_at classified as unknown, got %+v", before)
+	}
+	if v2, err := OpenV2(p); err == nil {
+		_ = v2.Close()
+		t.Fatal("expected OpenV2 to reject legacy v2 schema without persisted_at")
+	} else if !errors.Is(err, ErrUnsupportedSchemaVersion) {
+		t.Fatalf("expected ErrUnsupportedSchemaVersion, got %v", err)
+	}
+	after, err := InspectDatabaseReadOnly(ctx, p)
+	if err != nil || before.JournalMode != after.JournalMode || len(before.Tables) != len(after.Tables) {
+		t.Fatalf("rejected legacy v2 database was mutated: before=%+v after=%+v err=%v", before, after, err)
 	}
 }
