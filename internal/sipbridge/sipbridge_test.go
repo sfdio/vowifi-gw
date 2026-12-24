@@ -169,6 +169,10 @@ func TestRTPBridgeLoopbackAndDTMF(t *testing.T) {
 	if written == 0 {
 		t.Fatal("expected WritePCM frames from jitter buffer")
 	}
+	rx, tx, peer := bridge.Stats()
+	if rx == 0 || tx == 0 || peer == "" {
+		t.Fatalf("expected non-zero RTP bridge stats, got rx=%d tx=%d peer=%q", rx, tx, peer)
+	}
 }
 
 type fakeController struct {
@@ -598,5 +602,67 @@ func TestNotifyIncomingCallPrefersNewestRegistration(t *testing.T) {
 	inv, _ := readSIPRequest(t, newConn, 2*time.Second)
 	if inv.Method != sip.INVITE {
 		t.Fatalf("expected INVITE on newest registration, got %s", inv.Method)
+	}
+}
+
+func TestRegisterCapsExpiresForNAT(t *testing.T) {
+	srv := startTestSIPServer(t, &fakeController{user: "sim_exp", pass: "s3cr3t", line: "line-exp"}, 27400, 27410)
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	srvPort := srv.ListenPort()
+	localPort := conn.LocalAddr().(*net.UDPAddr).Port
+	srvAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srvPort}
+	uri := fmt.Sprintf("sip:127.0.0.1:%d", srvPort)
+
+	sendAndRecv := func(msg string) *sip.Response {
+		if _, err := conn.WriteToUDP([]byte(msg), srvAddr); err != nil {
+			t.Fatalf("write REGISTER: %v", err)
+		}
+		buf := make([]byte, 4096)
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read REGISTER response: %v", err)
+		}
+		parsed, err := sip.ParseMessage(buf[:n])
+		if err != nil {
+			t.Fatalf("parse REGISTER response: %v", err)
+		}
+		return parsed.(*sip.Response)
+	}
+
+	reg1 := fmt.Sprintf(
+		"REGISTER %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-exp1;rport\r\n"+
+			"From: <sip:sim_exp@127.0.0.1:%d>;tag=e1\r\nTo: <sip:sim_exp@127.0.0.1:%d>\r\n"+
+			"Call-ID: reg-exp-1\r\nCSeq: 1 REGISTER\r\nContact: <sip:sim_exp@127.0.0.1:%d>\r\n"+
+			"Expires: 3600\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+		uri, localPort, srvPort, srvPort, localPort,
+	)
+	res1 := sendAndRecv(reg1)
+	ch := parseDigestParams(res1.GetHeader("WWW-Authenticate").Value())
+	ha1 := md5Hex("sim_exp:" + digestRealm + ":s3cr3t")
+	ha2 := md5Hex("REGISTER:" + uri)
+	respHash := md5Hex(ha1 + ":" + ch["nonce"] + ":00000001:cnonce1:auth:" + ha2)
+
+	reg2 := fmt.Sprintf(
+		"REGISTER %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-exp2;rport\r\n"+
+			"From: <sip:sim_exp@127.0.0.1:%d>;tag=e2\r\nTo: <sip:sim_exp@127.0.0.1:%d>\r\n"+
+			"Call-ID: reg-exp-1\r\nCSeq: 2 REGISTER\r\nContact: <sip:sim_exp@127.0.0.1:%d>\r\n"+
+			"Expires: 3600\r\nAuthorization: Digest username=\"sim_exp\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", qop=auth, nc=00000001, cnonce=\"cnonce1\", response=\"%s\"\r\n"+
+			"Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+		uri, localPort, srvPort, srvPort, localPort, digestRealm, ch["nonce"], uri, respHash,
+	)
+	res2 := sendAndRecv(reg2)
+	if res2.StatusCode != sip.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", res2.StatusCode)
+	}
+	if exp := res2.GetHeader("Expires"); exp == nil || exp.Value() != "120" {
+		t.Fatalf("expected Expires capped at 120, got %v", exp)
+	}
+	if c := res2.GetHeader("Contact"); c == nil || !strings.Contains(c.Value(), ";expires=120") {
+		t.Fatalf("expected Contact expires=120, got %v", c)
 	}
 }

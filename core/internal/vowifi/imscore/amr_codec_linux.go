@@ -38,8 +38,44 @@ func newAMRNBCodec() (*amrNBCodec, error) {
 // encode converts one 20 ms, 8 kHz, mono PCM frame into one RFC 4867
 // octet-aligned AMR-NB RTP payload (mode 7, 12.2 kbit/s).
 func (c *amrNBCodec) encode(pcm []byte) ([]byte, error) {
+	return c.encodeMode(pcm, 7)
+}
+
+func amrNBFrameBytes(frameType int) (int, bool) {
+	switch frameType {
+	case 0:
+		return 13, true
+	case 1:
+		return 14, true
+	case 2:
+		return 16, true
+	case 3:
+		return 18, true
+	case 4:
+		return 20, true
+	case 5:
+		return 21, true
+	case 6:
+		return 27, true
+	case 7:
+		return 32, true
+	case 8:
+		return 6, true
+	case 15:
+		return 1, true
+	default:
+		return 0, false
+	}
+}
+
+// encodeMode converts one 20 ms, 8 kHz, mono PCM frame into one RFC 4867
+// octet-aligned AMR-NB RTP payload in the requested AMR mode (0..7).
+func (c *amrNBCodec) encodeMode(pcm []byte, mode int) ([]byte, error) {
 	if len(pcm) != 320 {
 		return nil, fmt.Errorf("imscore: AMR-NB requires 160 PCM samples, got %d bytes", len(pcm))
+	}
+	if mode < 0 || mode > 7 {
+		mode = 7
 	}
 	samples := make([]int16, amrnb.FrameSamples)
 	for index := range samples {
@@ -50,7 +86,7 @@ func (c *amrNBCodec) encode(pcm []byte) ([]byte, error) {
 	if c.encoder == nil {
 		return nil, fmt.Errorf("imscore: AMR-NB encoder is closed")
 	}
-	frame, err := c.encoder.Encode(amrnb.MR122, samples)
+	frame, err := c.encoder.Encode(amrnb.Mode(mode), samples)
 	if err != nil {
 		return nil, fmt.Errorf("imscore: AMR-NB encode: %w", err)
 	}
@@ -66,36 +102,59 @@ func (c *amrNBCodec) encode(pcm []byte) ([]byte, error) {
 }
 
 func (c *amrNBCodec) decode(payload []byte) ([]byte, error) {
-	if len(payload) < 3 {
+	if len(payload) < 2 {
 		return nil, fmt.Errorf("imscore: truncated AMR-NB RTP payload")
 	}
-	// Octet-aligned payload: one-byte CMR, then one ToC entry. Only one
-	// mode-7 speech frame is accepted, matching ptime=20/mode-set=7.
-	toc := payload[1]
-	if toc&0x80 != 0 {
-		return nil, fmt.Errorf("imscore: multi-frame AMR-NB RTP is not supported")
-	}
-	if frameType := (toc >> 3) & 0x0f; frameType != 7 {
-		return nil, fmt.Errorf("imscore: unsupported AMR-NB frame type %d", frameType)
-	}
-	if toc&0x04 == 0 {
-		return nil, fmt.Errorf("imscore: damaged AMR-NB frame")
-	}
-	if len(payload) < 33 { // CMR + ToC + 31 speech bytes for MR122.
-		return nil, fmt.Errorf("imscore: truncated AMR-NB mode-7 frame")
+	// Octet-aligned RFC 4867 payload: one CMR byte followed by one or more ToC
+	// entries and their consecutive speech/SID/NO_DATA frames.
+	tocs := make([]byte, 0, 4)
+	offset := 1
+	for {
+		if offset >= len(payload) {
+			return nil, fmt.Errorf("imscore: truncated AMR-NB ToC list")
+		}
+		toc := payload[offset]
+		tocs = append(tocs, toc)
+		offset++
+		if toc&0x80 == 0 {
+			break
+		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.decoder == nil {
 		return nil, fmt.Errorf("imscore: AMR-NB decoder is closed")
 	}
-	samples, err := c.decoder.Decode(payload[1:33], false)
-	if err != nil {
-		return nil, fmt.Errorf("imscore: AMR-NB decode: %w", err)
-	}
-	pcm := make([]byte, 320)
-	for index, sample := range samples {
-		binary.LittleEndian.PutUint16(pcm[index*2:], uint16(sample))
+	pcm := make([]byte, 0, len(tocs)*320)
+	var frameBuf [32]byte
+	for _, toc := range tocs {
+		frameType := int((toc >> 3) & 0x0f)
+		frameLen, ok := amrNBFrameBytes(frameType)
+		if !ok {
+			return nil, fmt.Errorf("imscore: unsupported AMR-NB frame type %d", frameType)
+		}
+		speechLen := frameLen - 1
+		if offset+speechLen > len(payload) {
+			return nil, fmt.Errorf("imscore: truncated AMR-NB frame type %d", frameType)
+		}
+		qualityOk := (toc & 0x04) != 0
+		if frameType == 15 || !qualityOk {
+			offset += speechLen
+			pcm = append(pcm, make([]byte, 320)...)
+			continue
+		}
+		frameBuf[0] = toc & 0x7f
+		copy(frameBuf[1:1+speechLen], payload[offset:offset+speechLen])
+		offset += speechLen
+		samples, err := c.decoder.Decode(frameBuf[:frameLen], false)
+		if err != nil {
+			return nil, fmt.Errorf("imscore: AMR-NB decode: %w", err)
+		}
+		outOffset := len(pcm)
+		pcm = pcm[:outOffset+320]
+		for index, sample := range samples {
+			binary.LittleEndian.PutUint16(pcm[outOffset+index*2:], uint16(sample))
+		}
 	}
 	return pcm, nil
 }

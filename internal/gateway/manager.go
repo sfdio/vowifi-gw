@@ -34,14 +34,18 @@ type Event struct {
 }
 
 type CallStatus struct {
-	State      string `json:"state"`
-	Direction  string `json:"direction,omitempty"`
-	Peer       string `json:"peer,omitempty"`
-	CallID     string `json:"call_id,omitempty"`
-	Codec      string `json:"codec,omitempty"`
-	LastError  string `json:"last_error,omitempty"`
-	EarlyMedia bool   `json:"early_media"`
-	MediaReady bool   `json:"media_ready"`
+	State                string `json:"state"`
+	Direction            string `json:"direction,omitempty"`
+	Peer                 string `json:"peer,omitempty"`
+	CallID               string `json:"call_id,omitempty"`
+	Codec                string `json:"codec,omitempty"`
+	LastError            string `json:"last_error,omitempty"`
+	EarlyMedia           bool   `json:"early_media"`
+	MediaReady           bool   `json:"media_ready"`
+	RTPTransmitted       uint64 `json:"rtp_transmitted"`
+	RTPReceived          uint64 `json:"rtp_received"`
+	AudioDecodeErrors    uint64 `json:"audio_decode_errors"`
+	AudioTransportErrors uint64 `json:"audio_transport_errors"`
 }
 
 type LineStatus struct {

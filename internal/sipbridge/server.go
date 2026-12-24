@@ -459,8 +459,8 @@ func (s *Server) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 			}
 		}
 	}
-	if expires > 3600 {
-		expires = 3600
+	if expires > 120 {
+		expires = 120
 	}
 	contactURI := ""
 	if contact := req.Contact(); contact != nil {
@@ -952,7 +952,7 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 					s.mu.Unlock()
 					bridge.Start()
 					answered = true
-					s.emitLog("info", lineID, "SIP incoming call answered ("+remoteSDP.Codec+")")
+					s.emitLog("info", lineID, fmt.Sprintf("SIP incoming call answered (%s, sdp=%s:%d, initial_peer=%s)", remoteSDP.Codec, remoteSDP.IP, remoteSDP.Port, peer.String()))
 					continue
 				}
 				if res.StatusCode >= 300 {
@@ -1056,6 +1056,8 @@ func (s *Server) cleanupCall(callID string) {
 	bridge := ac.bridge
 	rtpConn := ac.rtpConn
 	rtpPort := ac.rtpPort
+	lineID := ac.lineID
+	direction := ac.direction
 	ac.rtpConn = nil
 	s.mu.Unlock()
 
@@ -1064,6 +1066,8 @@ func (s *Server) cleanupCall(callID string) {
 	}
 	if bridge != nil {
 		bridge.Close()
+		rx, tx, peer := bridge.Stats()
+		s.emitLog("info", lineID, fmt.Sprintf("SIP RTP bridge closed (%s): rx=%d tx=%d peer=%s", direction, rx, tx, peer))
 	} else if rtpConn != nil {
 		_ = rtpConn.Close()
 		if s.pool != nil {

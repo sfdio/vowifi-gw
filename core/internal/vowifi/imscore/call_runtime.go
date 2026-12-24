@@ -98,6 +98,7 @@ type callRuntime struct {
 	dtmfMu                  sync.Mutex
 	payloadType             byte
 	amrOctetAligned         bool
+	amrMode                 int
 	dtmfPayload             byte
 	dtmfReady               bool
 	dtmfSending             bool
@@ -145,7 +146,7 @@ type callRuntime struct {
 }
 
 func newCallRuntime(service *Service) *callRuntime {
-	return &callRuntime{service: service, state: CallState{State: "idle", SignalingOK: true}}
+	return &callRuntime{service: service, state: CallState{State: "idle", SignalingOK: true}, amrMode: 7}
 }
 
 func (c *callRuntime) armIncomingDecisionTimer(req *sip.Request, toTag string) {
@@ -1380,6 +1381,22 @@ func (c *callRuntime) hangup(ctx context.Context) error {
 
 func (c *callRuntime) finish(state string, err error) {
 	c.mu.Lock()
+	prevState := c.state.State
+	prevCallID := c.state.CallID
+	prevDir := c.state.Direction
+	prevCodec := c.state.Codec
+	prevPT := c.payloadType
+	prevOA := c.amrOctetAligned
+	prevMode := c.amrMode
+	prevRemote := ""
+	if c.remoteRTP != nil {
+		prevRemote = c.remoteRTP.String()
+	}
+	prevTX := c.state.RTPTransmitted
+	prevRX := c.state.RTPReceived
+	prevDecErr := c.state.AudioDecodeErrors
+	prevTxErr := c.state.AudioTransportErrors
+	emitStats := prevCallID != "" && (prevState == "active" || prevState == "connecting" || prevState == "early" || prevState == "outgoing" || prevState == "incoming")
 	c.stopIncomingTimersLocked()
 	if c.cancel != nil {
 		c.cancel()
@@ -1404,6 +1421,7 @@ func (c *callRuntime) finish(state string, err error) {
 	c.audioPeer = nil
 	amr := c.amr
 	c.amr = nil
+	c.amrMode = 7
 	c.mediaOnce = sync.Once{}
 	c.localTag, c.remoteTag, c.inviteBranch = "", "", ""
 	c.inviteCSeq = 0
@@ -1418,6 +1436,22 @@ func (c *callRuntime) finish(state string, err error) {
 		c.state.LastError = err.Error()
 	}
 	c.mu.Unlock()
+	if emitStats {
+		c.emitCallSignaling("call_media_stats", map[string]string{
+			"call_id":       prevCallID,
+			"direction":     prevDir,
+			"state":         prevState,
+			"codec":         prevCodec,
+			"pt":            strconv.Itoa(int(prevPT)),
+			"amr_oa":        strconv.FormatBool(prevOA),
+			"amr_mode":      strconv.Itoa(prevMode),
+			"remote_rtp":    prevRemote,
+			"rtp_tx":        strconv.FormatUint(prevTX, 10),
+			"rtp_rx":        strconv.FormatUint(prevRX, 10),
+			"decode_err":    strconv.FormatUint(prevDecErr, 10),
+			"transport_err": strconv.FormatUint(prevTxErr, 10),
+		})
+	}
 	if amr != nil {
 		amr.close()
 	}
@@ -1781,7 +1815,7 @@ func (c *callRuntime) localSDP(port int) []byte {
 	}
 	c.mu.Lock()
 	sessionID, version := c.nextSDPOriginLocked()
-	direction, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, remoteHasPrecond := c.state.Direction, c.state.Codec, c.payloadType, c.dtmfPayload, c.dtmfReady, c.amrOctetAligned, c.remoteHasPreconditions
+	direction, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, amrMode, remoteHasPrecond := c.state.Direction, c.state.Codec, c.payloadType, c.dtmfPayload, c.dtmfReady, c.amrOctetAligned, c.amrMode, c.remoteHasPreconditions
 	mediaDirection := answerDirection(c.remoteDirection)
 	c.mu.Unlock()
 	// PCMA remains the preferred codec. CTExcel/EE service numbers have been
@@ -1794,13 +1828,13 @@ func (c *callRuntime) localSDP(port int) []byte {
 		}
 		return []byte(fmt.Sprintf("v=0\r\no=- %d %d IN %s %s\r\ns=Proletarius\r\nc=IN %s %s\r\nt=0 0\r\nm=audio %d RTP/AVP 8 97 101\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:97 AMR/8000\r\na=fmtp:97 octet-align=1;mode-set=7;max-red=0\r\na=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\na=maxptime:40\r\na=sendrecv\r\n", sessionID, version, family, ip, family, ip, port))
 	}
-	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, mediaDirection, remoteHasPrecond)
+	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, amrMode, mediaDirection, remoteHasPrecond)
 }
 
 // negotiatedSDP renders the single negotiated codec. It is used as the answer
 // to an initial or re-offer, and as our offer in a 200 to an offerless
 // re-INVITE or a session-refresh re-INVITE we originate.
-func (c *callRuntime) negotiatedSDP(port int, sessionID, version uint64, family, ip, codec string, payloadType, dtmfPayload byte, dtmfReady, amrOctetAligned bool, mediaDirection string, remoteHasPrecond bool) []byte {
+func (c *callRuntime) negotiatedSDP(port int, sessionID, version uint64, family, ip, codec string, payloadType, dtmfPayload byte, dtmfReady, amrOctetAligned bool, amrMode int, mediaDirection string, remoteHasPrecond bool) []byte {
 	var attributes string
 	switch codec {
 	case "PCMU":
@@ -1809,7 +1843,10 @@ func (c *callRuntime) negotiatedSDP(port int, sessionID, version uint64, family,
 		if payloadType == 0 {
 			payloadType = 97
 		}
-		fmtp := "mode-set=7;max-red=0"
+		if amrMode < 0 || amrMode > 7 {
+			amrMode = 7
+		}
+		fmtp := fmt.Sprintf("mode-set=%d;max-red=0", amrMode)
 		if amrOctetAligned {
 			fmtp = "octet-align=1;" + fmtp
 		}
@@ -1847,6 +1884,7 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 	payloadType := -1
 	dtmfPayloadType := -1
 	codec := ""
+	amrMode := 7
 	amrOctetAligned := true
 	mediaSection, audioSection, foundAudio := false, false, false
 	hasPreconditions, currLocalNone, desLocalMandatory := false, false, false
@@ -1931,10 +1969,11 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 				continue
 			}
 			parameters := fmtp[payload]
-			if !hasSDPMode(parameters, 7) {
+			mode, ok := selectHighestSDPMode(parameters, 7, 7)
+			if !ok {
 				continue
 			}
-			payloadType, codec = parsed, "AMR"
+			payloadType, codec, amrMode = parsed, "AMR", mode
 			// RFC 4867 defaults to bandwidth-efficient mode when octet-align
 			// is absent. O2/giffgaff uses exactly that form for incoming calls.
 			amrOctetAligned = hasSDPParameter(parameters, "octet-align", "1")
@@ -1977,6 +2016,7 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 	c.state.Codec = codec
 	c.state.MediaReady = true
 	c.payloadType = byte(payloadType)
+	c.amrMode = amrMode
 	c.amrOctetAligned = amrOctetAligned
 	c.remoteHasPreconditions = hasPreconditions
 	c.remotePrecondUnmet = currLocalNone && desLocalMandatory
@@ -2015,47 +2055,175 @@ func hasSDPMode(parameters string, wanted int) bool {
 	return !hasModeSet
 }
 
-const amrMode7SpeechBits = 244
+func selectHighestSDPMode(parameters string, maxAllowedMode, defaultMode int) (int, bool) {
+	hasModeSet := false
+	best := -1
+	for _, field := range strings.Split(parameters, ";") {
+		pair := strings.SplitN(strings.TrimSpace(field), "=", 2)
+		if len(pair) != 2 || !strings.EqualFold(strings.TrimSpace(pair[0]), "mode-set") {
+			continue
+		}
+		hasModeSet = true
+		for _, raw := range strings.Split(pair[1], ",") {
+			if parsed, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && parsed >= 0 && parsed <= maxAllowedMode {
+				if parsed > best {
+					best = parsed
+				}
+			}
+		}
+	}
+	if !hasModeSet {
+		return defaultMode, true
+	}
+	if best < 0 {
+		return 0, false
+	}
+	return best, true
+}
 
-// amrOctetAlignedToBandwidthEfficient converts one mode-7 AMR-NB frame from
-// RFC 4867 octet-aligned form (CMR octet, ToC octet, 31 speech octets) to the
-// bandwidth-efficient bit layout used by O2/giffgaff MT calls.
+func amrSpeechBits(frameType int) (int, bool) {
+	switch frameType {
+	case 0:
+		return 95, true
+	case 1:
+		return 103, true
+	case 2:
+		return 118, true
+	case 3:
+		return 134, true
+	case 4:
+		return 148, true
+	case 5:
+		return 159, true
+	case 6:
+		return 204, true
+	case 7:
+		return 244, true
+	case 8:
+		return 39, true
+	case 15:
+		return 0, true
+	default:
+		return 0, false
+	}
+}
+
+// amrOctetAlignedToBandwidthEfficient converts one or more AMR-NB frames from
+// RFC 4867 octet-aligned form to bandwidth-efficient bit layout across all
+// speech modes (0..7), SID (8), and NO_DATA (15).
 func amrOctetAlignedToBandwidthEfficient(payload []byte) ([]byte, error) {
-	if len(payload) < 33 {
-		return nil, fmt.Errorf("imscore: truncated octet-aligned AMR mode-7 payload")
+	if len(payload) < 2 {
+		return nil, fmt.Errorf("imscore: truncated octet-aligned AMR payload")
 	}
-	toc := payload[1]
-	if toc&0x80 != 0 || (toc>>3)&0x0f != 7 || toc&0x04 == 0 {
-		return nil, fmt.Errorf("imscore: unsupported octet-aligned AMR frame")
+	type frameMeta struct {
+		ft   byte
+		q    byte
+		bits int
 	}
-	out := make([]byte, (4+6+amrMode7SpeechBits+7)/8)
+	var frames []frameMeta
+	offset := 1
+	totalSpeechBits := 0
+	totalSpeechOctets := 0
+	for {
+		if offset >= len(payload) {
+			return nil, fmt.Errorf("imscore: truncated octet-aligned AMR ToC list")
+		}
+		toc := payload[offset]
+		offset++
+		ft := (toc >> 3) & 0x0f
+		q := (toc >> 2) & 0x01
+		bits, ok := amrSpeechBits(int(ft))
+		if !ok {
+			return nil, fmt.Errorf("imscore: unsupported octet-aligned AMR frame type %d", ft)
+		}
+		frames = append(frames, frameMeta{ft: ft, q: q, bits: bits})
+		totalSpeechBits += bits
+		totalSpeechOctets += (bits + 7) / 8
+		if toc&0x80 == 0 {
+			break
+		}
+	}
+	if offset+totalSpeechOctets > len(payload) {
+		return nil, fmt.Errorf("imscore: truncated octet-aligned AMR speech data")
+	}
+	totalOutBits := 4 + len(frames)*6 + totalSpeechBits
+	out := make([]byte, (totalOutBits+7)/8)
 	writeBits(out, 0, uint64(payload[0]>>4), 4)
-	writeBits(out, 4, 0, 1) // F=0, one frame per 20 ms packet.
-	writeBits(out, 5, uint64((toc>>3)&0x0f), 4)
-	writeBits(out, 9, uint64((toc>>2)&0x01), 1)
-	for bit := 0; bit < amrMode7SpeechBits; bit++ {
-		writeBits(out, 10+bit, uint64(readBit(payload[2:], bit)), 1)
+	bitPos := 4
+	for idx, frame := range frames {
+		follow := uint64(0)
+		if idx+1 < len(frames) {
+			follow = 1
+		}
+		writeBits(out, bitPos, follow, 1)
+		writeBits(out, bitPos+1, uint64(frame.ft), 4)
+		writeBits(out, bitPos+5, uint64(frame.q), 1)
+		bitPos += 6
+	}
+	inOffset := offset
+	for _, frame := range frames {
+		for bit := 0; bit < frame.bits; bit++ {
+			writeBits(out, bitPos+bit, uint64(readBit(payload[inOffset:], bit)), 1)
+		}
+		bitPos += frame.bits
+		inOffset += (frame.bits + 7) / 8
 	}
 	return out, nil
 }
 
 func amrBandwidthEfficientToOctetAligned(payload []byte) ([]byte, error) {
-	if len(payload)*8 < 4+6+amrMode7SpeechBits {
-		return nil, fmt.Errorf("imscore: truncated bandwidth-efficient AMR mode-7 payload")
+	if len(payload) < 2 {
+		return nil, fmt.Errorf("imscore: truncated bandwidth-efficient AMR payload")
 	}
-	if readBit(payload, 4) != 0 {
-		return nil, fmt.Errorf("imscore: multi-frame bandwidth-efficient AMR is not supported")
+	type frameMeta struct {
+		ft   byte
+		q    byte
+		bits int
 	}
-	frameType := int(readBits(payload, 5, 4))
-	quality := byte(readBits(payload, 9, 1))
-	if frameType != 7 || quality == 0 {
-		return nil, fmt.Errorf("imscore: unsupported bandwidth-efficient AMR frame type %d", frameType)
+	cmr := byte(readBits(payload, 0, 4))
+	bitPos := 4
+	totalBitsAvail := len(payload) * 8
+	var frames []frameMeta
+	totalSpeechBits := 0
+	totalSpeechOctets := 0
+	for {
+		if bitPos+6 > totalBitsAvail {
+			return nil, fmt.Errorf("imscore: truncated bandwidth-efficient AMR ToC list")
+		}
+		follow := byte(readBits(payload, bitPos, 1))
+		ft := byte(readBits(payload, bitPos+1, 4))
+		q := byte(readBits(payload, bitPos+5, 1))
+		bitPos += 6
+		bits, ok := amrSpeechBits(int(ft))
+		if !ok {
+			return nil, fmt.Errorf("imscore: unsupported bandwidth-efficient AMR frame type %d", ft)
+		}
+		frames = append(frames, frameMeta{ft: ft, q: q, bits: bits})
+		totalSpeechBits += bits
+		totalSpeechOctets += (bits + 7) / 8
+		if follow == 0 {
+			break
+		}
 	}
-	out := make([]byte, 33)
-	out[0] = byte(readBits(payload, 0, 4)) << 4
-	out[1] = byte(frameType<<3) | quality<<2
-	for bit := 0; bit < amrMode7SpeechBits; bit++ {
-		writeBits(out[2:], bit, uint64(readBit(payload, 10+bit)), 1)
+	if bitPos+totalSpeechBits > totalBitsAvail {
+		return nil, fmt.Errorf("imscore: truncated bandwidth-efficient AMR speech data")
+	}
+	out := make([]byte, 1+len(frames)+totalSpeechOctets)
+	out[0] = cmr << 4
+	for idx, frame := range frames {
+		toc := (frame.ft << 3) | (frame.q << 2)
+		if idx+1 < len(frames) {
+			toc |= 0x80
+		}
+		out[1+idx] = toc
+	}
+	outOffset := 1 + len(frames)
+	for _, frame := range frames {
+		for bit := 0; bit < frame.bits; bit++ {
+			writeBits(out[outOffset:], bit, uint64(readBit(payload, bitPos+bit)), 1)
+		}
+		bitPos += frame.bits
+		outOffset += (frame.bits + 7) / 8
 	}
 	return out, nil
 }
@@ -2242,7 +2410,7 @@ func (c *callRuntime) runAudioUplink(audio *net.UDPConn, media net.PacketConn, r
 		}
 		c.mu.Lock()
 		token := c.state.AudioToken
-		codec, pt, amr, dtmfSending, amrOctetAligned := c.state.Codec, c.payloadType, c.amr, c.dtmfSending, c.amrOctetAligned
+		codec, pt, amr, dtmfSending, amrOctetAligned, amrMode := c.state.Codec, c.payloadType, c.amr, c.dtmfSending, c.amrOctetAligned, c.amrMode
 		// The final answer or a re-INVITE may replace the early-media
 		// destination. Do not keep sending microphone audio to the old port.
 		remote = c.remoteRTP
@@ -2271,7 +2439,10 @@ func (c *callRuntime) runAudioUplink(audio *net.UDPConn, media net.PacketConn, r
 		}
 		var payload []byte
 		if codec == "AMR" {
-			payload, err = amr.encode(pcm)
+			if amr == nil {
+				continue
+			}
+			payload, err = amr.encodeMode(pcm, amrMode)
 			if err != nil {
 				c.setState("failed", err)
 				return

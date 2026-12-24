@@ -1878,3 +1878,132 @@ func TestIncomingCallSignalingEvents(t *testing.T) {
 		}
 	}
 }
+
+func TestAMRRFC4867PackingAllModesAndSID(t *testing.T) {
+	for _, ft := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8} {
+		bits, ok := amrSpeechBits(ft)
+		if !ok {
+			t.Fatalf("amrSpeechBits(%d) not ok", ft)
+		}
+		octets := (bits + 7) / 8
+		oa := make([]byte, 2+octets)
+		oa[0] = 0xf0
+		oa[1] = byte(ft<<3) | 0x04
+		for i := 0; i < octets; i++ {
+			oa[2+i] = byte(0xa5 ^ (i*19 + ft))
+		}
+		if unused := octets*8 - bits; unused > 0 {
+			oa[len(oa)-1] &= ^byte((1 << unused) - 1)
+		}
+		be, err := amrOctetAlignedToBandwidthEfficient(oa)
+		if err != nil {
+			t.Fatalf("ft=%d oa->be: %v", ft, err)
+		}
+		back, err := amrBandwidthEfficientToOctetAligned(be)
+		if err != nil {
+			t.Fatalf("ft=%d be->oa: %v", ft, err)
+		}
+		if !bytes.Equal(back, oa) {
+			t.Fatalf("ft=%d roundtrip mismatch:\n got %x\nwant %x", ft, back, oa)
+		}
+	}
+	// NO_DATA (FT=15)
+	noData := []byte{0xf0, (15 << 3) | 0x04}
+	be, err := amrOctetAlignedToBandwidthEfficient(noData)
+	if err != nil {
+		t.Fatalf("NO_DATA oa->be: %v", err)
+	}
+	back, err := amrBandwidthEfficientToOctetAligned(be)
+	if err != nil || !bytes.Equal(back, noData) {
+		t.Fatalf("NO_DATA roundtrip: got %x err=%v", back, err)
+	}
+	// Multi-frame BE <-> OA: FT=2 + FT=8
+	b2, _ := amrSpeechBits(2)
+	b8, _ := amrSpeechBits(8)
+	o2, o8 := (b2+7)/8, (b8+7)/8
+	multi := make([]byte, 1+2+o2+o8)
+	multi[0] = 0xe0
+	multi[1] = 0x80 | (2 << 3) | 0x04
+	multi[2] = (8 << 3) | 0x04
+	multi[3] = 0x55
+	multi[3+o2] = 0x3a
+	mbe, err := amrOctetAlignedToBandwidthEfficient(multi)
+	if err != nil {
+		t.Fatalf("multi oa->be: %v", err)
+	}
+	mback, err := amrBandwidthEfficientToOctetAligned(mbe)
+	if err != nil || !bytes.Equal(mback, multi) {
+		t.Fatalf("multi roundtrip mismatch: got %x want %x err=%v", mback, multi, err)
+	}
+}
+
+func TestRemoteSDPSelectsNon7AMRMode(t *testing.T) {
+	rt := &callRuntime{
+		service: &Service{cfg: Config{LocalIP: net.ParseIP("192.0.2.10")}},
+		state:   CallState{Direction: "incoming"},
+		amrMode: 7,
+	}
+	err := rt.applyRemoteSDP([]byte(
+		"v=0\r\nc=IN IP4 192.0.2.20\r\nm=audio 40000 RTP/AVP 99\r\n"+
+			"a=rtpmap:99 AMR/8000\r\na=fmtp:99 mode-set=0,2,4;octet-align=1\r\n",
+	), false)
+	if err != nil {
+		t.Fatalf("applyRemoteSDP failed: %v", err)
+	}
+	if rt.state.Codec != "AMR" || rt.amrMode != 4 || !rt.amrOctetAligned {
+		t.Fatalf("unexpected state: codec=%s mode=%d oa=%v", rt.state.Codec, rt.amrMode, rt.amrOctetAligned)
+	}
+	ans := string(rt.localSDP(40002))
+	if !strings.Contains(ans, "octet-align=1;mode-set=4;max-red=0") {
+		t.Fatalf("expected mode-set=4 in answer SDP:\n%s", ans)
+	}
+}
+
+func TestCallMediaStatsEmittedOnFinish(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		stats map[string]string
+	)
+	rt := newCallRuntime(&Service{
+		cfg: Config{
+			LocalIP: net.ParseIP("192.0.2.10"),
+			OnCallSignaling: func(event string, fields map[string]string) {
+				if event != "call_media_stats" {
+					return
+				}
+				mu.Lock()
+				stats = make(map[string]string, len(fields))
+				for k, v := range fields {
+					stats[k] = v
+				}
+				mu.Unlock()
+			},
+		},
+	})
+	rt.mu.Lock()
+	rt.state = CallState{
+		State:             "active",
+		Direction:         "incoming",
+		CallID:            "stats-call@example.test",
+		Codec:             "AMR",
+		RTPTransmitted:    120,
+		RTPReceived:       95,
+		AudioDecodeErrors: 3,
+	}
+	rt.remoteRTP = &net.UDPAddr{IP: net.ParseIP("192.0.2.20"), Port: 40000}
+	rt.payloadType = 97
+	rt.amrMode = 4
+	rt.amrOctetAligned = false
+	rt.mu.Unlock()
+
+	rt.finish("ended", nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if stats == nil {
+		t.Fatal("expected call_media_stats event on finish")
+	}
+	if stats["call_id"] != "stats-call@example.test" || stats["codec"] != "AMR" || stats["rtp_tx"] != "120" || stats["rtp_rx"] != "95" || stats["decode_err"] != "3" || stats["amr_mode"] != "4" || stats["amr_oa"] != "false" {
+		t.Fatalf("unexpected call_media_stats: %+v", stats)
+	}
+}

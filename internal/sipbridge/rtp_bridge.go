@@ -106,14 +106,16 @@ type RTPBridge struct {
 	onDTMF    func(digit string)
 	stream    PCMStream
 
-	mu       sync.RWMutex
-	peer     *net.UDPAddr
-	ssrc     uint32
-	seq      uint16
-	ts       uint32
-	closed   bool
-	lastDTMF uint32
-	hasDTMF  bool
+	mu        sync.RWMutex
+	peer      *net.UDPAddr
+	ssrc      uint32
+	seq       uint16
+	ts        uint32
+	closed    bool
+	lastDTMF  uint32
+	hasDTMF   bool
+	rxPackets uint64
+	txPackets uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -173,11 +175,12 @@ func (b *RTPBridge) recvLoop(jb *jitterBuffer) {
 			continue
 		}
 		// Symmetric RTP: learn the softphone's actual NAT/source endpoint.
+		b.mu.Lock()
+		b.rxPackets++
 		if addr != nil {
-			b.mu.Lock()
 			b.peer = addr
-			b.mu.Unlock()
 		}
+		b.mu.Unlock()
 		b.mu.RLock()
 		codecPT, dtmfPT := b.codecPT, b.dtmfPT
 		b.mu.RUnlock()
@@ -268,8 +271,21 @@ func (b *RTPBridge) sendLoop() {
 			SSRC:        ssrc,
 			Payload:     encoded,
 		})
-		_, _ = b.conn.WriteToUDP(raw, peer)
+		if _, err := b.conn.WriteToUDP(raw, peer); err == nil {
+			b.mu.Lock()
+			b.txPackets++
+			b.mu.Unlock()
+		}
 	}
+}
+
+func (b *RTPBridge) Stats() (rx, tx uint64, peer string) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.peer != nil {
+		peer = b.peer.String()
+	}
+	return b.rxPackets, b.txPackets, peer
 }
 
 func (b *RTPBridge) Close() {

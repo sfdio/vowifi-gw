@@ -44,7 +44,32 @@ func newAMRNBCodec() (*amrNBCodec, error) {
 // encode converts one 20 ms, 8 kHz, mono PCM frame into one RFC 4867
 // octet-aligned AMR-NB RTP payload. Mode 7 is AMR 12.2 kbit/s, the mode
 // selected by the CTExcel/EE media gateway.
+func amrNBModeEnum(mode int) C.enum_Mode {
+	switch mode {
+	case 0:
+		return C.MR475
+	case 1:
+		return C.MR515
+	case 2:
+		return C.MR59
+	case 3:
+		return C.MR67
+	case 4:
+		return C.MR74
+	case 5:
+		return C.MR795
+	case 6:
+		return C.MR102
+	default:
+		return C.MR122
+	}
+}
+
 func (c *amrNBCodec) encode(pcm []byte) ([]byte, error) {
+	return c.encodeMode(pcm, 7)
+}
+
+func (c *amrNBCodec) encodeMode(pcm []byte, mode int) ([]byte, error) {
 	if len(pcm) != 320 {
 		return nil, fmt.Errorf("imscore: AMR-NB requires 160 PCM samples, got %d bytes", len(pcm))
 	}
@@ -58,7 +83,7 @@ func (c *amrNBCodec) encode(pcm []byte) ([]byte, error) {
 		samples[index] = C.short(int16(binary.LittleEndian.Uint16(pcm[index*2:])))
 	}
 	var storage [64]C.uchar
-	length := int(C.Encoder_Interface_Encode(c.encoder, C.MR122, &samples[0], &storage[0], 1))
+	length := int(C.Encoder_Interface_Encode(c.encoder, amrNBModeEnum(mode), &samples[0], &storage[0], 1))
 	if length <= 1 || length > len(storage) {
 		return nil, fmt.Errorf("imscore: AMR-NB encoder returned %d bytes", length)
 	}

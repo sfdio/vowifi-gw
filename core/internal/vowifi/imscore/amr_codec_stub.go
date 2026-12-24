@@ -16,6 +16,10 @@ func (c *amrNBCodec) encode([]byte) ([]byte, error) {
 	return nil, fmt.Errorf("imscore: AMR-NB encoder is unavailable")
 }
 
+func (c *amrNBCodec) encodeMode([]byte, int) ([]byte, error) {
+	return nil, fmt.Errorf("imscore: AMR-NB encoder is unavailable")
+}
+
 func (c *amrNBCodec) decode([]byte) ([]byte, error) {
 	return nil, fmt.Errorf("imscore: AMR-NB decoder is unavailable")
 }

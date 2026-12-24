@@ -602,10 +602,10 @@ func (c *callRuntime) negotiatedLocalSDP(port int) []byte {
 	}
 	c.mu.Lock()
 	sessionID, version := c.nextSDPOriginLocked()
-	codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, remoteHasPrecond := c.state.Codec, c.payloadType, c.dtmfPayload, c.dtmfReady, c.amrOctetAligned, c.remoteHasPreconditions
+	codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, amrMode, remoteHasPrecond := c.state.Codec, c.payloadType, c.dtmfPayload, c.dtmfReady, c.amrOctetAligned, c.amrMode, c.remoteHasPreconditions
 	direction := answerDirection(c.remoteDirection)
 	c.mu.Unlock()
-	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, direction, remoteHasPrecond)
+	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, amrMode, direction, remoteHasPrecond)
 }
 
 type mediaNegotiationSnapshot struct {
@@ -614,6 +614,7 @@ type mediaNegotiationSnapshot struct {
 	mediaReady             bool
 	payloadType            byte
 	amrOctetAligned        bool
+	amrMode                int
 	dtmfReady              bool
 	dtmfPayload            byte
 	remoteDirection        string
@@ -623,12 +624,12 @@ type mediaNegotiationSnapshot struct {
 }
 
 func (c *callRuntime) snapshotMediaLocked() mediaNegotiationSnapshot {
-	return mediaNegotiationSnapshot{c.remoteRTP, c.state.Codec, c.state.MediaReady, c.payloadType, c.amrOctetAligned, c.dtmfReady, c.dtmfPayload, c.remoteDirection, c.state.Hold, c.remoteHasPreconditions, c.remotePrecondUnmet}
+	return mediaNegotiationSnapshot{c.remoteRTP, c.state.Codec, c.state.MediaReady, c.payloadType, c.amrOctetAligned, c.amrMode, c.dtmfReady, c.dtmfPayload, c.remoteDirection, c.state.Hold, c.remoteHasPreconditions, c.remotePrecondUnmet}
 }
 
 func (c *callRuntime) restoreMediaLocked(s mediaNegotiationSnapshot) {
 	c.remoteRTP, c.state.Codec, c.state.MediaReady = s.remoteRTP, s.codec, s.mediaReady
-	c.payloadType, c.amrOctetAligned = s.payloadType, s.amrOctetAligned
+	c.payloadType, c.amrOctetAligned, c.amrMode = s.payloadType, s.amrOctetAligned, s.amrMode
 	c.dtmfReady, c.dtmfPayload = s.dtmfReady, s.dtmfPayload
 	c.remoteDirection, c.state.Hold = s.remoteDirection, s.hold
 	c.remoteHasPreconditions, c.remotePrecondUnmet = s.remoteHasPreconditions, s.remotePrecondUnmet
