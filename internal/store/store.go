@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -107,6 +108,18 @@ func Open(path string) (*Store, error) {
 		return nil, errors.New("store: database path is empty")
 	}
 	if path != ":memory:" {
+		if _, statErr := os.Stat(path); statErr == nil {
+			insp, iErr := InspectDatabaseReadOnly(context.Background(), path)
+			if iErr != nil {
+				return nil, fmt.Errorf("store: inspect %s: %w", path, iErr)
+			}
+			switch insp.Kind {
+			case DBKindLegacyVowifid, DBKindMixedLegacy:
+				return nil, fmt.Errorf("%w: refused to open %s (%s)", ErrLegacyVowifidDB, path, insp.Message)
+			case DBKindV2, DBKindUnsupportedVersion:
+				return nil, fmt.Errorf("%w: database %s is %s (%s)", ErrUnsupportedSchemaVersion, path, insp.Kind, insp.Message)
+			}
+		}
 		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 			return nil, fmt.Errorf("store: mkdir %s: %w", filepath.Dir(path), err)
 		}

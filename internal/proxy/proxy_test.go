@@ -160,3 +160,45 @@ func TestReloadImmediateExitReturnsError(t *testing.T) {
 		t.Fatal("expected Running=false after immediate child exit")
 	}
 }
+
+func TestResolveForCardStrategyA(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "sa.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := NewManager(st, t.TempDir(), "nonexistent-sing-box", nil)
+	pGB, err := st.CreateProxy(store.Proxy{Name: "GB", Protocol: "socks", OutboundJSON: `{"type":"direct"}`, Country: "gb", LocalPort: 24010, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Explicit direct succeeds even when sing-box is down.
+	if addr, _, mode, _, err := m.ResolveForCard(store.SimCard{MCC: "310", ProxyMode: "direct"}); err != nil || addr != "" || mode != "direct" {
+		t.Fatalf("direct failed: addr=%q mode=%q err=%v", addr, mode, err)
+	}
+	// proxy mode with empty proxy_id MUST wait (never fall back to direct!).
+	if _, _, _, _, err := m.ResolveForCard(store.SimCard{MCC: "310", ProxyMode: "proxy", ProxyID: ""}); !strings.Contains(err.Error(), ErrWaitingProxy.Error()) {
+		t.Fatalf("expected ErrWaitingProxy for empty proxy_id, got %v", err)
+	}
+	// auto mode MUST NOT use country-tag match (GB proxy exists with country="gb", no country_exits row).
+	if _, _, _, _, err := m.ResolveForCard(store.SimCard{MCC: "234", ProxyMode: "auto"}); !strings.Contains(err.Error(), ErrWaitingProxy.Error()) {
+		t.Fatalf("expected ErrWaitingProxy when country_exits unmapped, got %v", err)
+	}
+	// auto mode with unknown MCC MUST wait.
+	if _, _, _, _, err := m.ResolveForCard(store.SimCard{MCC: "", ProxyMode: "auto"}); !strings.Contains(err.Error(), ErrWaitingProxy.Error()) {
+		t.Fatalf("expected ErrWaitingProxy for unknown MCC, got %v", err)
+	}
+	// auto mode with explicit country_exits but sing-box not running MUST wait.
+	_ = st.SetCountryExits(map[string]string{"gb": pGB.ID})
+	if _, _, _, _, err := m.ResolveForCard(store.SimCard{MCC: "234", ProxyMode: "auto"}); !strings.Contains(err.Error(), ErrWaitingProxy.Error()) {
+		t.Fatalf("expected ErrWaitingProxy when sing-box not running, got %v", err)
+	}
+	// When sing-box is running, explicit country_exits succeeds.
+	m.mu.Lock()
+	m.running = true
+	m.mu.Unlock()
+	addr, name, mode, _, err := m.ResolveForCard(store.SimCard{MCC: "234", ProxyMode: "auto"})
+	if err != nil || addr != "127.0.0.1:24010" || name != "GB" || mode != "country:gb" {
+		t.Fatalf("expected explicit mapping ok when running, got addr=%q name=%q mode=%q err=%v", addr, name, mode, err)
+	}
+}

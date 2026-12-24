@@ -564,14 +564,17 @@ func (m *Manager) DisableLine(lineID string) error {
 
 func matchesReader(l store.Line, usbPath, readerName string) bool {
 	port := strings.TrimSpace(usbPath)
-	if port != "" && strings.EqualFold(strings.TrimSpace(l.ReaderPort), port) {
-		return true
+	linePort := strings.TrimSpace(l.ReaderPort)
+	if port != "" && linePort != "" {
+		// Strictly match physical USB path; never fall back to reader name.
+		return strings.EqualFold(linePort, port)
+	}
+	if port != "" || linePort != "" {
+		return false
 	}
 	name := strings.TrimSpace(readerName)
-	if name != "" && strings.TrimSpace(l.ReaderName) == name {
-		return true
-	}
-	return false
+	lineName := strings.TrimSpace(l.ReaderName)
+	return name != "" && lineName != "" && lineName == name
 }
 
 // ActiveLinesForReader returns IDs of currently running lines bound to the reader.

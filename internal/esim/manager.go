@@ -78,11 +78,15 @@ type Notification struct {
 }
 
 type Overview struct {
-	Reader        pcsc.ReaderInfo `json:"reader"`
-	ActiveLines   []string        `json:"active_lines"`
-	Chip          ChipInfo        `json:"chip"`
-	Profiles      []Profile       `json:"profiles"`
-	Notifications []Notification  `json:"notifications"`
+	Reader                 pcsc.ReaderInfo `json:"reader"`
+	ActiveLines            []string        `json:"active_lines"`
+	Chip                   ChipInfo        `json:"chip"`
+	Profiles               []Profile       `json:"profiles"`
+	ProfileListOK          bool            `json:"profile_list_ok"`
+	ProfileListError       string          `json:"profile_list_error,omitempty"`
+	EnabledProfileCount    int             `json:"enabled_profile_count"`
+	HasUnknownProfileState bool            `json:"has_unknown_profile_state,omitempty"`
+	Notifications          []Notification  `json:"notifications"`
 }
 
 type DownloadRequest struct {
@@ -537,6 +541,32 @@ func parseChipInfo(raw json.RawMessage) ChipInfo {
 	return info
 }
 
+func parseProfileListStrict(raw json.RawMessage) ([]Profile, int, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, 0, false, errors.New("lpac profile list returned empty or null data")
+	}
+	if trimmed[0] != '[' {
+		return nil, 0, false, fmt.Errorf("lpac profile list returned non-array JSON payload")
+	}
+	var list []Profile
+	if err := json.Unmarshal(trimmed, &list); err != nil {
+		return nil, 0, false, fmt.Errorf("invalid lpac profile list JSON: %w", err)
+	}
+	enabledCount := 0
+	hasUnknown := false
+	for _, p := range list {
+		switch strings.ToLower(strings.TrimSpace(p.State)) {
+		case "enabled":
+			enabledCount++
+		case "disabled":
+		default:
+			hasUnknown = true
+		}
+	}
+	return list, enabledCount, hasUnknown, nil
+}
+
 func (m *Manager) Overview(ctx context.Context, target Target) (Overview, error) {
 	chipRaw, _, reader, err := m.runLPAC(ctx, target, "", true, 30*time.Second, "chip", "info")
 	if err != nil {
@@ -553,13 +583,20 @@ func (m *Manager) Overview(ctx context.Context, target Target) (Overview, error)
 		Profiles:      []Profile{},
 		Notifications: []Notification{},
 	}
-	if profRaw, _, _, pErr := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "list"); pErr == nil {
-		var list []Profile
-		if json.Unmarshal(profRaw, &list) == nil && list != nil {
-			ov.Profiles = list
-		}
-	} else {
+	profRaw, _, _, pErr := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "list")
+	if pErr != nil {
+		ov.ProfileListOK = false
+		ov.ProfileListError = pErr.Error()
 		m.logger.Warn("lpac profile list failed", "reader", reader.Name, "error", pErr)
+	} else if list, enabledCount, hasUnknown, parseErr := parseProfileListStrict(profRaw); parseErr != nil {
+		ov.ProfileListOK = false
+		ov.ProfileListError = parseErr.Error()
+		m.logger.Warn("lpac profile list invalid", "reader", reader.Name, "error", parseErr)
+	} else {
+		ov.ProfileListOK = true
+		ov.Profiles = list
+		ov.EnabledProfileCount = enabledCount
+		ov.HasUnknownProfileState = hasUnknown
 	}
 	if notifRaw, _, _, nErr := m.runLPAC(ctx, target, "", true, 30*time.Second, "notification", "list"); nErr == nil {
 		var list []Notification

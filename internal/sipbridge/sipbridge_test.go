@@ -1331,6 +1331,16 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 
 	pcm := &fakePCM{readCh: make(chan []byte, 16)}
 	bridge := NewRTPBridge(bConn, bPort, pool, peerConn.LocalAddr().(*net.UDPAddr), PayloadG722, 101, pcm, nil)
+	txCh := make(chan struct {
+		pkt    RTPPacket
+		sentAt time.Time
+	}, 64)
+	bridge.SetTxObserver(func(pkt RTPPacket, sentAt time.Time) {
+		txCh <- struct {
+			pkt    RTPPacket
+			sentAt time.Time
+		}{pkt: pkt, sentAt: sentAt}
+	})
 	bridge.Start()
 	defer bridge.Close()
 
@@ -1347,22 +1357,32 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Read 3 consecutive comfort-silence warmup packets while no carrier PCM arrives.
+	// 2. Read 3 consecutive comfort-silence warmup packets while no carrier PCM arrives,
+	// checking deterministic send-side spacing via SetTxObserver.
 	buf := make([]byte, 512)
 	var prevSeq uint16
 	var prevTS uint32
 	var prevAt time.Time
+	readTx := func() (RTPPacket, time.Time) {
+		select {
+		case ev := <-txCh:
+			return ev.pkt, ev.sentAt
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for txObserver packet")
+			return RTPPacket{}, time.Time{}
+		}
+	}
 	for i := 0; i < 3; i++ {
 		_ = peerConn.SetReadDeadline(time.Now().Add(time.Second))
 		n, _, err := peerConn.ReadFromUDP(buf)
 		if err != nil {
 			t.Fatalf("read comfort packet %d: %v", i, err)
 		}
-		now := time.Now()
 		pkt, err := DecodeRTP(buf[:n])
 		if err != nil {
 			t.Fatalf("decode comfort packet %d: %v", i, err)
 		}
+		_, sentAt := readTx()
 		if i == 0 {
 			if !pkt.Marker {
 				t.Fatalf("expected Marker=true on first comfort packet")
@@ -1377,11 +1397,11 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 			if pkt.Timestamp != prevTS+SamplesPerFrame {
 				t.Fatalf("comfort ts gap: got %d, want %d", pkt.Timestamp, prevTS+SamplesPerFrame)
 			}
-			if gap := now.Sub(prevAt); gap < 12*time.Millisecond {
-				t.Fatalf("comfort spacing too short at packet %d: %v", i, gap)
+			if gap := sentAt.Sub(prevAt); gap < 12*time.Millisecond {
+				t.Fatalf("comfort send spacing too short at packet %d: %v", i, gap)
 			}
 		}
-		prevSeq, prevTS, prevAt = pkt.Sequence, pkt.Timestamp, now
+		prevSeq, prevTS, prevAt = pkt.Sequence, pkt.Timestamp, sentAt
 	}
 	var st BridgeStats
 	for wait := 0; wait < 100; wait++ {
@@ -1411,11 +1431,11 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read transition packet: %v", err)
 		}
-		now := time.Now()
 		pkt, err := DecodeRTP(buf[:n])
 		if err != nil {
 			t.Fatalf("decode transition packet: %v", err)
 		}
+		_, sentAt := readTx()
 		if pkt.Marker {
 			t.Fatalf("expected Marker=false across comfort->speech transition (seq=%d)", pkt.Sequence)
 		}
@@ -1425,10 +1445,10 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 		if pkt.Timestamp != prevTS+SamplesPerFrame {
 			t.Fatalf("transition ts gap: got %d, want %d", pkt.Timestamp, prevTS+SamplesPerFrame)
 		}
-		if gap := now.Sub(prevAt); gap < 10*time.Millisecond {
-			t.Fatalf("transition burst too fast: %v", gap)
+		if gap := sentAt.Sub(prevAt); gap < 10*time.Millisecond {
+			t.Fatalf("transition send burst too fast: %v", gap)
 		}
-		prevSeq, prevTS, prevAt = pkt.Sequence, pkt.Timestamp, now
+		prevSeq, prevTS, prevAt = pkt.Sequence, pkt.Timestamp, sentAt
 		if bridge.ExtendedStats().TxVoice >= 5 {
 			break
 		}

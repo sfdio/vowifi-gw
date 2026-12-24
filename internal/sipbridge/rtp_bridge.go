@@ -175,6 +175,7 @@ type RTPBridge struct {
 	dlMaxGapMs   int64
 	ulJB         *jitterBuffer
 	dlJB         *jitterBuffer
+	txObserver   func(pkt RTPPacket, sentAt time.Time)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -220,6 +221,14 @@ func (b *RTPBridge) SetHold(held bool) {
 		b.resumeMarker = true
 	}
 	b.held = held
+	b.mu.Unlock()
+}
+
+// SetTxObserver registers an optional callback invoked right when dlSendLoop
+// transmits an RTP packet, enabling deterministic send-side pacing verification.
+func (b *RTPBridge) SetTxObserver(fn func(pkt RTPPacket, sentAt time.Time)) {
+	b.mu.Lock()
+	b.txObserver = fn
 	b.mu.Unlock()
 }
 
@@ -646,15 +655,17 @@ func (b *RTPBridge) dlSendLoop(dlJB *jitterBuffer) {
 				}
 				encoded = EncodePCMFrame(pcm, pt)
 			}
-			raw := EncodeRTP(RTPPacket{
+			pktOut := RTPPacket{
 				Marker:      marker,
 				PayloadType: pt,
 				Sequence:    seq,
 				Timestamp:   ts,
 				SSRC:        ssrc,
 				Payload:     encoded,
-			})
+			}
+			raw := EncodeRTP(pktOut)
 			if _, err := b.conn.WriteToUDP(raw, peer); err == nil {
+				sentAt := time.Now()
 				b.mu.Lock()
 				b.txPackets++
 				if voice {
@@ -666,7 +677,11 @@ func (b *RTPBridge) dlSendLoop(dlJB *jitterBuffer) {
 				if isUnderflow {
 					b.txUnderflows++
 				}
+				obs := b.txObserver
 				b.mu.Unlock()
+				if obs != nil {
+					obs(pktOut, sentAt)
+				}
 			}
 		}
 	}

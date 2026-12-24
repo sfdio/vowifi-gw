@@ -394,6 +394,77 @@ func (m *Manager) Close() error {
 	return nil
 }
 
+var ErrWaitingProxy = errors.New("proxy: waiting for configured egress")
+
+// ResolveForCard enforces Proxy Strategy A for v2 reader-centric cards:
+// only explicit proxy_mode="direct" permits direct egress; proxy mode with
+// empty/missing/disabled proxy_id, or auto mode with unknown MCC, unmapped
+// country_exits, or unhealthy proxy/sing-box always returns ErrWaitingProxy
+// and never falls back to country-tag matching or direct egress.
+func (m *Manager) ResolveForCard(card store.SimCard) (addr string, proxyName string, resolvedMode string, reason string, err error) {
+	mode := strings.ToLower(strings.TrimSpace(card.ProxyMode))
+	if mode == "direct" {
+		return "", "direct", "direct", "", nil
+	}
+	running := m.Status().Running
+	if mode == "proxy" {
+		pid := strings.TrimSpace(card.ProxyID)
+		if pid == "" {
+			return "", "", "proxy", "proxy_id is required in proxy mode", fmt.Errorf("%w: proxy_id is required in proxy mode", ErrWaitingProxy)
+		}
+		p, gErr := m.store.GetProxy(pid)
+		if gErr != nil {
+			r := fmt.Sprintf("proxy %s not found: %v", pid, gErr)
+			return "", "", "proxy", r, fmt.Errorf("%w: %s", ErrWaitingProxy, r)
+		}
+		if !p.Enabled || p.LocalPort < minLocalPort || p.LocalPort > maxLocalPort {
+			r := fmt.Sprintf("proxy %s is disabled or has no local port", p.Name)
+			return "", p.Name, "proxy", r, fmt.Errorf("%w: %s", ErrWaitingProxy, r)
+		}
+		if !running {
+			r := fmt.Sprintf("sing-box is not running for proxy %s", p.Name)
+			return "", p.Name, "proxy", r, fmt.Errorf("%w: %s", ErrWaitingProxy, r)
+		}
+		return fmt.Sprintf("127.0.0.1:%d", p.LocalPort), p.Name, "proxy", "", nil
+	}
+	// auto mode: strictly explicit country_exits mapping only.
+	country := MCCCountry(card.MCC)
+	if country == "" {
+		r := fmt.Sprintf("unknown MCC %q under auto mode", card.MCC)
+		return "", "", "auto", r, fmt.Errorf("%w: %s", ErrWaitingProxy, r)
+	}
+	exits, lErr := m.store.ListCountryExits()
+	if lErr != nil {
+		r := fmt.Sprintf("failed to load country_exits: %v", lErr)
+		return "", "", "country:" + country, r, fmt.Errorf("%w: %s", ErrWaitingProxy, r)
+	}
+	var mappedProxyID string
+	for _, ce := range exits {
+		if strings.EqualFold(strings.TrimSpace(ce.CountryCode), country) {
+			mappedProxyID = strings.TrimSpace(ce.ProxyID)
+			break
+		}
+	}
+	if mappedProxyID == "" {
+		r := fmt.Sprintf("no explicit country_exits mapping for %s", country)
+		return "", "", "country:" + country, r, fmt.Errorf("%w: %s", ErrWaitingProxy, r)
+	}
+	p, gErr := m.store.GetProxy(mappedProxyID)
+	if gErr != nil {
+		r := fmt.Sprintf("country exit proxy %s for %s not found: %v", mappedProxyID, country, gErr)
+		return "", "", "country:" + country, r, fmt.Errorf("%w: %s", ErrWaitingProxy, r)
+	}
+	if !p.Enabled || p.LocalPort < minLocalPort || p.LocalPort > maxLocalPort {
+		r := fmt.Sprintf("country exit proxy %s for %s is disabled or has no local port", p.Name, country)
+		return "", p.Name, "country:" + country, r, fmt.Errorf("%w: %s", ErrWaitingProxy, r)
+	}
+	if !running {
+		r := fmt.Sprintf("sing-box is not running for country exit %s (%s)", country, p.Name)
+		return "", p.Name, "country:" + country, r, fmt.Errorf("%w: %s", ErrWaitingProxy, r)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", p.LocalPort), p.Name, "country:" + country, "", nil
+}
+
 // ResolveForLine returns the loopback SOCKS5 "127.0.0.1:<port>" string (without
 // socks5:// scheme, matching core/proxy.go), human-readable label, and resolved mode.
 func (m *Manager) ResolveForLine(line store.Line) (addr string, proxyName string, resolvedMode string, err error) {

@@ -30,13 +30,14 @@ import (
 var staticFS embed.FS
 
 type Config struct {
-	ListenAddr    string
-	Version       string
-	AdminPassword string
-	SIPPort       int
-	SIPAdvertise  string
-	RTPStart      int
-	RTPEnd        int
+	ListenAddr      string
+	Version         string
+	AdminPassword   string
+	SIPPort         int
+	SIPAdvertise    string
+	SIPAdvertiseEnv string
+	RTPStart        int
+	RTPEnd          int
 }
 
 type Server struct {
@@ -920,6 +921,24 @@ func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": calls})
 }
 
+func (s *Server) effectiveSIPAdvertise() (effective, source string) {
+	if envIP := strings.TrimSpace(s.cfg.SIPAdvertiseEnv); envIP != "" {
+		return envIP, "env"
+	}
+	if s.sip != nil {
+		if live := strings.TrimSpace(s.sip.AdvertiseIP()); live != "" {
+			return live, "db"
+		}
+	}
+	if saved, err := s.store.GetSetting("sip_advertise_ip"); err == nil && strings.TrimSpace(saved) != "" {
+		return strings.TrimSpace(saved), "db"
+	}
+	if cfgIP := strings.TrimSpace(s.cfg.SIPAdvertise); cfgIP != "" {
+		return cfgIP, "db"
+	}
+	return "", "auto"
+}
+
 func (s *Server) handleSIPStatus(w http.ResponseWriter, _ *http.Request) {
 	lines, _ := s.store.ListLines()
 	exts := make([]map[string]any, 0, len(lines))
@@ -936,12 +955,15 @@ func (s *Server) handleSIPStatus(w http.ResponseWriter, _ *http.Request) {
 	if s.sip != nil {
 		regs = s.sip.Registrations()
 	}
+	effAdv, advSrc := s.effectiveSIPAdvertise()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"port":          s.cfg.SIPPort,
-		"advertise_ip":  s.cfg.SIPAdvertise,
-		"rtp_range":     fmt.Sprintf("%d-%d", s.cfg.RTPStart, s.cfg.RTPEnd),
-		"extensions":    exts,
-		"registrations": regs,
+		"port":                    s.cfg.SIPPort,
+		"advertise_ip":            effAdv,
+		"sip_advertise_effective": effAdv,
+		"sip_advertise_source":    advSrc,
+		"rtp_range":               fmt.Sprintf("%d-%d", s.cfg.RTPStart, s.cfg.RTPEnd),
+		"extensions":              exts,
+		"registrations":           regs,
 	})
 }
 
@@ -991,10 +1013,15 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if all["sip_advertise_ip"] == "" {
-		all["sip_advertise_ip"] = s.cfg.SIPAdvertise
+	effAdv, advSrc := s.effectiveSIPAdvertise()
+	if all["sip_advertise_ip"] == "" && effAdv != "" {
+		all["sip_advertise_ip"] = effAdv
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"settings": all})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings":                all,
+		"sip_advertise_effective": effAdv,
+		"sip_advertise_source":    advSrc,
+	})
 }
 
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
@@ -1007,15 +1034,24 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	for k, v := range req.Settings {
 		k = strings.TrimSpace(k)
-		if k == "sip_advertise_ip" {
-			s.cfg.SIPAdvertise = strings.TrimSpace(v)
-		}
+		val := strings.TrimSpace(v)
 		if k != "" {
-			if err := s.store.SetSetting(k, strings.TrimSpace(v)); err != nil {
+			if err := s.store.SetSetting(k, val); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
 			}
 		}
+		if k == "sip_advertise_ip" && strings.TrimSpace(s.cfg.SIPAdvertiseEnv) == "" {
+			s.cfg.SIPAdvertise = val
+			if s.sip != nil {
+				s.sip.SetAdvertiseIP(val)
+			}
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	effAdv, advSrc := s.effectiveSIPAdvertise()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                      true,
+		"sip_advertise_effective": effAdv,
+		"sip_advertise_source":    advSrc,
+	})
 }

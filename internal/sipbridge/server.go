@@ -119,11 +119,13 @@ type Server struct {
 	udpConn net.PacketConn
 	tcpLn   net.Listener
 
-	mu     sync.RWMutex
-	regs   map[string][]Registration // lineID -> bindings
-	calls  map[string]*activeCall    // sipCallID -> call
-	nonces map[string]time.Time
-	seqID  uint32
+	mu            sync.RWMutex
+	advIPOverride string
+	advIPSet      bool
+	regs          map[string][]Registration // lineID -> bindings
+	calls         map[string]*activeCall    // sipCallID -> call
+	nonces        map[string]time.Time
+	seqID         uint32
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -156,19 +158,21 @@ func NewServer(cfg Config, controller LineController, logger *slog.Logger) (*Ser
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:        cfg,
-		controller: controller,
-		logger:     logger,
-		pool:       NewPortPool(cfg.RTPStart, cfg.RTPEnd),
-		ua:         ua,
-		srv:        srv,
-		cli:        cli,
-		regs:       make(map[string][]Registration),
-		calls:      make(map[string]*activeCall),
-		nonces:     make(map[string]time.Time),
-		seqID:      uint32(time.Now().Unix()),
-		ctx:        ctx,
-		cancel:     cancel,
+		cfg:           cfg,
+		advIPOverride: strings.TrimSpace(cfg.AdvertiseIP),
+		advIPSet:      true,
+		controller:    controller,
+		logger:        logger,
+		pool:          NewPortPool(cfg.RTPStart, cfg.RTPEnd),
+		ua:            ua,
+		srv:           srv,
+		cli:           cli,
+		regs:          make(map[string][]Registration),
+		calls:         make(map[string]*activeCall),
+		nonces:        make(map[string]time.Time),
+		seqID:         uint32(time.Now().Unix()),
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 	srv.OnOptions(s.handleOptions)
 	srv.OnRegister(s.handleRegister)
@@ -265,8 +269,28 @@ func routeLocalIP(remoteAddr string) string {
 	return ""
 }
 
+// SetAdvertiseIP updates the SIP advertise IP used for subsequent SDP,
+// Contact, and Via headers without restarting the server.
+func (s *Server) SetAdvertiseIP(ip string) {
+	s.mu.Lock()
+	s.advIPOverride = strings.TrimSpace(ip)
+	s.advIPSet = true
+	s.mu.Unlock()
+}
+
+// AdvertiseIP returns the currently configured SIP advertise IP override.
+func (s *Server) AdvertiseIP() string {
+	s.mu.RLock()
+	ip := s.advIPOverride
+	if !s.advIPSet {
+		ip = strings.TrimSpace(s.cfg.AdvertiseIP)
+	}
+	s.mu.RUnlock()
+	return ip
+}
+
 func (s *Server) advertiseIP(remoteAddr string) string {
-	cfgIP := strings.TrimSpace(s.cfg.AdvertiseIP)
+	cfgIP := strings.TrimSpace(s.AdvertiseIP())
 	if remoteAddr != "" && (cfgIP == "" || isLocalHostIP(cfgIP)) {
 		if routed := routeLocalIP(remoteAddr); routed != "" {
 			return routed

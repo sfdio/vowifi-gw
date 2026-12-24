@@ -344,3 +344,37 @@ func TestTwoPartSMSReassembly(t *testing.T) {
 		t.Fatalf("expected one assembled SMS 你好, got %+v", rows)
 	}
 }
+
+func TestSameNameDifferentUSBPathIsolation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "iso.db")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	l1, err := db.CreateLine(store.Line{ID: "L1", Name: "Card1", Enabled: true, ReaderPort: "1-9", ReaderName: "AK9563 00 00"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2, err := db.CreateLine(store.Line{ID: "L2", Name: "Card2", Enabled: true, ReaderPort: "1-12", ReaderName: "AK9563 00 00"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(db, nil, proxy.NewManager(db, t.TempDir(), "missing", nil), nil)
+	defer m.Close()
+	rt1 := &lineRuntime{mgr: m, lineID: l1.ID, line: l1}
+	rt1.engine = mobilecore.NewEngine(rt1)
+	rt2 := &lineRuntime{mgr: m, lineID: l2.ID, line: l2}
+	rt2.engine = mobilecore.NewEngine(rt2)
+	m.runtimes[l1.ID] = rt1
+	m.runtimes[l2.ID] = rt2
+
+	// Operating on USB 1-12 with the shared ReaderName must NOT stop USB 1-9.
+	stopped := m.StopLinesForReader("1-12", "AK9563 00 00")
+	if len(stopped) != 1 || stopped[0] != l2.ID {
+		t.Fatalf("expected only L2 stopped, got %v", stopped)
+	}
+	if !m.IsLineRunning(l1.ID) || m.IsLineRunning(l2.ID) {
+		t.Fatalf("expected L1 running and L2 stopped, got L1=%v L2=%v", m.IsLineRunning(l1.ID), m.IsLineRunning(l2.ID))
+	}
+}

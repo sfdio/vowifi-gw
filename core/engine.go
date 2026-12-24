@@ -57,8 +57,11 @@ type cardConfig struct {
 
 type engineConfig struct {
 	cardConfig
+	APN                       string `json:"apn,omitempty"`
 	IMEI                      string `json:"imei"`
+	CardIMEI                  string `json:"card_imei,omitempty"`
 	UserAgent                 string `json:"user_agent,omitempty"`
+	CardUserAgent             string `json:"card_user_agent,omitempty"`
 	ValidateRemoteCertificate *bool  `json:"validate_remote_certificate,omitempty"`
 	EPDG                      string `json:"epdg"`
 	EPDGPort                  int    `json:"epdg_port"`
@@ -306,9 +309,9 @@ func (e *Engine) serve(run *runningSession) {
 	info := &vowifi.SIMInfo{IMSI: config.IMSI, ICCID: config.ICCID, MCC: config.MCC, MNC: config.MNC, MSISDN: config.MSISDN, PrivateIdentity: config.PrivateIdentity, PublicIdentity: config.PublicIdentity, HomeDomain: config.HomeDomain, SMSC: config.SMSC, SMSCTarget: config.SMSCTarget}
 	effective, err := resolveReaderVoWiFiEffectiveConfig(profile, override, matched, info, config.EPDG, config.EPDGPort, config.IMEI)
 	if err == nil {
-		if ua := strings.TrimSpace(config.UserAgent); ua != "" {
-			effective.IMSUserAgent = ua
-		}
+		err = applyCardOverrides(effective, config.APN, config.CardIMEI, config.CardUserAgent, config.UserAgent)
+	}
+	if err == nil {
 		if config.ValidateRemoteCertificate != nil {
 			effective.ValidateRemoteCertificate = *config.ValidateRemoteCertificate
 		}

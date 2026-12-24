@@ -17,6 +17,7 @@ import (
 	"github.com/sfdio/vowifi-gw/internal/gateway"
 	"github.com/sfdio/vowifi-gw/internal/pcsc"
 	"github.com/sfdio/vowifi-gw/internal/proxy"
+	"github.com/sfdio/vowifi-gw/internal/sipbridge"
 	"github.com/sfdio/vowifi-gw/internal/store"
 )
 
@@ -250,5 +251,49 @@ func TestWebAPIEndToEndAndRedaction(t *testing.T) {
 	}
 	if gwMgr.IsLineRunning(createdLine.ID) {
 		t.Fatalf("stopped line %s should not be auto-started by update", createdLine.ID)
+	}
+}
+
+func TestSIPAdvertiseIPHotUpdateAndSource(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "adv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pxMgr := proxy.NewManager(st, t.TempDir(), "missing", nil)
+	gwMgr := gateway.NewManager(st, nil, pxMgr, nil)
+	defer gwMgr.Close()
+	sipSrv, err := sipbridge.NewServer(sipbridge.Config{ListenPort: 0, AdvertiseIP: "192.168.0.10", RTPStart: 27100, RTPEnd: 27110}, gwMgr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sipSrv.Close()
+
+	// DB-backed hot update when env var is empty
+	ws := NewServer(Config{SIPPort: 5068, SIPAdvertise: "192.168.0.10"}, st, nil, pxMgr, gwMgr, sipSrv, nil, nil)
+	h := ws.Handler()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"settings":{"sip_advertise_ip":"192.168.0.99"}}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := sipSrv.AdvertiseIP(); got != "192.168.0.99" {
+		t.Fatalf("expected live SetAdvertiseIP=192.168.0.99, got %q", got)
+	}
+	var putResp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &putResp)
+	if putResp["sip_advertise_effective"] != "192.168.0.99" || putResp["sip_advertise_source"] != "db" {
+		t.Fatalf("unexpected putResp: %+v", putResp)
+	}
+
+	// Env var overrides DB value and reports source="env"
+	wsEnv := NewServer(Config{SIPPort: 5068, SIPAdvertise: "10.0.0.1", SIPAdvertiseEnv: "10.0.0.1"}, st, nil, pxMgr, gwMgr, sipSrv, nil, nil)
+	rec2 := httptest.NewRecorder()
+	wsEnv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/sip/status", nil))
+	var sipResp map[string]any
+	_ = json.Unmarshal(rec2.Body.Bytes(), &sipResp)
+	if sipResp["sip_advertise_effective"] != "10.0.0.1" || sipResp["sip_advertise_source"] != "env" {
+		t.Fatalf("expected env source override, got %+v", sipResp)
 	}
 }

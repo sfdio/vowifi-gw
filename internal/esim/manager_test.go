@@ -411,3 +411,54 @@ echo '{"type":"lpa","payload":{"code":0,"message":"success","data":null}}'
 		t.Fatal("expected EnableProfile to call ResumeMatchingLinesForReader")
 	}
 }
+
+func TestOverviewProfileListStrictStatus(t *testing.T) {
+	cases := []struct {
+		name        string
+		code        int
+		data        string
+		wantOK      bool
+		wantEnabled int
+		wantUnknown bool
+	}{
+		{"empty", 0, `[]`, true, 0, false},
+		{"failed", -1, `null`, false, 0, false},
+		{"null", 0, `null`, false, 0, false},
+		{"object", 0, `{}`, false, 0, false},
+		{"enabled", 0, `[{"iccid":"8901","profileState":"enabled"}]`, true, 1, false},
+		{"unknown_state", 0, `[{"iccid":"8902","profileState":"weird"}]`, true, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := filepath.Join(t.TempDir(), "mock-lpac")
+			script := `#!/bin/sh
+case "$1 $2" in
+ "version ") echo '{"type":"lpa","payload":{"code":0,"data":"2.3.0"}}' ;;
+ "driver apdu") echo '{"type":"lpa","payload":{"code":0,"data":[{"name":"Mock","env":"0"}]}}' ;;
+ "chip info") echo '{"type":"lpa","payload":{"code":0,"data":{"eidValue":"89049032000000000000000000000001"}}}' ;;
+ "profile list") echo '{"type":"lpa","payload":{"code":` + jsonInt(tc.code) + `,"message":"fixture","data":` + tc.data + `}}' ;;
+ "notification list") echo '{"type":"lpa","payload":{"code":0,"data":[]}}' ;;
+ *) exit 1 ;;
+esac
+`
+			if err := os.WriteFile(cmd, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			svc := pcsc.NewWithBackend(&fakePCSCBackend{readers: []pcsc.RawReader{{USBPath: "1-9", Name: "Mock", CardPresent: true}}})
+			m := NewManager(svc, nil, nil, cmd, nil)
+			ov, err := m.Overview(context.Background(), Target{ReaderPort: "1-9"})
+			if err != nil {
+				t.Fatalf("Overview failed: %v", err)
+			}
+			if ov.ProfileListOK != tc.wantOK || ov.EnabledProfileCount != tc.wantEnabled || ov.HasUnknownProfileState != tc.wantUnknown {
+				t.Fatalf("unexpected overview status: ok=%v(want %v) enabled=%d(want %d) unknown=%v(want %v) err=%q",
+					ov.ProfileListOK, tc.wantOK, ov.EnabledProfileCount, tc.wantEnabled, ov.HasUnknownProfileState, tc.wantUnknown, ov.ProfileListError)
+			}
+		})
+	}
+}
+
+func jsonInt(v int) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

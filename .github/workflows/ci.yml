@@ -46,6 +46,7 @@ jobs:
           go test -tags amrwb ./core/internal/amrwb/...
           go test -tags amrwb ./core/internal/vowifi/imscore -run "TestAMR|TestResampler"
           go test ./core -run "TestEffective|TestSubscriber"
+          (cd core/third_party/swu-go && go test -race -count=1 ./pkg/swu/...)
           go build -tags "pcsc amrwb" -o /tmp/vowifi-gw ./cmd/vowifi-gw
 
   docker:

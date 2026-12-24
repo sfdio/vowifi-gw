@@ -32,6 +32,7 @@ type readerVoWiFiEffectiveConfig struct {
 	RemoteCertificateHostname string
 	ValidateRemoteCertificate bool
 	APN                       string
+	APNSource                 string
 	IPStack                   string
 	DNSServers                []string // diagnostic only; never used to pre-resolve the ePDG
 
@@ -57,6 +58,7 @@ type readerVoWiFiEffectiveConfig struct {
 	DeviceModel           string
 	DeviceIdentityEnabled bool
 	DeviceIdentityIMEI    string
+	IMEISource            string
 
 	IMSDomain                     string
 	IMSRealm                      string
@@ -65,6 +67,7 @@ type readerVoWiFiEffectiveConfig struct {
 	IMSTransport                  string
 	IMSIdentitySource             string
 	IMSUserAgent                  string
+	UserAgentSource               string
 	IMSLocalPort                  int
 	IMSTCPKeepaliveSeconds        int
 	IMSOptionsPingIntervalSeconds int
@@ -126,6 +129,7 @@ func resolveReaderVoWiFiEffectiveConfig(
 		Profile:                   profile,
 		IMSI:                      imsi,
 		APN:                       apn,
+		APNSource:                 "carrier-preset",
 		IPStack:                   ipStack,
 		NATTKeepaliveSeconds:      natt,
 		DPDIntervalSeconds:        dpd,
@@ -139,6 +143,7 @@ func resolveReaderVoWiFiEffectiveConfig(
 		AKAChallengeMode:          "minimal",
 		DeviceIdentityEnabled:     true,
 		DeviceIdentityIMEI:        strings.TrimSpace(generatedIMEI),
+		IMEISource:                "reader-default",
 		IMSDomain:                 domain,
 		IMSRealm:                  domain,
 		IMSPhoneContext:           phoneContext,
@@ -201,6 +206,9 @@ func resolveReaderVoWiFiEffectiveConfig(
 
 	applyATTIMSRegisterDefaults(effective, profile)
 
+	if strings.TrimSpace(effective.IMSUserAgent) != "" && effective.UserAgentSource == "" {
+		effective.UserAgentSource = "carrier-preset"
+	}
 	if overrideMatched && override != nil {
 		effective.OverrideMatched = true
 		applyReaderCarrierOverride(effective, override)
@@ -399,6 +407,7 @@ func applyReaderCarrierOverride(effective *readerVoWiFiEffectiveConfig, override
 	effective.Profile.Source = readerProfileSourceOverride
 	if override.APN != nil && strings.TrimSpace(*override.APN) != "" {
 		effective.APN = strings.TrimSpace(*override.APN)
+		effective.APNSource = readerProfileSourceOverride
 	}
 	if override.IPStack != nil {
 		effective.IPStack = *override.IPStack
@@ -447,6 +456,7 @@ func applyReaderCarrierOverride(effective *readerVoWiFiEffectiveConfig, override
 	}
 	if override.DeviceIdentityIMEI != nil && strings.TrimSpace(*override.DeviceIdentityIMEI) != "" {
 		effective.DeviceIdentityIMEI = strings.TrimSpace(*override.DeviceIdentityIMEI)
+		effective.IMEISource = readerProfileSourceOverride
 	}
 	if override.IMSDomain != nil && strings.TrimSpace(*override.IMSDomain) != "" {
 		effective.IMSDomain = strings.TrimSpace(*override.IMSDomain)
@@ -473,6 +483,7 @@ func applyReaderCarrierOverride(effective *readerVoWiFiEffectiveConfig, override
 	}
 	if override.IMSUserAgent != nil && strings.TrimSpace(*override.IMSUserAgent) != "" {
 		effective.IMSUserAgent = strings.TrimSpace(*override.IMSUserAgent)
+		effective.UserAgentSource = readerProfileSourceOverride
 	}
 	if override.IMSLocalPort != nil {
 		effective.IMSLocalPort = *override.IMSLocalPort
@@ -498,6 +509,37 @@ func applyReaderCarrierOverride(effective *readerVoWiFiEffectiveConfig, override
 			effective.E911WebsheetHostPolicy = strings.TrimSpace(*override.E911.WebsheetHostPolicy)
 		}
 	}
+}
+
+func applyCardOverrides(effective *readerVoWiFiEffectiveConfig, cardAPN, cardIMEI, cardUserAgent, readerUserAgent string) error {
+	if effective == nil {
+		return nil
+	}
+	if apn := strings.TrimSpace(cardAPN); apn != "" {
+		for _, r := range apn {
+			if r <= 0x20 || r == 0x7f {
+				return fmt.Errorf("APN 格式无效: 包含空白或控制字符")
+			}
+		}
+		effective.APN = apn
+		effective.APNSource = "card"
+	}
+	if imei := strings.TrimSpace(cardIMEI); imei != "" {
+		if err := validateReaderIMEI(imei); err != nil {
+			return err
+		}
+		effective.DeviceIdentityEnabled = true
+		effective.DeviceIdentityIMEI = imei
+		effective.IMEISource = "card"
+	}
+	if ua := strings.TrimSpace(cardUserAgent); ua != "" {
+		effective.IMSUserAgent = ua
+		effective.UserAgentSource = "card"
+	} else if ua := strings.TrimSpace(readerUserAgent); ua != "" && effective.UserAgentSource != readerProfileSourceOverride {
+		effective.IMSUserAgent = ua
+		effective.UserAgentSource = "reader-default"
+	}
+	return nil
 }
 
 func mergeReaderRegisterTemplate(target *policy.IMSRegisterTemplate, source *carrier.IMSRegisterTemplateOverride) {

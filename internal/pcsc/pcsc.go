@@ -1,6 +1,7 @@
 package pcsc
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -24,35 +26,45 @@ var (
 	ErrNoCard          = errors.New("pcsc: no card in reader")
 	ErrCardChanged     = errors.New("pcsc: card ICCID mismatch")
 	ErrICCIDUnreadable = errors.New("pcsc: failed to read card ICCID")
+	ErrInvalidSelector = errors.New("pcsc: empty reader selector")
+	ErrAmbiguousReader = errors.New("pcsc: reader selector matches multiple readers")
 )
 
 type ReaderInfo struct {
-	Name        string `json:"name"`
-	Index       int    `json:"index"`
-	USBPath     string `json:"usb_path"`
-	CardPresent bool   `json:"card_present"`
-	ICCID       string `json:"iccid,omitempty"`
-	IMSI        string `json:"imsi,omitempty"`
-	MCC         string `json:"mcc,omitempty"`
-	MNC         string `json:"mnc,omitempty"`
-	MSISDN      string `json:"msisdn,omitempty"`
-	SMSC        string `json:"smsc,omitempty"`
-	SPN         string `json:"spn,omitempty"`
-	GID1        string `json:"gid1,omitempty"`
-	GID2        string `json:"gid2,omitempty"`
-	HasISIM     bool   `json:"has_isim"`
-	ISIMDomain  string `json:"isim_domain,omitempty"`
-	ISIMIMPI    string `json:"isim_impi,omitempty"`
-	ISIMIMPU    string `json:"isim_impu,omitempty"`
-	PINEnabled  *bool  `json:"pin_enabled,omitempty"`
-	PINTries    *int   `json:"pin_tries,omitempty"`
-	Error       string `json:"error,omitempty"`
+	Name              string `json:"name"`
+	Index             int    `json:"index"`
+	USBPath           string `json:"usb_path"`
+	SerialNo          string `json:"serial_no,omitempty"`
+	SlotNo            int    `json:"slot_no"`
+	ReaderKey         string `json:"reader_key,omitempty"`
+	IdentityAmbiguous bool   `json:"identity_ambiguous,omitempty"`
+	CardPresent       bool   `json:"card_present"`
+	EventCounter      uint16 `json:"event_counter,omitempty"`
+	ATRHex            string `json:"atr_hex,omitempty"`
+	ICCID             string `json:"iccid,omitempty"`
+	IMSI              string `json:"imsi,omitempty"`
+	MCC               string `json:"mcc,omitempty"`
+	MNC               string `json:"mnc,omitempty"`
+	MSISDN            string `json:"msisdn,omitempty"`
+	SMSC              string `json:"smsc,omitempty"`
+	SPN               string `json:"spn,omitempty"`
+	GID1              string `json:"gid1,omitempty"`
+	GID2              string `json:"gid2,omitempty"`
+	HasISIM           bool   `json:"has_isim"`
+	ISIMDomain        string `json:"isim_domain,omitempty"`
+	ISIMIMPI          string `json:"isim_impi,omitempty"`
+	ISIMIMPU          string `json:"isim_impu,omitempty"`
+	PINEnabled        *bool  `json:"pin_enabled,omitempty"`
+	PINTries          *int   `json:"pin_tries,omitempty"`
+	Error             string `json:"error,omitempty"`
 }
 
 type Selector struct {
-	USBPath string
-	Name    string
-	Index   *int
+	USBPath  string
+	SerialNo string
+	SlotNo   *int
+	Name     string
+	Index    *int
 }
 
 type Card interface {
@@ -63,10 +75,32 @@ type Card interface {
 }
 
 type RawReader struct {
-	Name        string
-	Index       int
-	USBPath     string
-	CardPresent bool
+	Name              string
+	Index             int
+	USBPath           string
+	SerialNo          string
+	SlotNo            int
+	ReaderKey         string
+	IdentityAmbiguous bool
+	CardPresent       bool
+	EventCounter      uint16
+	ATR               []byte
+}
+
+type WatchEventType string
+
+const (
+	WatchReaderAdded   WatchEventType = "reader_added"
+	WatchReaderRemoved WatchEventType = "reader_removed"
+	WatchCardInserted  WatchEventType = "card_inserted"
+	WatchCardRemoved   WatchEventType = "card_removed"
+	WatchCardSwapped   WatchEventType = "card_swapped"
+)
+
+type WatchEvent struct {
+	Type   WatchEventType
+	Reader RawReader
+	Prev   *RawReader
 }
 
 type Backend interface {
@@ -75,32 +109,137 @@ type Backend interface {
 	Open(ctx context.Context, name string) (Card, error)
 }
 
+// WatchBackend is optionally implemented by PC/SC backends that support
+// blocking GetStatusChange notifications.
+type WatchBackend interface {
+	WatchOnce(ctx context.Context, prev []RawReader) ([]RawReader, error)
+}
+
+// CacheInvalidator is optionally implemented by backends that cache USB/serial metadata.
+type CacheInvalidator interface {
+	InvalidateCache()
+}
+
 type Service struct {
-	backend Backend
-	mu      sync.Mutex
+	backend     Backend
+	metaMu      sync.Mutex
+	readerLocks map[string]*sync.Mutex
+	legacyMu    sync.Mutex
 }
 
 func New() *Service {
-	return &Service{backend: newNativeBackend()}
+	return &Service{
+		backend:     newNativeBackend(),
+		readerLocks: make(map[string]*sync.Mutex),
+	}
 }
 
 func NewWithBackend(backend Backend) *Service {
-	return &Service{backend: backend}
+	return &Service{
+		backend:     backend,
+		readerLocks: make(map[string]*sync.Mutex),
+	}
 }
 
 func (s *Service) Available() bool {
 	return s != nil && s.backend != nil && s.backend.Available()
 }
 
-// WithLock executes fn while holding the PC/SC serialization mutex so external
-// exclusive tools (such as lpac) never race with in-process APDU exchanges.
+func (s *Service) InvalidateCache() {
+	if s == nil || s.backend == nil {
+		return
+	}
+	if inv, ok := s.backend.(CacheInvalidator); ok {
+		inv.InvalidateCache()
+	}
+}
+
+func (s *Service) lockForReader(key string) *sync.Mutex {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "" {
+		k = "__default__"
+	}
+	s.metaMu.Lock()
+	if s.readerLocks == nil {
+		s.readerLocks = make(map[string]*sync.Mutex)
+	}
+	mu := s.readerLocks[k]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.readerLocks[k] = mu
+	}
+	s.metaMu.Unlock()
+	return mu
+}
+
+// WithReaderLock executes fn while holding only the target reader's mutex so
+// long-running operations (such as lpac downloads) on one reader never block others.
+func (s *Service) WithReaderLock(readerKey string, fn func() error) error {
+	if s == nil {
+		return fn()
+	}
+	mu := s.lockForReader(readerKey)
+	mu.Lock()
+	defer mu.Unlock()
+	return fn()
+}
+
+// WithLock preserves legacy serialization compatibility. Prefer WithReaderLock.
 func (s *Service) WithLock(fn func() error) error {
 	if s == nil {
 		return fn()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.legacyMu.Lock()
+	defer s.legacyMu.Unlock()
 	return fn()
+}
+
+// ParseReaderSlot extracts the PC/SC slot number from standard ccid reader names
+// (e.g., "Alcor Link AK9563 01 00" -> 1).
+func ParseReaderSlot(name string) int {
+	fields := strings.Fields(strings.TrimSpace(name))
+	if len(fields) >= 2 {
+		if n, err := strconv.Atoi(fields[len(fields)-2]); err == nil && n >= 0 && n < 16 {
+			if _, err2 := strconv.Atoi(fields[len(fields)-1]); err2 == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func populateReaderIdentity(r *RawReader) {
+	if r.SlotNo == 0 {
+		r.SlotNo = ParseReaderSlot(r.Name)
+	}
+	if port := strings.ToLower(strings.TrimSpace(r.USBPath)); port != "" {
+		r.ReaderKey = fmt.Sprintf("usb:%s#%d", port, r.SlotNo)
+		r.IdentityAmbiguous = false
+		return
+	}
+	if sn := strings.TrimSpace(r.SerialNo); sn != "" {
+		r.ReaderKey = fmt.Sprintf("serial:%s#%d", sn, r.SlotNo)
+		r.IdentityAmbiguous = false
+		return
+	}
+	r.ReaderKey = ""
+	r.IdentityAmbiguous = true
+}
+
+func normalizeReaders(raw []RawReader) []RawReader {
+	out := make([]RawReader, len(raw))
+	for i := range raw {
+		out[i] = raw[i]
+		populateReaderIdentity(&out[i])
+	}
+	return out
+}
+
+func readerLockKey(r RawReader) string {
+	if r.ReaderKey != "" {
+		return r.ReaderKey
+	}
+	return "name:" + strings.TrimSpace(r.Name)
 }
 
 // ResolveUSBPort scans sysfs USB devices strictly read-only to map (bus, dev)
@@ -132,53 +271,192 @@ func ResolveUSBPort(sysRoot string, bus, dev int) string {
 	return ""
 }
 
-func MatchReader(readers []RawReader, sel Selector) (RawReader, bool) {
-	if port := strings.TrimSpace(sel.USBPath); port != "" {
-		for _, r := range readers {
-			if strings.EqualFold(strings.TrimSpace(r.USBPath), port) {
-				return r, true
-			}
-		}
-		return RawReader{}, false
+// MatchReaderStrict enforces strict reader matching: when USBPath is specified,
+// it never falls back to matching by reader name; ambiguous multi-slot or
+// same-name matches fail explicitly with ErrAmbiguousReader.
+func MatchReaderStrict(readers []RawReader, sel Selector) (RawReader, error) {
+	port := strings.TrimSpace(sel.USBPath)
+	sn := strings.TrimSpace(sel.SerialNo)
+	name := strings.TrimSpace(sel.Name)
+	if port == "" && sn == "" && name == "" && sel.Index == nil {
+		return RawReader{}, ErrInvalidSelector
 	}
-	if name := strings.TrimSpace(sel.Name); name != "" {
-		for _, r := range readers {
+	norm := normalizeReaders(readers)
+	var matches []RawReader
+	switch {
+	case port != "":
+		for _, r := range norm {
+			if r.USBPath == "" || !strings.EqualFold(strings.TrimSpace(r.USBPath), port) {
+				continue
+			}
+			if sel.SlotNo != nil && r.SlotNo != *sel.SlotNo {
+				continue
+			}
+			matches = append(matches, r)
+		}
+	case sn != "":
+		for _, r := range norm {
+			if strings.TrimSpace(r.SerialNo) != sn {
+				continue
+			}
+			if sel.SlotNo != nil && r.SlotNo != *sel.SlotNo {
+				continue
+			}
+			matches = append(matches, r)
+		}
+	case name != "":
+		for _, r := range norm {
 			if strings.TrimSpace(r.Name) == name {
-				return r, true
+				matches = append(matches, r)
 			}
 		}
-		return RawReader{}, false
-	}
-	if sel.Index != nil {
-		for _, r := range readers {
+	case sel.Index != nil:
+		for _, r := range norm {
 			if r.Index == *sel.Index {
-				return r, true
+				matches = append(matches, r)
 			}
 		}
 	}
-	return RawReader{}, false
+	if len(matches) == 0 {
+		return RawReader{}, ErrReaderNotFound
+	}
+	if len(matches) > 1 {
+		return RawReader{}, fmt.Errorf("%w: %d readers matched selector", ErrAmbiguousReader, len(matches))
+	}
+	return matches[0], nil
+}
+
+func MatchReader(readers []RawReader, sel Selector) (RawReader, bool) {
+	r, err := MatchReaderStrict(readers, sel)
+	return r, err == nil
+}
+
+func readerInfoFromRaw(r RawReader) ReaderInfo {
+	populateReaderIdentity(&r)
+	return ReaderInfo{
+		Name:              r.Name,
+		Index:             r.Index,
+		USBPath:           r.USBPath,
+		SerialNo:          r.SerialNo,
+		SlotNo:            r.SlotNo,
+		ReaderKey:         r.ReaderKey,
+		IdentityAmbiguous: r.IdentityAmbiguous,
+		CardPresent:       r.CardPresent,
+		EventCounter:      r.EventCounter,
+		ATRHex:            strings.ToUpper(hex.EncodeToString(r.ATR)),
+	}
 }
 
 func (s *Service) ListReaders(ctx context.Context) ([]ReaderInfo, error) {
 	if s == nil || s.backend == nil {
 		return nil, ErrUnavailable
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	raw, err := s.backend.ListReaders(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ReaderInfo, 0, len(raw))
 	for _, r := range raw {
-		out = append(out, ReaderInfo{
-			Name:        r.Name,
-			Index:       r.Index,
-			USBPath:     r.USBPath,
-			CardPresent: r.CardPresent,
-		})
+		out = append(out, readerInfoFromRaw(r))
 	}
 	return out, nil
+}
+
+// DiffReaderSnapshots compares consecutive PC/SC snapshots to emit hotplug and
+// quick card-swap events (via EventCounter or ATR change) without issuing APDUs.
+func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
+	pMap := make(map[string]RawReader, len(prev))
+	for _, r := range normalizeReaders(prev) {
+		pMap[readerLockKey(r)] = r
+	}
+	cMap := make(map[string]RawReader, len(cur))
+	var events []WatchEvent
+	for _, r := range normalizeReaders(cur) {
+		k := readerLockKey(r)
+		cMap[k] = r
+		old, existed := pMap[k]
+		if !existed {
+			events = append(events, WatchEvent{Type: WatchReaderAdded, Reader: r})
+			if r.CardPresent {
+				events = append(events, WatchEvent{Type: WatchCardInserted, Reader: r})
+			}
+			continue
+		}
+		oldCopy := old
+		switch {
+		case !old.CardPresent && r.CardPresent:
+			events = append(events, WatchEvent{Type: WatchCardInserted, Reader: r, Prev: &oldCopy})
+		case old.CardPresent && !r.CardPresent:
+			events = append(events, WatchEvent{Type: WatchCardRemoved, Reader: r, Prev: &oldCopy})
+		case old.CardPresent && r.CardPresent:
+			evChanged := r.EventCounter != 0 && old.EventCounter != 0 && r.EventCounter != old.EventCounter
+			atrChanged := len(r.ATR) > 0 && len(old.ATR) > 0 && !bytes.Equal(old.ATR, r.ATR)
+			if evChanged || atrChanged {
+				events = append(events, WatchEvent{Type: WatchCardSwapped, Reader: r, Prev: &oldCopy})
+			}
+		}
+	}
+	for k, old := range pMap {
+		if _, ok := cMap[k]; !ok {
+			oldCopy := old
+			events = append(events, WatchEvent{Type: WatchReaderRemoved, Reader: oldCopy, Prev: &oldCopy})
+		}
+	}
+	return events
+}
+
+// Watch listens for reader hotplug and card insert/remove/swap events until ctx ends.
+func (s *Service) Watch(ctx context.Context, onEvent func(WatchEvent)) error {
+	if s == nil || s.backend == nil {
+		return ErrUnavailable
+	}
+	var prev []RawReader
+	for ctx.Err() == nil {
+		var cur []RawReader
+		var err error
+		if wb, ok := s.backend.(WatchBackend); ok {
+			cur, err = wb.WatchOnce(ctx, prev)
+		} else {
+			cur, err = s.backend.ListReaders(ctx)
+			if err == nil {
+				for _, ev := range DiffReaderSnapshots(prev, cur) {
+					if onEvent != nil {
+						onEvent(ev)
+					}
+				}
+				prev = cur
+				timer := time.NewTimer(time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil
+				case <-timer.C:
+				}
+				continue
+			}
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			s.InvalidateCache()
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			continue
+		}
+		for _, ev := range DiffReaderSnapshots(prev, cur) {
+			if onEvent != nil {
+				onEvent(ev)
+			}
+		}
+		prev = cur
+	}
+	return nil
 }
 
 // ProbeReader performs a non-destructive read of USIM + ISIM identity files on
@@ -193,22 +471,18 @@ func (s *Service) ProbeBoundReader(ctx context.Context, sel Selector, expectedIC
 	if s == nil || s.backend == nil {
 		return ReaderInfo{}, ErrUnavailable
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	raw, err := s.backend.ListReaders(ctx)
 	if err != nil {
 		return ReaderInfo{}, err
 	}
-	target, ok := MatchReader(raw, sel)
-	if !ok {
-		return ReaderInfo{}, ErrReaderNotFound
+	target, err := MatchReaderStrict(raw, sel)
+	if err != nil {
+		return ReaderInfo{}, err
 	}
-	info := ReaderInfo{
-		Name:        target.Name,
-		Index:       target.Index,
-		USBPath:     target.USBPath,
-		CardPresent: target.CardPresent,
-	}
+	mu := s.lockForReader(readerLockKey(target))
+	mu.Lock()
+	defer mu.Unlock()
+	info := readerInfoFromRaw(target)
 	if !target.CardPresent {
 		return info, ErrNoCard
 	}
@@ -243,16 +517,17 @@ func (s *Service) ReadICCID(ctx context.Context, sel Selector) (string, error) {
 	if s == nil || s.backend == nil {
 		return "", ErrUnavailable
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	raw, err := s.backend.ListReaders(ctx)
 	if err != nil {
 		return "", err
 	}
-	target, ok := MatchReader(raw, sel)
-	if !ok {
-		return "", ErrReaderNotFound
+	target, err := MatchReaderStrict(raw, sel)
+	if err != nil {
+		return "", err
 	}
+	mu := s.lockForReader(readerLockKey(target))
+	mu.Lock()
+	defer mu.Unlock()
 	if !target.CardPresent {
 		return "", ErrNoCard
 	}
@@ -273,7 +548,7 @@ func (s *Service) ReadICCID(ctx context.Context, sel Selector) (string, error) {
 }
 
 // BatchExchange executes core.Host.ExchangeAPDUs JSON requests atomically inside
-// a single PC/SC transaction, optionally verifying the bound ICCID first.
+// a single per-reader PC/SC transaction, optionally verifying the bound ICCID first.
 func (s *Service) BatchExchange(ctx context.Context, sel Selector, expectedICCID, requestJSON string) (string, error) {
 	if s == nil || s.backend == nil {
 		return "", ErrUnavailable
@@ -294,16 +569,17 @@ func (s *Service) BatchExchange(ctx context.Context, sel Selector, expectedICCID
 		cmds[i] = b
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	raw, err := s.backend.ListReaders(ctx)
 	if err != nil {
 		return "", err
 	}
-	target, ok := MatchReader(raw, sel)
-	if !ok {
-		return "", ErrReaderNotFound
+	target, err := MatchReaderStrict(raw, sel)
+	if err != nil {
+		return "", err
 	}
+	mu := s.lockForReader(readerLockKey(target))
+	mu.Lock()
+	defer mu.Unlock()
 	if !target.CardPresent {
 		return "", ErrNoCard
 	}

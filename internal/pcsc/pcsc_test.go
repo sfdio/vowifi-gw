@@ -301,3 +301,83 @@ func TestBeginTransactionErrorAborts(t *testing.T) {
 		t.Fatalf("expected 0 APDUs transmitted on BeginTransaction error, got %d", len(card.cmds))
 	}
 }
+
+func TestStrictMatchingMultiSlotAndEmptySelector(t *testing.T) {
+	readers := []RawReader{
+		{Name: "AK9563 00 00", Index: 0, USBPath: "1-9", CardPresent: true},
+		{Name: "AK9563 00 00", Index: 1, USBPath: "1-12", CardPresent: true},
+		{Name: "DualSlot 00 00", Index: 2, USBPath: "1-13", CardPresent: true},
+		{Name: "DualSlot 01 00", Index: 3, USBPath: "1-13", CardPresent: true},
+	}
+	// Empty selector rejected
+	if _, err := MatchReaderStrict(readers, Selector{}); !errors.Is(err, ErrInvalidSelector) {
+		t.Fatalf("expected ErrInvalidSelector, got %v", err)
+	}
+	// Same name on different USB ports strictly matches USBPath, never falls back to name.
+	if r, err := MatchReaderStrict(readers, Selector{USBPath: "1-12", Name: "AK9563 00 00"}); err != nil || r.USBPath != "1-12" {
+		t.Fatalf("expected 1-12, got %+v err=%v", r, err)
+	}
+	if _, err := MatchReaderStrict(readers, Selector{USBPath: "1-99", Name: "AK9563 00 00"}); !errors.Is(err, ErrReaderNotFound) {
+		t.Fatalf("expected ErrReaderNotFound (no name fallback), got %v", err)
+	}
+	// Multi-slot under same USB path requires SlotNo.
+	if _, err := MatchReaderStrict(readers, Selector{USBPath: "1-13"}); !errors.Is(err, ErrAmbiguousReader) {
+		t.Fatalf("expected ErrAmbiguousReader for multi-slot without SlotNo, got %v", err)
+	}
+	slot1 := 1
+	r1, err := MatchReaderStrict(readers, Selector{USBPath: "1-13", SlotNo: &slot1})
+	if err != nil || r1.ReaderKey != "usb:1-13#1" {
+		t.Fatalf("expected usb:1-13#1, got %+v err=%v", r1, err)
+	}
+	// Ambiguous same-name selector fails explicitly.
+	if _, err := MatchReaderStrict(readers, Selector{Name: "AK9563 00 00"}); !errors.Is(err, ErrAmbiguousReader) {
+		t.Fatalf("expected ErrAmbiguousReader for duplicate names, got %v", err)
+	}
+}
+
+func TestPerReaderPCSCLockConcurrency(t *testing.T) {
+	svc := NewWithBackend(&fakeBackend{})
+	enteredA := make(chan struct{})
+	releaseA := make(chan struct{})
+	doneA := make(chan error, 1)
+	go func() {
+		doneA <- svc.WithReaderLock("usb:1-9#0", func() error {
+			close(enteredA)
+			<-releaseA
+			return nil
+		})
+	}()
+	<-enteredA
+	// Reader B must not block behind Reader A's lock.
+	bDone := make(chan error, 1)
+	go func() {
+		bDone <- svc.WithReaderLock("usb:1-12#0", func() error {
+			return nil
+		})
+	}()
+	if err := <-bDone; err != nil {
+		t.Fatalf("reader B blocked or failed: %v", err)
+	}
+	close(releaseA)
+	if err := <-doneA; err != nil {
+		t.Fatalf("reader A failed: %v", err)
+	}
+}
+
+func TestQuickCardSwapDiffDetection(t *testing.T) {
+	prev := []RawReader{{Name: "AK9563 00 00", USBPath: "1-9", CardPresent: true, EventCounter: 2, ATR: []byte{0x3B, 0x9F}}}
+	// Steady state emits no events (zero APDU interference).
+	if evs := DiffReaderSnapshots(prev, prev); len(evs) != 0 {
+		t.Fatalf("expected 0 events in steady state, got %+v", evs)
+	}
+	// EventCounter bump while CardPresent stays true detects quick swap.
+	swappedCnt := []RawReader{{Name: "AK9563 00 00", USBPath: "1-9", CardPresent: true, EventCounter: 4, ATR: []byte{0x3B, 0x9F}}}
+	if evs := DiffReaderSnapshots(prev, swappedCnt); len(evs) != 1 || evs[0].Type != WatchCardSwapped {
+		t.Fatalf("expected WatchCardSwapped on EventCounter change, got %+v", evs)
+	}
+	// ATR change while CardPresent stays true detects quick swap.
+	swappedATR := []RawReader{{Name: "AK9563 00 00", USBPath: "1-9", CardPresent: true, EventCounter: 2, ATR: []byte{0x3B, 0x00}}}
+	if evs := DiffReaderSnapshots(prev, swappedATR); len(evs) != 1 || evs[0].Type != WatchCardSwapped {
+		t.Fatalf("expected WatchCardSwapped on ATR change, got %+v", evs)
+	}
+}
