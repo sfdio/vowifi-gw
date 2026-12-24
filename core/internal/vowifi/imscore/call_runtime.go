@@ -2521,6 +2521,7 @@ func (c *callRuntime) runAudioUplink(audio *net.UDPConn, media net.PacketConn, r
 	buf := make([]byte, 2048)
 	var up resampler8to16
 	var down resampler16to8
+	sentFirst := false
 	for {
 		n, peer, err := audio.ReadFromUDP(buf)
 		if err != nil {
@@ -2611,13 +2612,15 @@ func (c *callRuntime) runAudioUplink(audio *net.UDPConn, media net.PacketConn, r
 			c.rtpMu.Unlock()
 			continue
 		}
-		packet := c.makeRTPPacket(pt, c.rtpTimestamp, false, payload)
+		marker := !sentFirst
+		packet := c.makeRTPPacket(pt, c.rtpTimestamp, marker, payload)
 		_, sendErr := media.WriteTo(packet, remote)
 		c.mu.Lock()
 		if sendErr != nil {
 			c.state.AudioTransportErrors++
 		} else {
 			c.state.RTPTransmitted++
+			sentFirst = true
 		}
 		c.mu.Unlock()
 		c.rtpTimestamp += tsStep

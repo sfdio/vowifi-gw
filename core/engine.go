@@ -644,9 +644,11 @@ func (e *Engine) connectCycle(run *runningSession, config engineConfig, effectiv
 		}()
 	}
 	var renewalFailure error
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	lastStatus := ""
+	lastCallKey := ""
+	var lastStatusEmit time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -730,10 +732,15 @@ func (e *Engine) connectCycle(run *runningSession, config engineConfig, effectiv
 				return renewalFailure
 			}
 			e.syncAudio(call)
-			status := e.Status()
-			if status != lastStatus {
-				e.host.OnEvent(status)
-				lastStatus = status
+			callKey := fmt.Sprintf("%s|%s|%t", call.CallID, call.State, call.EarlyMedia)
+			if callKey != lastCallKey || time.Since(lastStatusEmit) >= 250*time.Millisecond {
+				status := e.Status()
+				if status != lastStatus {
+					e.host.OnEvent(status)
+					lastStatus = status
+				}
+				lastCallKey = callKey
+				lastStatusEmit = time.Now()
 			}
 		}
 	}

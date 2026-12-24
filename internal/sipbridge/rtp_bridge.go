@@ -156,6 +156,9 @@ func (b *RTPBridge) SetRemote(peer *net.UDPAddr, codecPT, dtmfPT byte) {
 }
 
 func (b *RTPBridge) Start() {
+	if drainer, ok := b.stream.(interface{ DrainPCM() }); ok {
+		drainer.DrainPCM()
+	}
 	jb := newJitterBuffer(2, 8)
 	b.wg.Add(3)
 	go b.recvLoop(jb)
@@ -268,6 +271,8 @@ func (b *RTPBridge) sendLoop() {
 	defer b.wg.Done()
 	var up resampler8to16
 	var down resampler16to8
+	var lastPeer string
+	var lastSend time.Time
 	for {
 		if b.ctx.Err() != nil {
 			return
@@ -294,6 +299,25 @@ func (b *RTPBridge) sendLoop() {
 		if peer == nil {
 			continue
 		}
+		peerStr := peer.String()
+		marker := peerStr != lastPeer
+		if marker {
+			if pt == PayloadG722 {
+				b.g722Enc = NewG722Encoder()
+			}
+			lastPeer = peerStr
+		}
+		if !lastSend.IsZero() {
+			if wait := 15*time.Millisecond - time.Since(lastSend); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-b.ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}
 		voice := pcmHasVoice(pcm)
 		var encoded []byte
 		if pt == PayloadG722 {
@@ -308,6 +332,7 @@ func (b *RTPBridge) sendLoop() {
 			encoded = EncodePCMFrame(pcm, pt)
 		}
 		raw := EncodeRTP(RTPPacket{
+			Marker:      marker,
 			PayloadType: pt,
 			Sequence:    seq,
 			Timestamp:   ts,
@@ -315,6 +340,7 @@ func (b *RTPBridge) sendLoop() {
 			Payload:     encoded,
 		})
 		if _, err := b.conn.WriteToUDP(raw, peer); err == nil {
+			lastSend = time.Now()
 			b.mu.Lock()
 			b.txPackets++
 			if voice {

@@ -201,6 +201,13 @@ type fakePCM struct {
 	mu      sync.Mutex
 	written [][]byte
 	readCh  chan []byte
+	onDrain func()
+}
+
+func (f *fakePCM) DrainPCM() {
+	if f.onDrain != nil {
+		f.onDrain()
+	}
 }
 
 func (f *fakePCM) ReadPCM() []byte {
@@ -1208,5 +1215,103 @@ func TestNotifyIncomingCallSoftphoneBYEDoesNotSendDuplicateBYE(t *testing.T) {
 	}
 	if !gotBye200 {
 		t.Fatal("expected 200 OK response to incoming softphone BYE")
+	}
+}
+
+func TestRTPBridgeStartupDrainMarkerAndPeerSwitchReset(t *testing.T) {
+	pool := NewPortPool(26400, 26410)
+	bConn, bPort, err := pool.AllocateUDP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer1.Close()
+	peer2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer2.Close()
+
+	var drainedMu sync.Mutex
+	drained := 0
+	pcm := &fakePCM{
+		readCh: make(chan []byte, 4),
+		onDrain: func() {
+			drainedMu.Lock()
+			drained++
+			drainedMu.Unlock()
+		},
+	}
+	bridge := NewRTPBridge(bConn, bPort, pool, peer1.LocalAddr().(*net.UDPAddr), PayloadG722, 101, pcm, nil)
+	bridge.Start()
+	defer bridge.Close()
+
+	drainedMu.Lock()
+	gotDrained := drained
+	drainedMu.Unlock()
+	if gotDrained != 1 {
+		t.Fatalf("expected DrainPCM called once on Start, got %d", gotDrained)
+	}
+
+	frame := make([]byte, PCMBytesPerFrameWB)
+	for i := 0; i < SamplesPerFrameWB; i++ {
+		s := int16(5000 * math.Sin(2*math.Pi*1000*float64(i)/16000))
+		binary.LittleEndian.PutUint16(frame[i*2:], uint16(s))
+	}
+
+	// Send 2 frames to peer1: packet 1 must have Marker=true, packet 2 Marker=false, spaced >= 12ms.
+	pcm.readCh <- frame
+	pcm.readCh <- frame
+
+	buf := make([]byte, 512)
+	_ = peer1.SetReadDeadline(time.Now().Add(time.Second))
+	n1, _, err := peer1.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("peer1 packet 1 read: %v", err)
+	}
+	t1 := time.Now()
+	p1, err := DecodeRTP(buf[:n1])
+	if err != nil || !p1.Marker || p1.PayloadType != PayloadG722 || len(p1.Payload) != 160 {
+		t.Fatalf("unexpected peer1 packet 1: marker=%v pt=%d len=%d err=%v", p1.Marker, p1.PayloadType, len(p1.Payload), err)
+	}
+
+	_ = peer1.SetReadDeadline(time.Now().Add(time.Second))
+	n2, _, err := peer1.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("peer1 packet 2 read: %v", err)
+	}
+	gap := time.Since(t1)
+	p2, err := DecodeRTP(buf[:n2])
+	if err != nil || p2.Marker || p2.PayloadType != PayloadG722 || len(p2.Payload) != 160 {
+		t.Fatalf("unexpected peer1 packet 2: marker=%v pt=%d len=%d err=%v", p2.Marker, p2.PayloadType, len(p2.Payload), err)
+	}
+	if gap < 12*time.Millisecond {
+		t.Fatalf("expected burst pacing >= 12ms between frames, got %v", gap)
+	}
+
+	// Simulate symmetric-RTP NAT port switch to peer2; next packet must go to peer2 with Marker=true.
+	bridgeAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: bPort}
+	probe := EncodeRTP(RTPPacket{
+		PayloadType: PayloadG722,
+		Sequence:    1,
+		Timestamp:   SamplesPerFrame,
+		SSRC:        777,
+		Payload:     p1.Payload,
+	})
+	_, _ = peer2.WriteToUDP(probe, bridgeAddr)
+	time.Sleep(30 * time.Millisecond)
+
+	pcm.readCh <- frame
+	_ = peer2.SetReadDeadline(time.Now().Add(time.Second))
+	n3, _, err := peer2.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("peer2 packet read after peer switch: %v", err)
+	}
+	p3, err := DecodeRTP(buf[:n3])
+	if err != nil || !p3.Marker || p3.PayloadType != PayloadG722 || len(p3.Payload) != 160 {
+		t.Fatalf("unexpected peer2 packet: marker=%v pt=%d len=%d err=%v", p3.Marker, p3.PayloadType, len(p3.Payload), err)
 	}
 }

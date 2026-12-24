@@ -77,3 +77,23 @@ func (e *Engine) ReadPCM() []byte {
 	}
 	return append([]byte(nil), buffer[len(prefix):n]...)
 }
+
+// DrainPCM discards any stale PCM frames queued in the local UDP socket
+// before a newly attached RTP bridge starts playout.
+func (e *Engine) DrainPCM() {
+	e.audioReadMu.Lock()
+	defer e.audioReadMu.Unlock()
+	e.mu.Lock()
+	conn := e.audio
+	e.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	buf := make([]byte, 1024)
+	for i := 0; i < 128; i++ {
+		_ = conn.SetReadDeadline(time.Now().Add(time.Millisecond))
+		if _, err := conn.Read(buf); err != nil {
+			break
+		}
+	}
+}
