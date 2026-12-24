@@ -328,22 +328,35 @@ func (c *callRuntime) sessionHeadersLocked(method sip.RequestMethod, reinvite bo
 }
 
 // decorateDialogResponse adds the headers a dialog-creating or target-refresh
-// 2xx needs: Contact (RFC 3261 12.1.1 MUST), Allow/Supported and the
-// negotiated session timer.
+// response needs: Contact (RFC 3261 12.1.1 MUST), Allow/Supported, PANI,
+// P-Early-Media, User-Agent, and the negotiated session timer.
 func (c *callRuntime) decorateDialogResponse(response *sip.Response, decision *sessionTimerDecision) {
 	if response == nil {
 		return
 	}
-	if c != nil && c.service != nil && c.service.transportRuntime != nil && response.GetHeader("Contact") == nil {
-		contactState := registerState{sipInstance: strings.TrimSpace(c.service.cfg.SIPInstanceURN)}
-		response.AppendHeader(sip.NewHeader("Contact", buildIMSCoreContact(c.service.cfg, contactState, c.service.transportRuntime.policy.LocalPortS)))
+	if response.GetHeader("Contact") == nil {
+		if contact := c.incomingDialogContact(); contact != "" {
+			response.AppendHeader(sip.NewHeader("Contact", contact))
+		}
 	}
 	response.AppendHeader(sip.NewHeader("Allow", callAllowHeader))
-	response.AppendHeader(sip.NewHeader("Supported", "timer"))
+	response.AppendHeader(sip.NewHeader("Supported", "100rel,timer"))
+	if c != nil && c.service != nil {
+		if templateIncludesCallPANI(c.service.cfg.Template) {
+			response.AppendHeader(sip.NewHeader("P-Access-Network-Info", effectiveCallPANI(c.service.cfg.Template)))
+		}
+		if c.service.cfg.Template.SupportPEarlyMedia && c.service.cfg.Template.EarlyMediaNeedsHeader &&
+			(response.StatusCode == 180 || response.StatusCode == 183 || response.StatusCode == 200) {
+			response.AppendHeader(sip.NewHeader("P-Early-Media", "supported"))
+		}
+		if userAgent := strings.TrimSpace(c.service.cfg.UserAgent); userAgent != "" {
+			response.AppendHeader(sip.NewHeader("User-Agent", userAgent))
+		}
+	}
 	if decision != nil && decision.Expires > 0 {
 		response.AppendHeader(sip.NewHeader("Session-Expires", fmt.Sprintf("%d;refresher=%s", decision.Expires, decision.Refresher)))
 		if decision.RequireTimer {
-			response.AppendHeader(sip.NewHeader("Require", "timer"))
+			appendRequireTokens(response, "timer")
 		}
 	}
 }
@@ -589,26 +602,28 @@ func (c *callRuntime) negotiatedLocalSDP(port int) []byte {
 	}
 	c.mu.Lock()
 	sessionID, version := c.nextSDPOriginLocked()
-	codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned := c.state.Codec, c.payloadType, c.dtmfPayload, c.dtmfReady, c.amrOctetAligned
+	codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, remoteHasPrecond := c.state.Codec, c.payloadType, c.dtmfPayload, c.dtmfReady, c.amrOctetAligned, c.remoteHasPreconditions
 	direction := answerDirection(c.remoteDirection)
 	c.mu.Unlock()
-	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, direction)
+	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, direction, remoteHasPrecond)
 }
 
 type mediaNegotiationSnapshot struct {
-	remoteRTP       *net.UDPAddr
-	codec           string
-	mediaReady      bool
-	payloadType     byte
-	amrOctetAligned bool
-	dtmfReady       bool
-	dtmfPayload     byte
-	remoteDirection string
-	hold            string
+	remoteRTP              *net.UDPAddr
+	codec                  string
+	mediaReady             bool
+	payloadType            byte
+	amrOctetAligned        bool
+	dtmfReady              bool
+	dtmfPayload            byte
+	remoteDirection        string
+	hold                   string
+	remoteHasPreconditions bool
+	remotePrecondUnmet     bool
 }
 
 func (c *callRuntime) snapshotMediaLocked() mediaNegotiationSnapshot {
-	return mediaNegotiationSnapshot{c.remoteRTP, c.state.Codec, c.state.MediaReady, c.payloadType, c.amrOctetAligned, c.dtmfReady, c.dtmfPayload, c.remoteDirection, c.state.Hold}
+	return mediaNegotiationSnapshot{c.remoteRTP, c.state.Codec, c.state.MediaReady, c.payloadType, c.amrOctetAligned, c.dtmfReady, c.dtmfPayload, c.remoteDirection, c.state.Hold, c.remoteHasPreconditions, c.remotePrecondUnmet}
 }
 
 func (c *callRuntime) restoreMediaLocked(s mediaNegotiationSnapshot) {
@@ -616,6 +631,7 @@ func (c *callRuntime) restoreMediaLocked(s mediaNegotiationSnapshot) {
 	c.payloadType, c.amrOctetAligned = s.payloadType, s.amrOctetAligned
 	c.dtmfReady, c.dtmfPayload = s.dtmfReady, s.dtmfPayload
 	c.remoteDirection, c.state.Hold = s.remoteDirection, s.hold
+	c.remoteHasPreconditions, c.remotePrecondUnmet = s.remoteHasPreconditions, s.remotePrecondUnmet
 }
 
 // applyReoffer applies a peer offer inside an established (or early) dialog
@@ -778,16 +794,40 @@ func (c *callRuntime) handleReinviteACK(req *sip.Request) {
 	c.startMedia()
 }
 
-// handleInDialogUpdate answers UPDATE (RFC 3311) and PRACK (RFC 3262).
+// handleInDialogUpdate answers UPDATE (RFC 3311) and PRACK (RFC 3262) for both
+// early incoming dialogs (183/100rel/precondition) and confirmed dialogs.
 func (c *callRuntime) handleInDialogUpdate(req *sip.Request, responder SIPResponder) {
 	isUpdate := strings.EqualFold(string(req.Method), "UPDATE")
+	reqCallID := sipCallIDFromRequest(req)
+	c.incomingFinalMu.Lock()
+	defer c.incomingFinalMu.Unlock()
 	c.mu.Lock()
 	if !c.matchesActiveCallLocked(req) {
 		c.mu.Unlock()
+		if isUpdate {
+			c.emitCallSignaling("incoming_update", map[string]string{
+				"call_id": reqCallID,
+				"cseq":    strconv.FormatUint(uint64(requestCSeqNo(req)), 10),
+				"sdp_len": strconv.Itoa(len(req.Body())),
+				"matched": "false",
+			})
+		} else {
+			c.emitCallSignaling("incoming_prack", map[string]string{
+				"call_id": reqCallID,
+				"rack":    sipHeaderString(req, "RAck"),
+				"matched": "false",
+			})
+		}
 		_ = responder(newIncomingResponse(req, 481, "Call/Transaction Does Not Exist", nil))
 		return
 	}
 	callID, state := c.state.CallID, c.state.State
+	activeIncoming := state == "incoming" && c.incoming != nil
+	reqInv, toTag, waitingPrecond, ringingSent := c.incoming, c.incomingToTag, c.incomingWaitingPrecond, c.incomingRingingSent
+	if !isUpdate && activeIncoming {
+		c.incomingPracked = true
+		c.stopIncomingReliableRetransmitLocked()
+	}
 	if isUpdate {
 		seq := requestCSeqNo(req)
 		if c.remoteCSeq != 0 && seq != 0 && seq <= c.remoteCSeq {
@@ -800,6 +840,23 @@ func (c *callRuntime) handleInDialogUpdate(req *sip.Request, responder SIPRespon
 		}
 	}
 	c.mu.Unlock()
+
+	if isUpdate {
+		c.emitCallSignaling("incoming_update", map[string]string{
+			"call_id": callID,
+			"cseq":    strconv.FormatUint(uint64(requestCSeqNo(req)), 10),
+			"sdp_len": strconv.Itoa(len(req.Body())),
+			"matched": "true",
+			"state":   state,
+		})
+	} else {
+		c.emitCallSignaling("incoming_prack", map[string]string{
+			"call_id": callID,
+			"rack":    sipHeaderString(req, "RAck"),
+			"matched": "true",
+			"state":   state,
+		})
+	}
 
 	var decision *sessionTimerDecision
 	if isUpdate {
@@ -825,12 +882,12 @@ func (c *callRuntime) handleInDialogUpdate(req *sip.Request, responder SIPRespon
 				// peer to retry after the dialog is confirmed.
 				code, reason = 491, "Request Pending"
 			}
-			_ = responder(newIncomingResponse(req, code, reason, nil))
+			_ = responder(newIncomingDialogResponse(req, code, reason, nil, toTag))
 			return
 		}
 		answer = sdp
 	}
-	response := newIncomingResponse(req, 200, "OK", answer)
+	response := newIncomingDialogResponse(req, 200, "OK", answer, toTag)
 	if len(answer) > 0 {
 		response.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
 	}
@@ -843,8 +900,33 @@ func (c *callRuntime) handleInDialogUpdate(req *sip.Request, responder SIPRespon
 				c.mu.Unlock()
 			}
 		}
+	} else if c.service != nil && templateIncludesCallPANI(c.service.cfg.Template) {
+		response.AppendHeader(sip.NewHeader("P-Access-Network-Info", effectiveCallPANI(c.service.cfg.Template)))
 	}
 	if err := responder(response); err != nil {
+		return
+	}
+	if activeIncoming {
+		if !isUpdate {
+			if !ringingSent {
+				if !waitingPrecond {
+					c.sendDeferredIncomingRingingLocked(reqInv, toTag)
+				} else {
+					c.armIncomingPrecondFallbackLocked(reqInv, toTag)
+				}
+			}
+		} else {
+			c.mu.Lock()
+			if decision != nil {
+				c.pendingSession = decision
+			}
+			c.incomingWaitingPrecond = false
+			c.stopIncomingPrecondTimerLocked()
+			c.mu.Unlock()
+			if !ringingSent {
+				c.sendDeferredIncomingRingingLocked(reqInv, toTag)
+			}
+		}
 		return
 	}
 	if len(answer) > 0 && state == "active" {

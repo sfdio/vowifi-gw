@@ -665,6 +665,10 @@ func (m *Manager) SendDTMF(_ context.Context, lineID, digit string) error {
 	return err
 }
 
+func (m *Manager) AddLog(level, lineID, message string) {
+	m.addLog(level, lineID, message)
+}
+
 func (m *Manager) getRuntime(lineID string) (*lineRuntime, error) {
 	m.mu.RLock()
 	rt, ok := m.runtimes[lineID]
@@ -885,10 +889,10 @@ func (rt *lineRuntime) OnEvent(eventJSON string) {
 		rt.mgr.mu.RUnlock()
 		if notifier != nil {
 			go func(c CallStatus, done <-chan struct{}) {
-				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-				defer cancel()
-				if _, err := notifier.NotifyIncomingCall(ctx, rt.lineID, c.CallID, c.Peer, done); err != nil {
+				if _, err := notifier.NotifyIncomingCall(context.Background(), rt.lineID, c.CallID, c.Peer, done); err != nil {
 					rt.mgr.addLog("warn", rt.lineID, "incoming call not delivered to SIP softphone: "+err.Error())
+				} else {
+					rt.mgr.addLog("info", rt.lineID, "incoming call from "+c.Peer+" -> notifying SIP softphone")
 				}
 			}(*notifyIncoming, incomingDone)
 		}

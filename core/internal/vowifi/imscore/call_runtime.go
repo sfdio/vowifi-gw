@@ -72,11 +72,22 @@ type callRuntime struct {
 	// sockets are being allocated off-runtime. It prevents two answer actions
 	// from racing, while still allowing CANCEL to end the original INVITE.
 	incomingAnswerPreparing bool
-	// incomingDecisionTimer is armed only after a 180 has been committed for
+	// incomingDecisionTimer is armed only after a 180/183 has been committed for
 	// the currently pending INVITE. It is stopped before a 200/final reject
 	// changes state and from finish(), which also covers service shutdown.
 	incomingDecisionTimer   *time.Timer
 	incomingDecisionTimeout time.Duration // test override; zero uses the default.
+	incomingReliable        bool
+	incomingRSeq            uint32
+	incomingPracked         bool
+	incomingRingingSent     bool
+	incomingWaitingPrecond  bool
+	incomingEarlySDP        []byte
+	incomingAnswered        bool
+	incomingRetransmitStop  chan struct{}
+	incomingPrecondTimer    *time.Timer
+	remoteHasPreconditions  bool
+	remotePrecondUnmet      bool
 	media                   net.PacketConn
 	remoteRTP               *net.UDPAddr
 	audioConn               *net.UDPConn
@@ -186,6 +197,30 @@ func (c *callRuntime) stopIncomingDecisionTimerLocked() {
 	c.incomingDecisionTimer = nil
 }
 
+// stopIncomingReliableRetransmitLocked must be called while c.mu is held.
+func (c *callRuntime) stopIncomingReliableRetransmitLocked() {
+	if c.incomingRetransmitStop != nil {
+		close(c.incomingRetransmitStop)
+		c.incomingRetransmitStop = nil
+	}
+}
+
+// stopIncomingPrecondTimerLocked must be called while c.mu is held.
+func (c *callRuntime) stopIncomingPrecondTimerLocked() {
+	if c.incomingPrecondTimer == nil {
+		return
+	}
+	c.incomingPrecondTimer.Stop()
+	c.incomingPrecondTimer = nil
+}
+
+// stopIncomingTimersLocked must be called while c.mu is held.
+func (c *callRuntime) stopIncomingTimersLocked() {
+	c.stopIncomingDecisionTimerLocked()
+	c.stopIncomingReliableRetransmitLocked()
+	c.stopIncomingPrecondTimerLocked()
+}
+
 func (c *callRuntime) snapshot() CallState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -201,15 +236,38 @@ func (c *callRuntime) setState(state string, err error) {
 	c.mu.Unlock()
 }
 
-func (c *callRuntime) allocateMedia(ctx context.Context) (int, error) {
-	conn, err := c.service.network.ListenPacket(ctx, "udp", &net.UDPAddr{IP: c.service.cfg.LocalIP, Port: 0})
+func listenEvenUDP(ctx context.Context, network IMSNetwork, localIP net.IP) (net.PacketConn, int, error) {
+	var b [2]byte
+	start := 0
+	if _, err := rand.Read(b[:]); err == nil {
+		start = int(binary.BigEndian.Uint16(b[:]) % 5000)
+	}
+	for attempt := 0; attempt < 16; attempt++ {
+		port := 40000 + ((start+attempt)%5000)*2
+		conn, err := network.ListenPacket(ctx, "udp", &net.UDPAddr{IP: localIP, Port: port})
+		if err == nil {
+			if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok && addr.Port != 0 {
+				return conn, addr.Port, nil
+			}
+			_ = conn.Close()
+		}
+	}
+	conn, err := network.ListenPacket(ctx, "udp", &net.UDPAddr{IP: localIP, Port: 0})
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	addr, ok := conn.LocalAddr().(*net.UDPAddr)
 	if !ok || addr.Port == 0 {
 		_ = conn.Close()
-		return 0, fmt.Errorf("imscore: userspace RTP socket has no local port")
+		return nil, 0, fmt.Errorf("imscore: userspace RTP socket has no local port")
+	}
+	return conn, addr.Port, nil
+}
+
+func (c *callRuntime) allocateMedia(ctx context.Context) (int, error) {
+	conn, port, err := listenEvenUDP(ctx, c.service.network, c.service.cfg.LocalIP)
+	if err != nil {
+		return 0, err
 	}
 	c.mu.Lock()
 	if c.media != nil {
@@ -228,7 +286,7 @@ func (c *callRuntime) allocateMedia(ctx context.Context) (int, error) {
 		c.state.AudioToken = uuid.NewString()
 	}
 	c.mu.Unlock()
-	return addr.Port, nil
+	return port, nil
 }
 
 func (c *callRuntime) dial(ctx context.Context, peer string) error {
@@ -524,14 +582,19 @@ func (c *callRuntime) handleRequest(req *sip.Request, responder SIPResponder) {
 		c.handleInvite(req, responder)
 	case "ACK":
 		c.mu.Lock()
-		matched := c.state.CallID != "" && c.state.CallID == sipCallIDFromRequest(req) && c.state.State == "connecting"
+		callID := sipCallIDFromRequest(req)
+		matched := c.state.CallID != "" && c.state.CallID == callID && c.state.State == "connecting"
 		if matched {
 			c.state.State = "active"
 			c.state.StartedAt = time.Now().UTC().Format(time.RFC3339)
 			c.state.MediaReady = c.remoteRTP != nil
 		}
-		reinviteACK := !matched && c.state.CallID != "" && c.state.CallID == sipCallIDFromRequest(req) && c.state.State == "active" && c.reinviteAwaitACK
+		reinviteACK := !matched && c.state.CallID != "" && c.state.CallID == callID && c.state.State == "active" && c.reinviteAwaitACK
 		c.mu.Unlock()
+		c.emitCallSignaling("incoming_ack", map[string]string{
+			"call_id": callID,
+			"matched": strconv.FormatBool(matched),
+		})
 		if matched {
 			c.startMedia()
 		}
@@ -545,24 +608,36 @@ func (c *callRuntime) handleRequest(req *sip.Request, responder SIPResponder) {
 		// in incoming state and produces 200/487.
 		c.incomingFinalMu.Lock()
 		defer c.incomingFinalMu.Unlock()
+		callID := sipCallIDFromRequest(req)
 		c.mu.Lock()
-		matched := c.state.State == "incoming" && c.state.CallID != "" && c.state.CallID == sipCallIDFromRequest(req) && c.incoming != nil && c.incoming.CSeq() != nil && req.CSeq() != nil && c.incoming.CSeq().SeqNo == req.CSeq().SeqNo
+		matched := c.state.State == "incoming" && c.state.CallID != "" && c.state.CallID == callID && c.incoming != nil && c.incoming.CSeq() != nil && req.CSeq() != nil && c.incoming.CSeq().SeqNo == req.CSeq().SeqNo
+		toTag := c.incomingToTag
 		c.mu.Unlock()
+		c.emitCallSignaling("incoming_cancel", map[string]string{
+			"call_id": callID,
+			"matched": strconv.FormatBool(matched),
+		})
 		if !matched {
 			_ = responder(newIncomingResponse(req, 481, "Call/Transaction Does Not Exist", nil))
 			return
 		}
-		_ = responder(newIncomingResponse(req, 200, "OK", nil))
+		_ = responder(newIncomingDialogResponse(req, 200, "OK", nil, toTag))
 		c.rejectPendingLocked(487, "Request Terminated")
 	case "BYE":
+		callID := sipCallIDFromRequest(req)
 		c.mu.Lock()
-		matched := c.state.CallID != "" && c.state.CallID == sipCallIDFromRequest(req) && c.state.State != "idle" && c.state.State != "ended" && c.state.State != "failed"
+		matched := c.state.CallID != "" && c.state.CallID == callID && c.state.State != "idle" && c.state.State != "ended" && c.state.State != "failed"
+		toTag := c.incomingToTag
 		c.mu.Unlock()
+		c.emitCallSignaling("incoming_bye", map[string]string{
+			"call_id": callID,
+			"matched": strconv.FormatBool(matched),
+		})
 		if !matched {
 			_ = responder(newIncomingResponse(req, 481, "Call/Transaction Does Not Exist", nil))
 			return
 		}
-		_ = responder(newIncomingResponse(req, 200, "OK", nil))
+		_ = responder(newIncomingDialogResponse(req, 200, "OK", nil, toTag))
 		c.finish("ended", nil)
 	case "PRACK", "UPDATE":
 		c.handleInDialogUpdate(req, responder)
@@ -628,6 +703,218 @@ func viaContainsOverloadControl(params sip.HeaderParams) bool {
 	return false
 }
 
+func headersContainToken(headers []sip.Header, token string) bool {
+	for _, h := range headers {
+		if headerContainsToken(h, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendRequireTokens(resp *sip.Response, tokens ...string) {
+	if resp == nil || len(tokens) == 0 {
+		return
+	}
+	existing := make([]string, 0, len(tokens))
+	seen := make(map[string]struct{})
+	for _, h := range resp.GetHeaders("Require") {
+		for _, tok := range strings.Split(h.Value(), ",") {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" {
+				continue
+			}
+			lower := strings.ToLower(trimmed)
+			if _, ok := seen[lower]; !ok {
+				seen[lower] = struct{}{}
+				existing = append(existing, trimmed)
+			}
+		}
+	}
+	for _, tok := range tokens {
+		trimmed := strings.TrimSpace(tok)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if _, ok := seen[lower]; !ok {
+			seen[lower] = struct{}{}
+			existing = append(existing, trimmed)
+		}
+	}
+	if len(existing) == 0 {
+		return
+	}
+	resp.RemoveHeader("Require")
+	resp.AppendHeader(sip.NewHeader("Require", strings.Join(existing, ",")))
+}
+
+func (c *callRuntime) incomingDialogContact() string {
+	if c == nil || c.service == nil || c.service.cfg.LocalIP == nil {
+		return ""
+	}
+	localPort := 5063
+	if c.service.transportRuntime != nil && c.service.transportRuntime.policy.LocalPortS > 0 {
+		localPort = c.service.transportRuntime.policy.LocalPortS
+	}
+	cfg := c.service.cfg
+	if strings.TrimSpace(cfg.IMSI) == "" && strings.TrimSpace(cfg.PublicURI) == "" && !strings.EqualFold(strings.TrimSpace(cfg.Template.ContactMode), "gsma") {
+		cfg.PublicURI = "sip:ue@" + cfg.LocalIP.String()
+	}
+	contactState := registerState{sipInstance: strings.TrimSpace(cfg.SIPInstanceURN)}
+	contact := buildIMSCoreContact(cfg, contactState, localPort)
+	if idx := strings.LastIndex(strings.ToLower(contact), ";expires="); idx >= 0 {
+		rest := contact[idx+len(";expires="):]
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		contact = contact[:idx] + rest[end:]
+	}
+	return contact
+}
+
+func (c *callRuntime) emitIncomingResponseSent(callID string, req *sip.Request, resp *sip.Response, err error) {
+	cseqStr := ""
+	if req != nil && req.CSeq() != nil {
+		cseqStr = strconv.FormatUint(uint64(req.CSeq().SeqNo), 10)
+	}
+	fields := map[string]string{
+		"call_id": callID,
+		"cseq":    cseqStr,
+	}
+	if resp != nil {
+		fields["status"] = strconv.Itoa(resp.StatusCode)
+		fields["reason"] = strings.TrimSpace(resp.Reason)
+		fields["require"] = sipHeaderString(resp, "Require")
+		fields["rseq"] = sipHeaderString(resp, "RSeq")
+		fields["session_expires"] = sipHeaderString(resp, "Session-Expires")
+		fields["sdp_len"] = strconv.Itoa(len(resp.Body()))
+	}
+	if err != nil {
+		fields["error"] = err.Error()
+	}
+	c.emitCallSignaling("incoming_response_sent", fields)
+}
+
+// sendDeferredIncomingRingingLocked must be called while c.incomingFinalMu is held.
+func (c *callRuntime) sendDeferredIncomingRingingLocked(req *sip.Request, toTag string) {
+	c.mu.Lock()
+	if req == nil || c.state.State != "incoming" || c.incoming != req || c.incomingToTag != toTag || c.incomingRingingSent {
+		c.mu.Unlock()
+		return
+	}
+	responder := c.respond
+	callID := c.state.CallID
+	reliable := headersContainToken(req.GetHeaders("Require"), "100rel")
+	var rseq uint32
+	if reliable {
+		c.incomingRSeq++
+		if c.incomingRSeq == 0 {
+			c.incomingRSeq = 1
+		}
+		rseq = c.incomingRSeq
+		c.incomingReliable = true
+	}
+	c.incomingRingingSent = true
+	c.stopIncomingPrecondTimerLocked()
+	c.stopIncomingReliableRetransmitLocked()
+	var stopCh chan struct{}
+	if reliable {
+		stopCh = make(chan struct{})
+		c.incomingRetransmitStop = stopCh
+	}
+	c.mu.Unlock()
+	if responder == nil {
+		return
+	}
+	ringing := newIncomingDialogResponse(req, 180, "Ringing", nil, toTag)
+	c.decorateDialogResponse(ringing, nil)
+	if reliable {
+		appendRequireTokens(ringing, "100rel")
+		ringing.AppendHeader(sip.NewHeader("RSeq", strconv.FormatUint(uint64(rseq), 10)))
+	}
+	err := responder(ringing)
+	c.emitIncomingResponseSent(callID, req, ringing, err)
+	if err != nil {
+		c.finish("failed", fmt.Errorf("imscore: write deferred incoming INVITE Ringing: %w", err))
+		return
+	}
+	if reliable && stopCh != nil {
+		go c.retransmitReliableProvisional(req, toTag, rseq, 180, "Ringing", nil, false, stopCh)
+	}
+}
+
+func (c *callRuntime) armIncomingPrecondFallbackLocked(req *sip.Request, toTag string) {
+	if c == nil || req == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.state.State != "incoming" || c.incoming != req || c.incomingToTag != toTag || c.incomingRingingSent || c.incomingPrecondTimer != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.incomingPrecondTimer = time.AfterFunc(1500*time.Millisecond, func() {
+		c.incomingFinalMu.Lock()
+		defer c.incomingFinalMu.Unlock()
+		c.sendDeferredIncomingRingingLocked(req, toTag)
+	})
+	c.mu.Unlock()
+}
+
+func (c *callRuntime) retransmitReliableProvisional(
+	req *sip.Request,
+	toTag string,
+	rseq uint32,
+	statusCode int,
+	reason string,
+	sdp []byte,
+	includePrecondRequire bool,
+	stopCh chan struct{},
+) {
+	interval := 500 * time.Millisecond
+	deadline := time.NewTimer(32 * time.Second)
+	defer deadline.Stop()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-deadline.C:
+			return
+		case <-timer.C:
+			c.incomingFinalMu.Lock()
+			c.mu.Lock()
+			active := c.state.State == "incoming" && c.incoming == req && c.incomingToTag == toTag &&
+				!c.incomingAnswered && c.incomingRSeq == rseq && c.incomingRetransmitStop == stopCh
+			responder := c.respond
+			c.mu.Unlock()
+			if !active || responder == nil {
+				c.incomingFinalMu.Unlock()
+				return
+			}
+			resp := newIncomingDialogResponse(req, statusCode, reason, sdp, toTag)
+			c.decorateDialogResponse(resp, nil)
+			if includePrecondRequire {
+				appendRequireTokens(resp, "100rel", "precondition")
+			} else {
+				appendRequireTokens(resp, "100rel")
+			}
+			resp.AppendHeader(sip.NewHeader("RSeq", strconv.FormatUint(uint64(rseq), 10)))
+			if len(sdp) > 0 {
+				resp.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+			}
+			_ = responder(resp)
+			c.incomingFinalMu.Unlock()
+			if interval < 16*time.Second {
+				interval *= 2
+			}
+			timer.Reset(interval)
+		}
+	}
+}
+
 func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 	// An INVITE carrying a To tag belongs to an existing dialog (RFC 3261
 	// 12.2.2): a re-INVITE for session refresh, hold/resume or codec change.
@@ -637,7 +924,7 @@ func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 		return
 	}
 	// Keep one inbound transaction decision serialized from the first 100
-	// through the initial 180. This is deliberately wider than final-answer
+	// through the initial 180/183. This is deliberately wider than final-answer
 	// serialization: until that point there is no published dialog, so a
 	// concurrent retransmit or local dial could otherwise observe idle state,
 	// claim the call slot, and then be torn down by this INVITE's failure path.
@@ -648,27 +935,61 @@ func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 	c.mu.Lock()
 	sameTransaction := c.incoming != nil && c.state.CallID != "" && c.state.CallID == sipCallIDFromRequest(req) && c.incoming.CSeq() != nil && req.CSeq() != nil && c.incoming.CSeq().Value() == req.CSeq().Value()
 	duplicate := c.state.State == "incoming" && sameTransaction
-	answeredRetransmit := (c.state.State == "incoming" || c.state.State == "connecting") && sameTransaction && len(c.incomingAnswerSDP) > 0
+	answeredRetransmit := (c.state.State == "incoming" || c.state.State == "connecting") && sameTransaction && c.incomingAnswered
 	currentToTag := c.incomingToTag
 	answerSDP := append([]byte(nil), c.incomingAnswerSDP...)
+	earlySDP := append([]byte(nil), c.incomingEarlySDP...)
+	ringingSent := c.incomingRingingSent
+	reliable := c.incomingReliable
+	rseq := c.incomingRSeq
 	busy := c.state.State != "idle" && c.state.State != "ended" && c.state.State != "failed"
 	c.mu.Unlock()
 	if answeredRetransmit {
 		response := newIncomingDialogResponse(req, 200, "OK", answerSDP, currentToTag)
-		response.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		if len(answerSDP) > 0 {
+			response.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		}
 		decision, _, _ := negotiateUASSessionTimer(req)
 		c.decorateDialogResponse(response, decision)
 		_ = responder(response)
 		return
 	}
 	if duplicate {
-		_ = responder(newIncomingDialogResponse(req, 180, "Ringing", nil, currentToTag))
+		if !ringingSent && len(earlySDP) > 0 {
+			resp := newIncomingDialogResponse(req, 183, "Session Progress", earlySDP, currentToTag)
+			c.decorateDialogResponse(resp, nil)
+			if headersContainToken(req.GetHeaders("Require"), "precondition") {
+				appendRequireTokens(resp, "100rel", "precondition")
+			} else {
+				appendRequireTokens(resp, "100rel")
+			}
+			if rseq == 0 {
+				rseq = 1
+			}
+			resp.AppendHeader(sip.NewHeader("RSeq", strconv.FormatUint(uint64(rseq), 10)))
+			resp.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+			_ = responder(resp)
+		} else {
+			resp := newIncomingDialogResponse(req, 180, "Ringing", nil, currentToTag)
+			c.decorateDialogResponse(resp, nil)
+			if reliable && rseq > 0 {
+				appendRequireTokens(resp, "100rel")
+				resp.AppendHeader(sip.NewHeader("RSeq", strconv.FormatUint(uint64(rseq), 10)))
+			}
+			_ = responder(resp)
+		}
 		return
 	}
 	if busy {
 		_ = responder(newIncomingResponse(req, 486, "Busy Here", nil))
 		return
 	}
+	callID := sipCallIDFromRequest(req)
+	cseqNum := ""
+	if req.CSeq() != nil {
+		cseqNum = strconv.FormatUint(uint64(req.CSeq().SeqNo), 10)
+	}
+	peer := sipRequestPeer(req)
 	if err := responder(newIncomingResponse(req, 100, "Trying", nil)); err != nil {
 		// This is the first response for a new Port-S INVITE. Do not publish a
 		// local incoming call when the transport cannot deliver even Trying;
@@ -688,37 +1009,137 @@ func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 	if err := c.applyRemoteSDP(req.Body(), false); err != nil {
 		logger.Warn("IMS incoming call SDP rejected",
 			logger.String("error_class", "invalid_sdp"))
+		c.emitCallSignaling("incoming_sdp_rejected", map[string]string{
+			"call_id": callID,
+			"cseq":    cseqNum,
+			"error":   err.Error(),
+		})
 		_ = responder(newIncomingResponse(req, 488, "Not Acceptable Here", nil))
 		return
 	}
-	peer := sipRequestPeer(req)
-	c.emitCallSignaling("incoming_invite", map[string]string{
-		"call_id":         sipCallIDFromRequest(req),
-		"peer":            peer,
-		"require":         sipHeaderString(req, "Require"),
-		"supported":       sipHeaderString(req, "Supported"),
-		"session_expires": sipHeaderString(req, "Session-Expires"),
-		"sdp_len":         strconv.Itoa(len(req.Body())),
-	})
 	toTag := uuid.NewString()
+	require100rel := headersContainToken(req.GetHeaders("Require"), "100rel")
+	supports100rel := require100rel || headersContainToken(req.GetHeaders("Supported"), "100rel")
+	requirePrecond := headersContainToken(req.GetHeaders("Require"), "precondition")
+
 	c.mu.Lock()
 	c.incoming = req
 	c.respond = responder
 	c.incomingToTag = toTag
-	c.state = CallState{State: "incoming", Direction: "incoming", Peer: peer, CallID: sipCallIDFromRequest(req), Codec: c.state.Codec, SignalingOK: true}
+	c.incomingReliable = false
+	c.incomingRSeq = 0
+	c.incomingPracked = false
+	c.incomingRingingSent = false
+	c.incomingWaitingPrecond = false
+	c.incomingEarlySDP = nil
+	c.incomingAnswered = false
+	c.incomingAnswerSDP = nil
+	c.incomingAnswerPreparing = false
+	c.state = CallState{State: "incoming", Direction: "incoming", Peer: peer, CallID: callID, Codec: c.state.Codec, SignalingOK: true}
 	c.recordIncomingDialogLocked(req, toTag)
 	c.pendingSession = sessionDecision
 	c.remoteDirection = sdpDirection(req.Body())
 	codec := c.state.Codec
+	hasPrecond := c.remoteHasPreconditions
+	precondUnmet := c.remotePrecondUnmet
 	c.mu.Unlock()
+
+	c.emitCallSignaling("incoming_invite", map[string]string{
+		"call_id":              callID,
+		"cseq":                 cseqNum,
+		"peer":                 peer,
+		"require":              sipHeaderString(req, "Require"),
+		"supported":            sipHeaderString(req, "Supported"),
+		"session_expires":      sipHeaderString(req, "Session-Expires"),
+		"content_type":         sipHeaderString(req, "Content-Type"),
+		"sdp_len":              strconv.Itoa(len(req.Body())),
+		"codec":                codec,
+		"has_preconditions":    strconv.FormatBool(hasPrecond),
+		"remote_precond_unmet": strconv.FormatBool(precondUnmet),
+	})
+
+	usePrecond183 := requirePrecond || (hasPrecond && supports100rel)
+	if usePrecond183 {
+		mediaCtx := context.Background()
+		if c.service != nil && c.service.lifecycleCtx != nil {
+			mediaCtx = c.service.lifecycleCtx
+		}
+		allocation, allocErr := c.allocateIncomingMedia(mediaCtx)
+		if allocErr != nil {
+			_ = responder(newIncomingDialogResponse(req, 500, "Server Internal Error", nil, toTag))
+			c.finish("failed", fmt.Errorf("imscore: allocate early incoming media: %w", allocErr))
+			return
+		}
+		earlySDP := c.localSDP(allocation.port)
+		stopCh := make(chan struct{})
+		c.mu.Lock()
+		c.media = allocation.media
+		c.audioConn = allocation.audio
+		c.state.AudioPort = allocation.audioPort
+		c.state.AudioToken = allocation.audioToken
+		c.incomingEarlySDP = append([]byte(nil), earlySDP...)
+		c.incomingReliable = true
+		c.incomingRSeq = 1
+		c.incomingRingingSent = false
+		c.incomingWaitingPrecond = precondUnmet
+		c.stopIncomingReliableRetransmitLocked()
+		c.incomingRetransmitStop = stopCh
+		c.mu.Unlock()
+
+		resp183 := newIncomingDialogResponse(req, 183, "Session Progress", earlySDP, toTag)
+		c.decorateDialogResponse(resp183, nil)
+		if requirePrecond {
+			appendRequireTokens(resp183, "100rel", "precondition")
+		} else {
+			appendRequireTokens(resp183, "100rel")
+		}
+		resp183.AppendHeader(sip.NewHeader("RSeq", "1"))
+		resp183.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+
+		logger.Info("IMS incoming call early media (183)",
+			logger.String("codec", codec),
+			logger.Bool("waiting_precond", precondUnmet))
+		err := responder(resp183)
+		c.emitIncomingResponseSent(callID, req, resp183, err)
+		if err != nil {
+			c.finish("failed", fmt.Errorf("imscore: write incoming INVITE 183: %w", err))
+			return
+		}
+		go c.retransmitReliableProvisional(req, toTag, 1, 183, "Session Progress", earlySDP, requirePrecond, stopCh)
+		c.armIncomingDecisionTimer(req, toTag)
+		return
+	}
+
 	logger.Info("IMS incoming call ringing",
 		logger.String("codec", codec))
-	if err := responder(newIncomingDialogResponse(req, 180, "Ringing", nil, toTag)); err != nil {
+	ringing := newIncomingDialogResponse(req, 180, "Ringing", nil, toTag)
+	c.decorateDialogResponse(ringing, nil)
+	var stopCh chan struct{}
+	if require100rel {
+		appendRequireTokens(ringing, "100rel")
+		ringing.AppendHeader(sip.NewHeader("RSeq", "1"))
+		stopCh = make(chan struct{})
+		c.mu.Lock()
+		c.incomingReliable = true
+		c.incomingRSeq = 1
+		c.stopIncomingReliableRetransmitLocked()
+		c.incomingRetransmitStop = stopCh
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	c.incomingRingingSent = true
+	c.mu.Unlock()
+	err := responder(ringing)
+	c.emitIncomingResponseSent(callID, req, ringing, err)
+	if err != nil {
 		// applyRemoteSDP may already have recorded the remote RTP parameters.
 		// finish clears those partial fields (and any future media allocation)
 		// before another INVITE is admitted.
 		c.finish("failed", fmt.Errorf("imscore: write incoming INVITE Ringing: %w", err))
 		return
+	}
+	if require100rel && stopCh != nil {
+		go c.retransmitReliableProvisional(req, toTag, 1, 180, "Ringing", nil, false, stopCh)
 	}
 	// Once Ringing is on the wire, retain the Port-S responder until a user
 	// decision, CANCEL, service shutdown, or this bounded terminal timeout.
@@ -732,33 +1153,56 @@ func (c *callRuntime) answer(ctx context.Context) error {
 		c.mu.Unlock()
 		return fmt.Errorf("imscore: no incoming reader call")
 	}
-	if c.state.State != "incoming" || c.incomingAnswerPreparing || len(c.incomingAnswerSDP) > 0 {
+	if c.state.State != "incoming" || c.incomingAnswerPreparing || c.incomingAnswered {
 		c.mu.Unlock()
 		return fmt.Errorf("imscore: incoming reader call is already being answered")
 	}
 	c.incomingAnswerPreparing = true
+	reusedEarlyMedia := c.media != nil && c.audioConn != nil && len(c.incomingEarlySDP) > 0
+	var reusedPort int
+	if reusedEarlyMedia {
+		if addr, ok := c.media.LocalAddr().(*net.UDPAddr); ok && addr.Port > 0 {
+			reusedPort = addr.Port
+		} else {
+			reusedEarlyMedia = false
+		}
+	}
+	prackedEarly := reusedEarlyMedia && c.incomingPracked
+	callID := c.state.CallID
 	c.mu.Unlock()
-	mediaCtx := c.service.lifecycleCtx
-	if mediaCtx == nil {
-		mediaCtx = ctx
+
+	var allocation *incomingMediaAllocation
+	if !reusedEarlyMedia {
+		mediaCtx := ctx
+		if c.service != nil && c.service.lifecycleCtx != nil {
+			mediaCtx = c.service.lifecycleCtx
+		}
+		if mediaCtx == nil {
+			mediaCtx = context.Background()
+		}
+		var err error
+		allocation, err = c.allocateIncomingMedia(mediaCtx)
+		if err != nil {
+			c.clearIncomingAnswerReservation(req)
+			return err
+		}
+		reusedPort = allocation.port
 	}
-	if mediaCtx == nil {
-		mediaCtx = context.Background()
+
+	var answerSDP []byte
+	if !prackedEarly {
+		answerSDP = c.localSDP(reusedPort)
 	}
-	allocation, err := c.allocateIncomingMedia(mediaCtx)
-	if err != nil {
-		c.clearIncomingAnswerReservation(req)
-		return err
-	}
-	answerSDP := c.localSDP(allocation.port)
 	response := newIncomingDialogResponse(req, 200, "OK", answerSDP, toTag)
-	response.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	if len(answerSDP) > 0 {
+		response.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	}
 	c.mu.Lock()
 	decision := c.pendingSession
 	c.mu.Unlock()
 	c.decorateDialogResponse(response, decision)
 
-	// Atomically bind freshly allocated media to the still-pending INVITE. The
+	// Atomically bind freshly allocated (or reused early) media to the still-pending INVITE. The
 	// allocation itself is intentionally local: a CANCEL that wins while the
 	// userspace socket is opening cannot leave it attached after finish().
 	c.incomingFinalMu.Lock()
@@ -769,17 +1213,21 @@ func (c *callRuntime) answer(ctx context.Context) error {
 		allocation.Close()
 		return fmt.Errorf("imscore: incoming reader call is no longer pending")
 	}
-	if c.media != nil || c.audioConn != nil {
-		c.incomingAnswerPreparing = false
-		c.mu.Unlock()
-		c.incomingFinalMu.Unlock()
-		allocation.Close()
-		return fmt.Errorf("imscore: incoming reader media is already allocated")
+	if allocation != nil {
+		if c.media != nil || c.audioConn != nil {
+			c.incomingAnswerPreparing = false
+			c.mu.Unlock()
+			c.incomingFinalMu.Unlock()
+			allocation.Close()
+			return fmt.Errorf("imscore: incoming reader media is already allocated")
+		}
+		c.media = allocation.media
+		c.audioConn = allocation.audio
+		c.state.AudioPort = allocation.audioPort
+		c.state.AudioToken = allocation.audioToken
 	}
-	c.media = allocation.media
-	c.audioConn = allocation.audio
-	c.state.AudioPort = allocation.audioPort
-	c.state.AudioToken = allocation.audioToken
+	c.stopIncomingTimersLocked()
+	c.incomingAnswered = true
 	c.incomingAnswerSDP = append(c.incomingAnswerSDP[:0], answerSDP...)
 	c.mu.Unlock()
 
@@ -787,17 +1235,18 @@ func (c *callRuntime) answer(ctx context.Context) error {
 	// is delayed or lost, a carrier retransmission of the same INVITE is
 	// answered with this exact dialog identity rather than a 486 Busy Here. The
 	// final-response lock also keeps CANCEL from observing a transient state.
-	if err := responder(response); err != nil {
+	err := responder(response)
+	c.emitIncomingResponseSent(callID, req, response, err)
+	if err != nil {
 		c.finish("failed", err)
 		c.incomingFinalMu.Unlock()
 		return err
 	}
 	c.mu.Lock()
 	if c.state.State == "incoming" && c.incoming == req && c.incomingToTag == toTag && c.incomingAnswerPreparing {
-		c.stopIncomingDecisionTimerLocked()
+		c.stopIncomingTimersLocked()
 		c.state.State = "connecting"
 		c.incomingAnswerPreparing = false
-		callID := c.state.CallID
 		c.pendingSession = nil
 		c.mu.Unlock()
 		c.incomingFinalMu.Unlock()
@@ -833,14 +1282,9 @@ func (c *callRuntime) allocateIncomingMedia(ctx context.Context) (*incomingMedia
 	if c == nil || c.service == nil || c.service.network == nil {
 		return nil, fmt.Errorf("imscore: userspace IMS network unavailable")
 	}
-	media, err := c.service.network.ListenPacket(ctx, "udp", &net.UDPAddr{IP: c.service.cfg.LocalIP, Port: 0})
+	media, rtpPort, err := listenEvenUDP(ctx, c.service.network, c.service.cfg.LocalIP)
 	if err != nil {
 		return nil, err
-	}
-	local, ok := media.LocalAddr().(*net.UDPAddr)
-	if !ok || local.Port == 0 {
-		_ = media.Close()
-		return nil, fmt.Errorf("imscore: userspace RTP socket has no local port")
 	}
 	audio, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 	if err != nil {
@@ -850,7 +1294,7 @@ func (c *callRuntime) allocateIncomingMedia(ctx context.Context) (*incomingMedia
 	return &incomingMediaAllocation{
 		media:      media,
 		audio:      audio,
-		port:       local.Port,
+		port:       rtpPort,
 		audioPort:  audio.LocalAddr().(*net.UDPAddr).Port,
 		audioToken: uuid.NewString(),
 	}, nil
@@ -882,12 +1326,18 @@ func (c *callRuntime) rejectPending(code int, reason string) error {
 // race a 200 OK or a matching CANCEL.
 func (c *callRuntime) rejectPendingLocked(code int, reason string) error {
 	c.mu.Lock()
-	req, responder, toTag := c.incoming, c.respond, c.incomingToTag
+	req, responder, toTag, callID := c.incoming, c.respond, c.incomingToTag, c.state.CallID
+	c.stopIncomingTimersLocked()
 	c.mu.Unlock()
 	if req == nil || responder == nil {
 		return fmt.Errorf("imscore: no incoming reader call")
 	}
-	err := responder(newIncomingDialogResponse(req, code, reason, nil, toTag))
+	resp := newIncomingDialogResponse(req, code, reason, nil, toTag)
+	if c.service != nil && templateIncludesCallPANI(c.service.cfg.Template) {
+		resp.AppendHeader(sip.NewHeader("P-Access-Network-Info", effectiveCallPANI(c.service.cfg.Template)))
+	}
+	err := responder(resp)
+	c.emitIncomingResponseSent(callID, req, resp, err)
 	c.finish("ended", err)
 	return err
 }
@@ -930,7 +1380,7 @@ func (c *callRuntime) hangup(ctx context.Context) error {
 
 func (c *callRuntime) finish(state string, err error) {
 	c.mu.Lock()
-	c.stopIncomingDecisionTimerLocked()
+	c.stopIncomingTimersLocked()
 	if c.cancel != nil {
 		c.cancel()
 		c.cancel = nil
@@ -945,6 +1395,10 @@ func (c *callRuntime) finish(state string, err error) {
 	}
 	c.incoming, c.respond, c.remoteRTP = nil, nil, nil
 	c.incomingToTag = ""
+	c.incomingReliable, c.incomingPracked, c.incomingRingingSent, c.incomingWaitingPrecond = false, false, false, false
+	c.incomingAnswered, c.remoteHasPreconditions, c.remotePrecondUnmet = false, false, false
+	c.incomingRSeq = 0
+	c.incomingEarlySDP = nil
 	c.incomingAnswerSDP = nil
 	c.incomingAnswerPreparing = false
 	c.audioPeer = nil
@@ -1327,7 +1781,7 @@ func (c *callRuntime) localSDP(port int) []byte {
 	}
 	c.mu.Lock()
 	sessionID, version := c.nextSDPOriginLocked()
-	direction, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned := c.state.Direction, c.state.Codec, c.payloadType, c.dtmfPayload, c.dtmfReady, c.amrOctetAligned
+	direction, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, remoteHasPrecond := c.state.Direction, c.state.Codec, c.payloadType, c.dtmfPayload, c.dtmfReady, c.amrOctetAligned, c.remoteHasPreconditions
 	mediaDirection := answerDirection(c.remoteDirection)
 	c.mu.Unlock()
 	// PCMA remains the preferred codec. CTExcel/EE service numbers have been
@@ -1340,40 +1794,48 @@ func (c *callRuntime) localSDP(port int) []byte {
 		}
 		return []byte(fmt.Sprintf("v=0\r\no=- %d %d IN %s %s\r\ns=Proletarius\r\nc=IN %s %s\r\nt=0 0\r\nm=audio %d RTP/AVP 8 97 101\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:97 AMR/8000\r\na=fmtp:97 octet-align=1;mode-set=7;max-red=0\r\na=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\na=maxptime:40\r\na=sendrecv\r\n", sessionID, version, family, ip, family, ip, port))
 	}
-	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, mediaDirection)
+	return c.negotiatedSDP(port, sessionID, version, family, ip, codec, payloadType, dtmfPayload, dtmfReady, amrOctetAligned, mediaDirection, remoteHasPrecond)
 }
 
 // negotiatedSDP renders the single negotiated codec. It is used as the answer
 // to an initial or re-offer, and as our offer in a 200 to an offerless
 // re-INVITE or a session-refresh re-INVITE we originate.
-func (c *callRuntime) negotiatedSDP(port int, sessionID, version uint64, family, ip, codec string, payloadType, dtmfPayload byte, dtmfReady, amrOctetAligned bool, mediaDirection string) []byte {
-	if payloadType == 0 {
-		if codec == "AMR" {
+func (c *callRuntime) negotiatedSDP(port int, sessionID, version uint64, family, ip, codec string, payloadType, dtmfPayload byte, dtmfReady, amrOctetAligned bool, mediaDirection string, remoteHasPrecond bool) []byte {
+	var attributes string
+	switch codec {
+	case "PCMU":
+		attributes = fmt.Sprintf("a=rtpmap:%d PCMU/8000\r\n", payloadType)
+	case "AMR":
+		if payloadType == 0 {
 			payloadType = 97
-		} else {
-			payloadType = 8
 		}
-	}
-	payloads := strconv.Itoa(int(payloadType))
-	attributes := fmt.Sprintf("a=rtpmap:%d PCMA/8000\r\n", payloadType)
-	if codec == "AMR" {
 		fmtp := "mode-set=7;max-red=0"
 		if amrOctetAligned {
 			fmtp = "octet-align=1;" + fmtp
 		}
 		attributes = fmt.Sprintf("a=rtpmap:%d AMR/8000\r\na=fmtp:%d %s\r\n", payloadType, payloadType, fmtp)
+	default:
+		if payloadType == 0 {
+			payloadType = 8
+		}
+		attributes = fmt.Sprintf("a=rtpmap:%d PCMA/8000\r\n", payloadType)
 	}
+	payloads := strconv.Itoa(int(payloadType))
 	if dtmfReady {
 		payloads += fmt.Sprintf(" %d", dtmfPayload)
 		attributes += fmt.Sprintf("a=rtpmap:%d telephone-event/8000\r\na=fmtp:%d 0-15\r\n", dtmfPayload, dtmfPayload)
 	}
-	return []byte(fmt.Sprintf("v=0\r\no=- %d %d IN %s %s\r\ns=Proletarius\r\nc=IN %s %s\r\nt=0 0\r\nm=audio %d RTP/AVP %s\r\n%sa=ptime:20\r\na=maxptime:20\r\na=%s\r\n", sessionID, version, family, ip, family, ip, port, payloads, attributes, mediaDirection))
+	precondAttrs := ""
+	if remoteHasPrecond {
+		precondAttrs = "a=curr:qos local sendrecv\r\na=curr:qos remote sendrecv\r\na=des:qos mandatory local sendrecv\r\na=des:qos optional remote sendrecv\r\n"
+	}
+	return []byte(fmt.Sprintf("v=0\r\no=- %d %d IN %s %s\r\ns=Proletarius\r\nc=IN %s %s\r\nt=0 0\r\nm=audio %d RTP/AVP %s\r\n%s%sa=ptime:20\r\na=maxptime:20\r\na=%s\r\n", sessionID, version, family, ip, family, ip, port, payloads, attributes, precondAttrs, mediaDirection))
 }
 
 func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 	if len(body) == 0 {
 		c.mu.Lock()
-		negotiated := answer && c.remoteRTP != nil && (c.state.Codec == "PCMA" || c.state.Codec == "AMR")
+		negotiated := answer && c.remoteRTP != nil && (c.state.Codec == "PCMA" || c.state.Codec == "PCMU" || c.state.Codec == "AMR")
 		c.mu.Unlock()
 		if negotiated { // A final 200 may reuse the reliable early-media answer.
 			return nil
@@ -1387,6 +1849,7 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 	codec := ""
 	amrOctetAligned := true
 	mediaSection, audioSection, foundAudio := false, false, false
+	hasPreconditions, currLocalNone, desLocalMandatory := false, false, false
 	var offeredPayloads []string
 	rtpmap := make(map[string]string)
 	fmtp := make(map[string]string)
@@ -1430,6 +1893,19 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 				fmtp[parts[0]] = strings.ToLower(parts[1])
 			}
 		}
+		if audioSection {
+			lowerLine := strings.ToLower(line)
+			if strings.HasPrefix(lowerLine, "a=curr:qos") || strings.HasPrefix(lowerLine, "a=des:qos") {
+				hasPreconditions = true
+				fields := strings.Fields(lowerLine)
+				if strings.HasPrefix(lowerLine, "a=curr:qos") && len(fields) >= 3 && fields[1] == "local" && fields[2] == "none" {
+					currLocalNone = true
+				}
+				if strings.HasPrefix(lowerLine, "a=des:qos") && len(fields) >= 3 && fields[1] == "mandatory" && fields[2] == "local" {
+					desLocalMandatory = true
+				}
+			}
+		}
 	}
 	if mediaIP == nil {
 		mediaIP = sessionIP
@@ -1450,7 +1926,8 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 	if codec == "" && (c.service == nil || !c.service.cfg.DisableAMR) {
 		for _, payload := range offeredPayloads {
 			parsed, err := strconv.Atoi(payload)
-			if err != nil || parsed < 96 || parsed > 127 || rtpmap[payload] != "AMR/8000" {
+			mapping := rtpmap[payload]
+			if err != nil || parsed < 96 || parsed > 127 || (mapping != "AMR/8000" && mapping != "AMR/8000/1") {
 				continue
 			}
 			parameters := fmtp[payload]
@@ -1462,6 +1939,21 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 			// is absent. O2/giffgaff uses exactly that form for incoming calls.
 			amrOctetAligned = hasSDPParameter(parameters, "octet-align", "1")
 			break
+		}
+	}
+	if codec == "" {
+		for _, payload := range offeredPayloads {
+			parsed, err := strconv.Atoi(payload)
+			if err != nil || parsed < 0 || parsed > 127 {
+				continue
+			}
+			mapping := rtpmap[payload]
+			pcmu := mapping == "PCMU/8000" || mapping == "PCMU/8000/1"
+			if (parsed == 0 && (mapping == "" || pcmu)) || (!answer && parsed >= 96 && pcmu) {
+				payloadType = parsed
+				codec = "PCMU"
+				break
+			}
 		}
 	}
 	for _, payload := range offeredPayloads {
@@ -1478,7 +1970,7 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 		return fmt.Errorf("imscore: remote SDP does not contain a numeric RTP endpoint")
 	}
 	if payloadType < 0 {
-		return fmt.Errorf("imscore: 运营商未协商受支持的 PCMA 或 AMR-NB mode 7，无法建立语音")
+		return fmt.Errorf("imscore: 运营商未协商受支持的 PCMA 或 AMR-NB mode 7 / PCMU，无法建立语音")
 	}
 	c.mu.Lock()
 	c.remoteRTP = &net.UDPAddr{IP: mediaIP, Port: port}
@@ -1486,6 +1978,8 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 	c.state.MediaReady = true
 	c.payloadType = byte(payloadType)
 	c.amrOctetAligned = amrOctetAligned
+	c.remoteHasPreconditions = hasPreconditions
+	c.remotePrecondUnmet = currLocalNone && desLocalMandatory
 	c.dtmfReady = dtmfPayloadType >= 0
 	if c.dtmfReady {
 		c.dtmfPayload = byte(dtmfPayloadType)
@@ -1505,18 +1999,20 @@ func hasSDPParameter(parameters, name, expected string) bool {
 }
 
 func hasSDPMode(parameters string, wanted int) bool {
+	hasModeSet := false
 	for _, field := range strings.Split(parameters, ";") {
 		pair := strings.SplitN(strings.TrimSpace(field), "=", 2)
 		if len(pair) != 2 || !strings.EqualFold(strings.TrimSpace(pair[0]), "mode-set") {
 			continue
 		}
+		hasModeSet = true
 		for _, mode := range strings.Split(pair[1], ",") {
 			if parsed, err := strconv.Atoi(strings.TrimSpace(mode)); err == nil && parsed == wanted {
 				return true
 			}
 		}
 	}
-	return false
+	return !hasModeSet
 }
 
 const amrMode7SpeechBits = 244
@@ -1592,7 +2088,7 @@ func writeBits(data []byte, offset int, value uint64, count int) {
 func (c *callRuntime) startMedia() {
 	c.mu.Lock()
 	codec, media, audio, remote := c.state.Codec, c.media, c.audioConn, c.remoteRTP
-	if codec != "PCMA" && codec != "AMR" {
+	if codec != "PCMA" && codec != "PCMU" && codec != "AMR" {
 		c.state.MediaReady = false
 		c.state.LastError = "运营商协商了不受支持的语音编码：" + codec
 		c.mu.Unlock()
@@ -1788,7 +2284,7 @@ func (c *callRuntime) runAudioUplink(audio *net.UDPConn, media net.PacketConn, r
 				}
 			}
 		} else {
-			payload = encodeG711(pcm, true)
+			payload = encodeG711(pcm, codec != "PCMU")
 		}
 		c.rtpMu.Lock()
 		c.mu.Lock()
@@ -1886,7 +2382,7 @@ func (c *callRuntime) runRTPDownlink(media net.PacketConn, audio *net.UDPConn) {
 				continue
 			}
 		} else {
-			pcm = decodeG711(decoded.payload, true)
+			pcm = decodeG711(decoded.payload, codec != "PCMU")
 		}
 		for index := 0; index < missing; index++ {
 			concealed := concealPCMFrame(lastPCM, index+1)

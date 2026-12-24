@@ -1382,3 +1382,499 @@ func TestCallSignalingHookReceivesInviteAndResponseEvents(t *testing.T) {
 		t.Fatalf("second response = %+v", events[2])
 	}
 }
+
+func TestIncomingInvite100RelAndSessionTimerHeaders(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service := &Service{
+		cfg: Config{
+			LocalIP:        net.ParseIP("2001:db8::10"),
+			PCSCFAddr:      "[2001:db8::20]:5060",
+			HomeDomain:     "one.att.net",
+			Realm:          "one.att.net",
+			PublicURI:      "sip:310280229210637@one.att.net",
+			IMSI:           "310280229210637",
+			SIPInstanceURN: "urn:gsma:imei:35123456-789012-3",
+			UserAgent:      "Proletarius/0.04",
+			Template: policy.IMSRegisterTemplate{
+				ID:                        "apple_att_redpocket_us",
+				FixedPANI:                 "IEEE-802.11;i-wlan-node-id=000000000000",
+				IncludePANI:               true,
+				IncludePANIAuthenticated:  false,
+				IncludePAccessNetworkInfo: true,
+				SupportPEarlyMedia:        true,
+				EarlyMediaNeedsHeader:     true,
+			},
+		},
+		network:          localMediaIMSNetwork{},
+		lifecycleCtx:     ctx,
+		transportRuntime: &transportRuntime{policy: ipsec3gpp.Policy{LocalPortS: 5063, LocalPortC: 5064}},
+	}
+	runtime := newCallRuntime(service)
+	defer runtime.finish("ended", nil)
+
+	invite := testIncomingInvite("incoming-100rel@example.test", 1)
+	invite.AppendHeader(sip.NewHeader("Require", "100rel"))
+	invite.AppendHeader(sip.NewHeader("Supported", "100rel,timer"))
+	invite.AppendHeader(sip.NewHeader("Session-Expires", "2280;refresher=uac"))
+
+	var (
+		mu        sync.Mutex
+		responses []*sip.Response
+	)
+	respond := func(response *sip.Response) error {
+		mu.Lock()
+		responses = append(responses, response)
+		mu.Unlock()
+		return nil
+	}
+	runtime.handleRequest(invite, respond)
+
+	mu.Lock()
+	if len(responses) != 2 || responses[0].StatusCode != 100 || responses[1].StatusCode != 180 {
+		mu.Unlock()
+		t.Fatalf("responses=%v, want [100 180]", responses)
+	}
+	ring := responses[1]
+	mu.Unlock()
+
+	if c := ring.GetHeader("Contact"); c == nil || !strings.Contains(c.Value(), ":5063") {
+		t.Fatalf("180 Contact = %v", c)
+	}
+	if reqHdr := ring.GetHeader("Require"); reqHdr == nil || !strings.Contains(strings.ToLower(reqHdr.Value()), "100rel") {
+		t.Fatalf("180 Require = %v", reqHdr)
+	}
+	if rseq := ring.GetHeader("RSeq"); rseq == nil || rseq.Value() != "1" {
+		t.Fatalf("180 RSeq = %v", rseq)
+	}
+	if pani := ring.GetHeader("P-Access-Network-Info"); pani == nil || pani.Value() != "IEEE-802.11;i-wlan-node-id=000000000000" {
+		t.Fatalf("180 PANI = %v", pani)
+	}
+	if pem := ring.GetHeader("P-Early-Media"); pem == nil || pem.Value() != "supported" {
+		t.Fatalf("180 P-Early-Media = %v", pem)
+	}
+
+	toTag, _ := ring.To().Params.Get("tag")
+	prack := sip.NewRequest(sip.PRACK, invite.Recipient)
+	prack.AppendHeader(sip.NewHeader("From", invite.From().Value()))
+	prack.AppendHeader(sip.NewHeader("To", invite.To().Value()+";tag="+toTag))
+	prack.AppendHeader(sip.NewHeader("Call-ID", "incoming-100rel@example.test"))
+	prack.AppendHeader(sip.NewHeader("CSeq", "2 PRACK"))
+	prack.AppendHeader(sip.NewHeader("RAck", "1 1 INVITE"))
+	runtime.handleRequest(prack, respond)
+
+	if err := runtime.answer(ctx); err != nil {
+		t.Fatalf("answer failed: %v", err)
+	}
+
+	mu.Lock()
+	var finalOK *sip.Response
+	for _, r := range responses {
+		if r.StatusCode == 200 && r.CSeq() != nil && r.CSeq().MethodName == sip.INVITE {
+			finalOK = r
+		}
+	}
+	mu.Unlock()
+	if finalOK == nil {
+		t.Fatal("missing 200 OK for INVITE")
+	}
+	if se := finalOK.GetHeader("Session-Expires"); se == nil || se.Value() != "2280;refresher=uac" {
+		t.Fatalf("200 Session-Expires = %v", se)
+	}
+	if reqHdr := finalOK.GetHeader("Require"); reqHdr == nil || !strings.Contains(strings.ToLower(reqHdr.Value()), "timer") {
+		t.Fatalf("200 Require = %v", reqHdr)
+	}
+	if pani := finalOK.GetHeader("P-Access-Network-Info"); pani == nil || pani.Value() != "IEEE-802.11;i-wlan-node-id=000000000000" {
+		t.Fatalf("200 PANI = %v", pani)
+	}
+	if len(finalOK.Body()) == 0 {
+		t.Fatal("expected SDP body in 200 OK when no 183 early SDP was sent")
+	}
+}
+
+func TestIncomingATTPreconditionInviteFlowAndUASBye(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	writeCh := make(chan sipWriteTask, 8)
+	service := &Service{
+		cfg: Config{
+			LocalIP:        net.ParseIP("2001:db8::10"),
+			PCSCFAddr:      "[2001:db8::20]:5060",
+			HomeDomain:     "one.att.net",
+			Realm:          "one.att.net",
+			PublicURI:      "sip:310280229210637@one.att.net",
+			IMSI:           "310280229210637",
+			SIPInstanceURN: "urn:gsma:imei:35123456-789012-3",
+			Template: policy.IMSRegisterTemplate{
+				ID:                        "apple_att_redpocket_us",
+				FixedPANI:                 "IEEE-802.11;i-wlan-node-id=000000000000",
+				IncludePANI:               true,
+				IncludePANIAuthenticated:  false,
+				IncludePAccessNetworkInfo: true,
+				SupportPEarlyMedia:        true,
+				EarlyMediaNeedsHeader:     true,
+			},
+		},
+		network:      localMediaIMSNetwork{},
+		lifecycleCtx: ctx,
+		transportRuntime: &transportRuntime{
+			policy:     ipsec3gpp.Policy{LocalPortS: 5063, LocalPortC: 5064},
+			tcpWriteCh: writeCh,
+		},
+	}
+	runtime := newCallRuntime(service)
+	defer runtime.finish("ended", nil)
+
+	invite := sip.NewRequest(sip.INVITE, sip.Uri{User: "310280229210637", Host: "2001:db8::10"})
+	invite.AppendHeader(sip.NewHeader("Via", "SIP/2.0/TCP [2001:db8::20]:6000;branch=z9hG4bK-att-1"))
+	invite.AppendHeader(sip.NewHeader("From", `"Caller" <sip:+12132810184@one.att.net>;tag=att-caller`))
+	invite.AppendHeader(sip.NewHeader("To", "<sip:+14027998999@one.att.net>"))
+	invite.AppendHeader(sip.NewHeader("Call-ID", "att-precond@example.test"))
+	invite.AppendHeader(sip.NewHeader("CSeq", "1 INVITE"))
+	invite.AppendHeader(sip.NewHeader("Contact", "<sip:tas@[2001:db8::40]:6060>"))
+	invite.AppendHeader(sip.NewHeader("Record-Route", "<sip:edge1@att.net;lr>"))
+	invite.AppendHeader(sip.NewHeader("Record-Route", "<sip:edge2@att.net;lr>"))
+	invite.AppendHeader(sip.NewHeader("Require", "100rel, precondition"))
+	invite.AppendHeader(sip.NewHeader("Supported", "100rel,timer,precondition"))
+	invite.AppendHeader(sip.NewHeader("Session-Expires", "1800;refresher=uac"))
+	invite.SetBody([]byte("v=0\r\nc=IN IP6 2001:db8::40\r\nm=audio 40000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=curr:qos local none\r\na=curr:qos remote none\r\na=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\n"))
+
+	var (
+		mu        sync.Mutex
+		responses []*sip.Response
+	)
+	respond := func(response *sip.Response) error {
+		mu.Lock()
+		responses = append(responses, response)
+		mu.Unlock()
+		return nil
+	}
+	runtime.handleRequest(invite, respond)
+
+	mu.Lock()
+	if len(responses) != 2 || responses[0].StatusCode != 100 || responses[1].StatusCode != 183 {
+		mu.Unlock()
+		t.Fatalf("initial precondition responses=%v, want [100 183]", responses)
+	}
+	r183 := responses[1]
+	mu.Unlock()
+	if !strings.Contains(string(r183.Body()), "a=curr:qos local sendrecv") {
+		t.Fatalf("183 missing precondition SDP answer:\n%s", r183.Body())
+	}
+	if reqHdr := r183.GetHeader("Require"); reqHdr == nil || !strings.Contains(strings.ToLower(reqHdr.Value()), "100rel") || !strings.Contains(strings.ToLower(reqHdr.Value()), "precondition") {
+		t.Fatalf("183 Require = %v", reqHdr)
+	}
+	toTag, _ := r183.To().Params.Get("tag")
+
+	prack1 := sip.NewRequest(sip.PRACK, invite.Recipient)
+	prack1.AppendHeader(sip.NewHeader("From", invite.From().Value()))
+	prack1.AppendHeader(sip.NewHeader("To", invite.To().Value()+";tag="+toTag))
+	prack1.AppendHeader(sip.NewHeader("Call-ID", "att-precond@example.test"))
+	prack1.AppendHeader(sip.NewHeader("CSeq", "2 PRACK"))
+	prack1.AppendHeader(sip.NewHeader("RAck", "1 1 INVITE"))
+	runtime.handleRequest(prack1, respond)
+
+	mu.Lock()
+	for _, r := range responses {
+		if r.StatusCode == 180 {
+			mu.Unlock()
+			t.Fatal("180 Ringing sent prematurely before precondition UPDATE")
+		}
+	}
+	mu.Unlock()
+
+	updateReq := sip.NewRequest(sip.UPDATE, invite.Recipient)
+	updateReq.AppendHeader(sip.NewHeader("From", invite.From().Value()))
+	updateReq.AppendHeader(sip.NewHeader("To", invite.To().Value()+";tag="+toTag))
+	updateReq.AppendHeader(sip.NewHeader("Call-ID", "att-precond@example.test"))
+	updateReq.AppendHeader(sip.NewHeader("CSeq", "3 UPDATE"))
+	updateReq.AppendHeader(sip.NewHeader("Session-Expires", "1800;refresher=uac"))
+	updateReq.SetBody([]byte("v=0\r\nc=IN IP6 2001:db8::40\r\nm=audio 40000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=curr:qos local sendrecv\r\na=curr:qos remote sendrecv\r\na=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\n"))
+	runtime.handleRequest(updateReq, respond)
+
+	mu.Lock()
+	var updateOK, ringing180 *sip.Response
+	for _, r := range responses {
+		if r.StatusCode == 200 && r.CSeq() != nil && r.CSeq().MethodName == sip.UPDATE {
+			updateOK = r
+		}
+		if r.StatusCode == 180 {
+			ringing180 = r
+		}
+	}
+	mu.Unlock()
+	if updateOK == nil || len(updateOK.Body()) == 0 {
+		t.Fatalf("missing 200 OK with SDP for UPDATE: %v", updateOK)
+	}
+	if ringing180 == nil || ringing180.GetHeader("RSeq") == nil || ringing180.GetHeader("RSeq").Value() != "2" {
+		t.Fatalf("missing deferred 180 Ringing with RSeq 2: %v", ringing180)
+	}
+
+	prack2 := sip.NewRequest(sip.PRACK, invite.Recipient)
+	prack2.AppendHeader(sip.NewHeader("From", invite.From().Value()))
+	prack2.AppendHeader(sip.NewHeader("To", invite.To().Value()+";tag="+toTag))
+	prack2.AppendHeader(sip.NewHeader("Call-ID", "att-precond@example.test"))
+	prack2.AppendHeader(sip.NewHeader("CSeq", "4 PRACK"))
+	prack2.AppendHeader(sip.NewHeader("RAck", "2 1 INVITE"))
+	runtime.handleRequest(prack2, respond)
+
+	if err := runtime.answer(ctx); err != nil {
+		t.Fatalf("answer failed: %v", err)
+	}
+	mu.Lock()
+	var inviteOK *sip.Response
+	for _, r := range responses {
+		if r.StatusCode == 200 && r.CSeq() != nil && r.CSeq().MethodName == sip.INVITE {
+			inviteOK = r
+		}
+	}
+	mu.Unlock()
+	if inviteOK == nil {
+		t.Fatal("missing 200 OK for INVITE")
+	}
+	if len(inviteOK.Body()) != 0 {
+		t.Fatalf("200 OK must omit duplicate SDP after reliable 183+PRACK per RFC 6337, got %d bytes", len(inviteOK.Body()))
+	}
+
+	ack := sip.NewRequest(sip.ACK, invite.Recipient)
+	ack.AppendHeader(sip.NewHeader("Call-ID", "att-precond@example.test"))
+	ack.AppendHeader(sip.NewHeader("CSeq", "1 ACK"))
+	runtime.handleRequest(ack, respond)
+	if got := runtime.snapshot().State; got != "active" {
+		t.Fatalf("state after ACK = %q, want active", got)
+	}
+
+	gotBye := make(chan string, 1)
+	go func() {
+		task := <-writeCh
+		if task.done != nil {
+			task.done <- nil
+		}
+		gotBye <- string(task.payload)
+	}()
+	if err := runtime.hangup(ctx); err != nil {
+		t.Fatalf("hangup failed: %v", err)
+	}
+	bye := <-gotBye
+	for _, want := range []string{
+		"BYE sip:tas@[2001:db8::40]:6060 SIP/2.0",
+		"From: <sip:+14027998999@one.att.net>;tag=" + toTag,
+		"To: <sip:+12132810184@one.att.net>;tag=att-caller",
+		"Route: <sip:edge1@att.net;lr>\r\nRoute: <sip:edge2@att.net;lr>",
+	} {
+		if !strings.Contains(bye, want) {
+			t.Errorf("UAS BYE missing %q\n%s", want, bye)
+		}
+	}
+}
+
+func TestIncomingATTSupported100RelPreconditionFlow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service := &Service{
+		cfg: Config{
+			LocalIP:        net.ParseIP("2001:db8::10"),
+			PCSCFAddr:      "[2001:db8::20]:5060",
+			HomeDomain:     "one.att.net",
+			Realm:          "one.att.net",
+			PublicURI:      "sip:310280229210637@one.att.net",
+			IMSI:           "310280229210637",
+			SIPInstanceURN: "urn:gsma:imei:35123456-789012-3",
+		},
+		network:          localMediaIMSNetwork{},
+		lifecycleCtx:     ctx,
+		transportRuntime: &transportRuntime{policy: ipsec3gpp.Policy{LocalPortS: 5063, LocalPortC: 5064}},
+	}
+	runtime := newCallRuntime(service)
+	defer runtime.finish("ended", nil)
+
+	invite := sip.NewRequest(sip.INVITE, sip.Uri{User: "310280229210637", Host: "2001:db8::10"})
+	invite.AppendHeader(sip.NewHeader("Via", "SIP/2.0/TCP [2001:db8::20]:6000;branch=z9hG4bK-att-sup"))
+	invite.AppendHeader(sip.NewHeader("From", "<sip:+15032107299@one.att.net>;tag=att-sup"))
+	invite.AppendHeader(sip.NewHeader("To", "<sip:+12132810184@one.att.net>"))
+	invite.AppendHeader(sip.NewHeader("Call-ID", "att-sup-100rel@example.test"))
+	invite.AppendHeader(sip.NewHeader("CSeq", "1 INVITE"))
+	invite.AppendHeader(sip.NewHeader("Supported", "tdialog,100rel"))
+	invite.SetBody([]byte("v=0\r\nc=IN IP6 2001:db8::40\r\nm=audio 40000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=curr:qos local none\r\na=curr:qos remote none\r\na=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\n"))
+
+	var (
+		mu        sync.Mutex
+		responses []*sip.Response
+	)
+	respond := func(response *sip.Response) error {
+		mu.Lock()
+		responses = append(responses, response)
+		mu.Unlock()
+		return nil
+	}
+	runtime.handleRequest(invite, respond)
+
+	mu.Lock()
+	if len(responses) != 2 || responses[0].StatusCode != 100 || responses[1].StatusCode != 183 {
+		mu.Unlock()
+		t.Fatalf("responses=%v, want [100 183]", responses)
+	}
+	r183 := responses[1]
+	mu.Unlock()
+	if reqHdr := r183.GetHeader("Require"); reqHdr == nil || strings.ToLower(reqHdr.Value()) != "100rel" {
+		t.Fatalf("183 Require=%v, want 100rel only", reqHdr)
+	}
+	if rseq := r183.GetHeader("RSeq"); rseq == nil || rseq.Value() != "1" {
+		t.Fatalf("183 RSeq=%v, want 1", rseq)
+	}
+	if !strings.Contains(string(r183.Body()), "a=curr:qos local sendrecv") {
+		t.Fatalf("183 missing precondition SDP:\n%s", r183.Body())
+	}
+	toTag, _ := r183.To().Params.Get("tag")
+
+	prack := sip.NewRequest(sip.PRACK, invite.Recipient)
+	prack.AppendHeader(sip.NewHeader("From", invite.From().Value()))
+	prack.AppendHeader(sip.NewHeader("To", invite.To().Value()+";tag="+toTag))
+	prack.AppendHeader(sip.NewHeader("Call-ID", "att-sup-100rel@example.test"))
+	prack.AppendHeader(sip.NewHeader("CSeq", "2 PRACK"))
+	prack.AppendHeader(sip.NewHeader("RAck", "1 1 INVITE"))
+	runtime.handleRequest(prack, respond)
+
+	mu.Lock()
+	for _, r := range responses {
+		if r.StatusCode == 180 {
+			mu.Unlock()
+			t.Fatal("180 sent before precondition UPDATE")
+		}
+	}
+	mu.Unlock()
+
+	updateReq := sip.NewRequest(sip.UPDATE, invite.Recipient)
+	updateReq.AppendHeader(sip.NewHeader("From", invite.From().Value()))
+	updateReq.AppendHeader(sip.NewHeader("To", invite.To().Value()+";tag="+toTag))
+	updateReq.AppendHeader(sip.NewHeader("Call-ID", "att-sup-100rel@example.test"))
+	updateReq.AppendHeader(sip.NewHeader("CSeq", "3 UPDATE"))
+	updateReq.SetBody([]byte("v=0\r\nc=IN IP6 2001:db8::40\r\nm=audio 40000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=curr:qos local sendrecv\r\na=curr:qos remote sendrecv\r\na=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\n"))
+	runtime.handleRequest(updateReq, respond)
+
+	mu.Lock()
+	var updateOK, ringing180 *sip.Response
+	for _, r := range responses {
+		if r.StatusCode == 200 && r.CSeq() != nil && r.CSeq().MethodName == sip.UPDATE {
+			updateOK = r
+		}
+		if r.StatusCode == 180 {
+			ringing180 = r
+		}
+	}
+	mu.Unlock()
+	if updateOK == nil || len(updateOK.Body()) == 0 {
+		t.Fatalf("missing 200 OK with SDP for UPDATE: %v", updateOK)
+	}
+	if ringing180 == nil || ringing180.GetHeader("RSeq") != nil {
+		t.Fatalf("expected unreliable deferred 180 Ringing, got %v", ringing180)
+	}
+
+	if err := runtime.answer(ctx); err != nil {
+		t.Fatalf("answer failed: %v", err)
+	}
+	mu.Lock()
+	var inviteOK *sip.Response
+	for _, r := range responses {
+		if r.StatusCode == 200 && r.CSeq() != nil && r.CSeq().MethodName == sip.INVITE {
+			inviteOK = r
+		}
+	}
+	mu.Unlock()
+	if inviteOK == nil || len(inviteOK.Body()) != 0 {
+		t.Fatalf("expected bodyless 200 OK after pracked 183, got %v (body=%d)", inviteOK, len(inviteOK.Body()))
+	}
+
+	ack := sip.NewRequest(sip.ACK, invite.Recipient)
+	ack.AppendHeader(sip.NewHeader("Call-ID", "att-sup-100rel@example.test"))
+	ack.AppendHeader(sip.NewHeader("CSeq", "1 ACK"))
+	runtime.handleRequest(ack, respond)
+	if got := runtime.snapshot().State; got != "active" {
+		t.Fatalf("state after ACK = %q, want active", got)
+	}
+}
+
+func TestIncomingInviteAcceptsPCMUOnlyOffer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runtime := newCallRuntime(&Service{
+		cfg:          Config{LocalIP: net.ParseIP("192.0.2.10")},
+		network:      localMediaIMSNetwork{},
+		lifecycleCtx: ctx,
+	})
+	defer runtime.finish("ended", nil)
+
+	invite := sip.NewRequest(sip.INVITE, sip.Uri{User: "callee", Host: "ims.example.test"})
+	invite.AppendHeader(sip.NewHeader("From", "<sip:caller@ims.example.test>;tag=remote"))
+	invite.AppendHeader(sip.NewHeader("To", "<sip:callee@ims.example.test>"))
+	invite.AppendHeader(sip.NewHeader("Call-ID", "pcmu-only@example.test"))
+	invite.AppendHeader(sip.NewHeader("CSeq", "1 INVITE"))
+	invite.SetBody([]byte("v=0\r\nc=IN IP4 192.0.2.20\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n"))
+
+	var responses []*sip.Response
+	runtime.handleRequest(invite, func(response *sip.Response) error {
+		responses = append(responses, response)
+		return nil
+	})
+	if len(responses) != 2 || responses[0].StatusCode != 100 || responses[1].StatusCode != 180 {
+		t.Fatalf("PCMU responses=%v, want [100 180]", responses)
+	}
+	if state := runtime.snapshot(); state.Codec != "PCMU" || runtime.payloadType != 0 {
+		t.Fatalf("codec=%q pt=%d, want PCMU pt 0", state.Codec, runtime.payloadType)
+	}
+	if err := runtime.answer(ctx); err != nil {
+		t.Fatalf("answer PCMU failed: %v", err)
+	}
+	if len(responses) != 3 || responses[2].StatusCode != 200 {
+		t.Fatalf("expected 200 OK in responses=%v", responses)
+	}
+	sdp := string(responses[2].Body())
+	if !strings.Contains(sdp, "RTP/AVP 0\r\n") || !strings.Contains(sdp, "a=rtpmap:0 PCMU/8000") {
+		t.Fatalf("PCMU answer SDP corrupted PT 0:\n%s", sdp)
+	}
+}
+
+func TestIncomingCallSignalingEvents(t *testing.T) {
+	type sigEvent struct {
+		event  string
+		fields map[string]string
+	}
+	var (
+		mu     sync.Mutex
+		events []sigEvent
+	)
+	service := &Service{
+		cfg: Config{
+			LocalIP: net.ParseIP("192.0.2.10"),
+			OnCallSignaling: func(event string, fields map[string]string) {
+				mu.Lock()
+				copied := make(map[string]string, len(fields))
+				for k, v := range fields {
+					copied[k] = v
+				}
+				events = append(events, sigEvent{event: event, fields: copied})
+				mu.Unlock()
+			},
+		},
+	}
+	runtime := newCallRuntime(service)
+	invite := testIncomingInvite("incoming-sig@example.test", 1)
+	runtime.handleRequest(invite, func(*sip.Response) error { return nil })
+
+	cancelReq := sip.NewRequest(sip.CANCEL, invite.Recipient)
+	cancelReq.AppendHeader(sip.NewHeader("Call-ID", "incoming-sig@example.test"))
+	cancelReq.AppendHeader(sip.NewHeader("CSeq", "1 CANCEL"))
+	runtime.handleRequest(cancelReq, func(*sip.Response) error { return nil })
+
+	mu.Lock()
+	defer mu.Unlock()
+	seen := make(map[string]bool)
+	for _, ev := range events {
+		seen[ev.event] = true
+	}
+	for _, want := range []string{"incoming_invite", "incoming_response_sent", "incoming_cancel"} {
+		if !seen[want] {
+			t.Fatalf("missing signaling event %q in %+v", want, events)
+		}
+	}
+}

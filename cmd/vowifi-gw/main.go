@@ -84,6 +84,7 @@ func main() {
 		RTPStart:    rtpStart,
 		RTPEnd:      rtpEnd,
 		UserAgent:   "vowifi-gw/" + version,
+		OnLog:       gwMgr.AddLog,
 	}, gwMgr, logger)
 	if err != nil {
 		logger.Error("create SIP server failed", "error", err)
