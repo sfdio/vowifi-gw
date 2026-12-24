@@ -92,21 +92,21 @@ type Manager struct {
 }
 
 type lineRuntime struct {
-	mgr            *Manager
-	lineID         string
-	engine         *mobilecore.Engine
-	generation     int64
-	mu             sync.RWMutex
-	line           store.Line
-	proxyAddr      string
-	status         LineStatus
+	mgr                *Manager
+	lineID             string
+	engine             *mobilecore.Engine
+	generation         int64
+	mu                 sync.RWMutex
+	line               store.Line
+	proxyAddr          string
+	status             LineStatus
 	lastCallID         string
 	lastCallState      string
 	lastCallEarlyMedia bool
 	callEvents         chan sipbridge.CallEvent
-	incomingDone   chan struct{}
-	incomingCallID string
-	stopped        bool
+	incomingDone       chan struct{}
+	incomingCallID     string
+	stopped            bool
 }
 
 func NewManager(st *store.Store, pcscSvc *pcsc.Service, pxMgr *proxy.Manager, logger *slog.Logger) *Manager {
