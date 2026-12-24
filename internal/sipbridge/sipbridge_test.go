@@ -548,7 +548,7 @@ func TestNotifyIncomingCallCarrierCancelSendsValidSIPCancel(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	close(done)
 
-	cancelReq, _ := readSIPRequest(t, softConn, 2*time.Second)
+	cancelReq, cancelFrom := readSIPRequest(t, softConn, 2*time.Second)
 	if cancelReq.Method != sip.CANCEL {
 		t.Fatalf("expected CANCEL, got %s", cancelReq.Method)
 	}
@@ -559,6 +559,10 @@ func TestNotifyIncomingCallCarrierCancelSendsValidSIPCancel(t *testing.T) {
 	if cancelReq.CSeq() == nil || cancelReq.CSeq().SeqNo != 1 || cancelReq.CSeq().MethodName != sip.CANCEL {
 		t.Fatalf("unexpected CANCEL CSeq: %v", cancelReq.CSeq())
 	}
+	r200c := sip.NewResponseFromRequest(cancelReq, sip.StatusOK, "OK", nil)
+	_, _ = softConn.WriteToUDP([]byte(r200c.String()), cancelFrom)
+	r487 := sip.NewResponseFromRequest(invite, 487, "Request Terminated", nil)
+	_, _ = softConn.WriteToUDP([]byte(r487.String()), fromAddr)
 
 	time.Sleep(80 * time.Millisecond)
 	mu.Lock()
@@ -664,5 +668,37 @@ func TestRegisterCapsExpiresForNAT(t *testing.T) {
 	}
 	if c := res2.GetHeader("Contact"); c == nil || !strings.Contains(c.Value(), ";expires=120") {
 		t.Fatalf("expected Contact expires=120, got %v", c)
+	}
+}
+
+func TestAdvertiseIPRouteAware(t *testing.T) {
+	// External (non-local) AdvertiseIP must be preserved verbatim (Docker bridge / WAN port-forward).
+	ext := &Server{cfg: Config{AdvertiseIP: "203.0.113.10"}}
+	if got := ext.advertiseIP("127.0.0.1:5060"); got != "203.0.113.10" {
+		t.Fatalf("external AdvertiseIP overwritten: got %q, want 203.0.113.10", got)
+	}
+
+	// Local host IP on multi-homed host must adapt to the routed local source IP for each peer.
+	localIP := "127.0.0.1"
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() {
+				localIP = ipNet.IP.String()
+				break
+			}
+		}
+	}
+	multi := &Server{cfg: Config{AdvertiseIP: localIP}}
+	if got := multi.advertiseIP("127.0.0.1:5060"); got != "127.0.0.1" {
+		t.Fatalf("multi-homed local AdvertiseIP(%q) for loopback = %q, want 127.0.0.1", localIP, got)
+	}
+	if got := multi.advertiseIP(""); got != localIP {
+		t.Fatalf("advertiseIP(\"\") = %q, want %q", got, localIP)
+	}
+
+	// Empty AdvertiseIP uses routed local IP.
+	empty := &Server{cfg: Config{AdvertiseIP: ""}}
+	if got := empty.advertiseIP("127.0.0.1:5060"); got != "127.0.0.1" {
+		t.Fatalf("empty AdvertiseIP for loopback = %q, want 127.0.0.1", got)
 	}
 }

@@ -192,19 +192,61 @@ func (s *Server) ListenPort() int {
 	return s.cfg.ListenPort
 }
 
-func (s *Server) advertiseIP(remoteAddr string) string {
-	if ip := strings.TrimSpace(s.cfg.AdvertiseIP); ip != "" {
-		return ip
+func isLocalHostIP(ipStr string) bool {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return false
 	}
-	target := remoteAddr
-	if target == "" {
-		target = "192.168.1.1:5060"
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
 	}
-	if c, err := net.DialTimeout("udp", target, 200*time.Millisecond); err == nil {
-		defer func() { _ = c.Close() }()
-		if la, ok := c.LocalAddr().(*net.UDPAddr); ok && la.IP != nil && !la.IP.IsUnspecified() {
-			return la.IP.String()
+	for _, a := range addrs {
+		var addrIP net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			addrIP = v.IP
+		case *net.IPAddr:
+			addrIP = v.IP
 		}
+		if addrIP != nil && addrIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func routeLocalIP(remoteAddr string) string {
+	target := strings.TrimSpace(remoteAddr)
+	if target == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(target); err != nil {
+		target = net.JoinHostPort(strings.Trim(target, "[]"), "5060")
+	}
+	c, err := net.DialTimeout("udp", target, 200*time.Millisecond)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = c.Close() }()
+	if la, ok := c.LocalAddr().(*net.UDPAddr); ok && la.IP != nil && !la.IP.IsUnspecified() {
+		return la.IP.String()
+	}
+	return ""
+}
+
+func (s *Server) advertiseIP(remoteAddr string) string {
+	cfgIP := strings.TrimSpace(s.cfg.AdvertiseIP)
+	if remoteAddr != "" && (cfgIP == "" || isLocalHostIP(cfgIP)) {
+		if routed := routeLocalIP(remoteAddr); routed != "" {
+			return routed
+		}
+	}
+	if cfgIP != "" {
+		return cfgIP
+	}
+	if routed := routeLocalIP("192.168.1.1:5060"); routed != "" {
+		return routed
 	}
 	return "127.0.0.1"
 }
@@ -786,7 +828,7 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 	s.mu.Lock()
 	s.calls[callID] = ac
 	s.mu.Unlock()
-	s.emitLog("info", lineID, fmt.Sprintf("SIP incoming INVITE sent to %s (%s)", target.SourceAddr, transportUpper))
+	s.emitLog("info", lineID, fmt.Sprintf("SIP incoming INVITE sent to %s (%s, adv=%s)", target.SourceAddr, transportUpper, advIP))
 
 	doneClosed := func() bool {
 		if done == nil {
@@ -870,8 +912,34 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 					s.emitLog("info", lineID, "carrier ended incoming call -> sending SIP BYE")
 					s.sendBye(ac)
 				} else {
+					s.mu.Lock()
+					unbridged := ac.rtpConn
+					unbridgedPort := ac.rtpPort
+					ac.rtpConn = nil
+					s.mu.Unlock()
+					if unbridged != nil {
+						_ = unbridged.Close()
+						if s.pool != nil {
+							s.pool.Release(unbridgedPort)
+						}
+					}
 					s.emitLog("info", lineID, "carrier cancelled incoming call -> sending SIP CANCEL")
 					sendCancel()
+					drain := time.NewTimer(2 * time.Second)
+				drainLoop:
+					for {
+						select {
+						case <-invCtx.Done():
+							break drainLoop
+						case <-drain.C:
+							break drainLoop
+						case r, ok := <-responsesCh:
+							if !ok || (r != nil && r.StatusCode >= 200) {
+								break drainLoop
+							}
+						}
+					}
+					drain.Stop()
 				}
 				return
 			case res, ok := <-responsesCh:
