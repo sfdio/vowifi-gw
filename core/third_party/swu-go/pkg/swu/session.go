@@ -685,6 +685,14 @@ func (s *Session) startNetEventMonitor() {
 						// 可选验证：若有 XFRMI 等接口，也可尝试调用 s.net.SetMTU(iface, ev.PMTU)
 					}
 				case ipsec.EventNetworkDown:
+					if !s.peerAuthenticated.Load() {
+						s.Logger.Warn("握手阶段底层链路断开，中止当前握手尝试",
+							logger.String("reason", ev.Reason))
+						if s.cancel != nil {
+							s.cancel()
+						}
+						return
+					}
 					// ICMP Host/Net Unreachable，提前触发生态保护，绕开死等 keepalive
 					s.Logger.Warn("基站/路由器发来链路断开 ICMP (Host Unreachable)，触发 DPD/MOBIKE 预判探活",
 						logger.String("reason", ev.Reason))

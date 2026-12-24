@@ -236,6 +236,9 @@ func (s *Session) encryptAndWrapWithMsgID(payloads []ikev2.Payload, exchangeType
 		innerData = append(innerData, body...)
 	}
 
+	if s.Keys == nil || len(s.Keys.SK_ei) == 0 || s.EncAlg == nil {
+		return nil, errors.New("IKE SA keys not initialized")
+	}
 	key := s.Keys.SK_ei
 	iv, err := crypto.RandomBytes(s.EncAlg.IVSize())
 	if err != nil {
