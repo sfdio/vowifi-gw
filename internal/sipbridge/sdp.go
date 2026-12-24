@@ -11,18 +11,19 @@ type SDPInfo struct {
 	IP          string
 	Port        int
 	PayloadType byte
-	Codec       string // PCMU | PCMA
+	Codec       string // G722 | PCMU | PCMA
 	DTMFPT      byte
 	HasDTMF     bool
 }
 
-// ParseSDP extracts audio connection IP, port, preferred G.711 codec, and DTMF PT.
+// ParseSDP extracts audio connection IP, port, preferred codec (G722 > PCMA > PCMU), and DTMF PT.
 func ParseSDP(raw []byte) (SDPInfo, error) {
 	var info SDPInfo
 	info.DTMFPT = DefaultDTMFPT
 	var globalIP, mediaIP string
 	var inAudio bool
 	var offered []byte
+	rtpmap := make(map[byte]string)
 
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	for _, line := range lines {
@@ -72,6 +73,7 @@ func ParseSDP(raw []byte) (SDPInfo, error) {
 				continue
 			}
 			enc := strings.ToLower(parts[1])
+			rtpmap[byte(pt)] = enc
 			if strings.HasPrefix(enc, "telephone-event/8000") {
 				info.DTMFPT = byte(pt)
 				info.HasDTMF = true
@@ -86,16 +88,23 @@ func ParseSDP(raw []byte) (SDPInfo, error) {
 	if info.IP == "" || info.Port <= 0 {
 		return info, fmt.Errorf("sdp: missing audio IP or port")
 	}
-	// Prefer PCMA (common for IMS) or fall back to PCMU.
-	hasPCMA, hasPCMU := false, false
+	// Prefer G.722 (16 kHz wideband HD Voice), then PCMA, then PCMU.
+	hasG722, hasPCMA, hasPCMU := false, false, false
 	for _, pt := range offered {
-		if pt == PayloadPCMA {
+		enc := rtpmap[pt]
+		switch {
+		case pt == PayloadG722 && (enc == "" || strings.HasPrefix(enc, "g722/8000")):
+			hasG722 = true
+		case pt == PayloadPCMA:
 			hasPCMA = true
-		} else if pt == PayloadPCMU {
+		case pt == PayloadPCMU:
 			hasPCMU = true
 		}
 	}
 	switch {
+	case hasG722:
+		info.PayloadType = PayloadG722
+		info.Codec = "G722"
 	case hasPCMA:
 		info.PayloadType = PayloadPCMA
 		info.Codec = "PCMA"
@@ -103,12 +112,13 @@ func ParseSDP(raw []byte) (SDPInfo, error) {
 		info.PayloadType = PayloadPCMU
 		info.Codec = "PCMU"
 	default:
-		return info, fmt.Errorf("sdp: remote did not offer PCMA or PCMU")
+		return info, fmt.Errorf("sdp: remote did not offer G722, PCMA, or PCMU")
 	}
 	return info, nil
 }
 
-// BuildSDPOffer builds an SDP offering PCMA, PCMU, and RFC 4733 telephone-event.
+// BuildSDPOffer builds an SDP offering G.722 (16 kHz), PCMA, PCMU, and RFC 4733 telephone-event.
+// Per RFC 3551, G.722 uses static payload type 9 and RTP clock rate 8000 in SDP.
 func BuildSDPOffer(ip string, port int, sessionID uint32) []byte {
 	family := "IP4"
 	if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
@@ -116,7 +126,8 @@ func BuildSDPOffer(ip string, port int, sessionID uint32) []byte {
 	}
 	s := fmt.Sprintf(
 		"v=0\r\no=vowifi-gw %d %d IN %s %s\r\ns=vowifi-gw\r\nc=IN %s %s\r\nt=0 0\r\n"+
-			"m=audio %d RTP/AVP 8 0 101\r\n"+
+			"m=audio %d RTP/AVP 9 8 0 101\r\n"+
+			"a=rtpmap:9 G722/8000\r\n"+
 			"a=rtpmap:8 PCMA/8000\r\n"+
 			"a=rtpmap:0 PCMU/8000\r\n"+
 			"a=rtpmap:101 telephone-event/8000\r\n"+
@@ -127,14 +138,17 @@ func BuildSDPOffer(ip string, port int, sessionID uint32) []byte {
 	return []byte(s)
 }
 
-// BuildSDPAnswer builds an SDP answering with the chosen G.711 codec.
+// BuildSDPAnswer builds an SDP answering with the chosen codec (G722, PCMA, or PCMU).
 func BuildSDPAnswer(ip string, port int, sessionID uint32, codecPT byte, dtmfPT byte, includeDTMF bool) []byte {
 	family := "IP4"
 	if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
 		family = "IP6"
 	}
 	codecName := "PCMA/8000"
-	if codecPT == PayloadPCMU {
+	switch codecPT {
+	case PayloadG722:
+		codecName = "G722/8000"
+	case PayloadPCMU:
 		codecName = "PCMU/8000"
 	}
 	payloads := strconv.Itoa(int(codecPT))

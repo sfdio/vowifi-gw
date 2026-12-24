@@ -123,6 +123,7 @@ func main() {
 		"listen", listenAddr,
 		"sip_port", sipSrv.ListenPort(),
 		"amr_nb", mobilecore.AMRNBAvailable(),
+		"amr_wb", mobilecore.AMRWBAvailable(),
 		"pcsc_available", pcscSvc.Available(),
 		"sing_box", pxMgr.Status().Version,
 		"lpac", esimMgr.Status().Version,

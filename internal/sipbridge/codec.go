@@ -4,16 +4,127 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+
+	"github.com/gotranspile/g722"
 )
 
 const (
-	PayloadPCMU      byte = 0
-	PayloadPCMA      byte = 8
-	DefaultDTMFPT    byte = 101
-	SamplesPerFrame       = 160
-	PCMBytesPerFrame      = SamplesPerFrame * 2 // 320 bytes (20 ms @ 8kHz s16le mono)
-	RTPHeaderLen          = 12
+	PayloadPCMU        byte = 0
+	PayloadPCMA        byte = 8
+	PayloadG722        byte = 9
+	DefaultDTMFPT      byte = 101
+	SamplesPerFrame         = 160
+	PCMBytesPerFrame        = SamplesPerFrame * 2 // 320 bytes (20 ms @ 8kHz s16le mono)
+	SamplesPerFrameWB       = 320
+	PCMBytesPerFrameWB      = SamplesPerFrameWB * 2 // 640 bytes (20 ms @ 16kHz s16le mono)
+	RTPHeaderLen            = 12
 )
+
+// G722Encoder wraps a stateful ITU-T G.722 64 kbit/s 16 kHz encoder.
+type G722Encoder struct {
+	enc *g722.Encoder
+}
+
+func NewG722Encoder() *G722Encoder {
+	return &G722Encoder{enc: g722.NewEncoder(g722.Rate64000, 0)}
+}
+
+// Encode converts 16 kHz s16le mono PCM (640 bytes = 320 samples) into G.722 (160 bytes).
+func (e *G722Encoder) Encode(pcm []byte) []byte {
+	nSamples := len(pcm) / 2
+	samples := make([]int16, nSamples)
+	for i := 0; i < nSamples; i++ {
+		samples[i] = int16(binary.LittleEndian.Uint16(pcm[i*2:]))
+	}
+	dst := make([]byte, nSamples/2)
+	n := e.enc.Encode(dst, samples)
+	return dst[:n]
+}
+
+// G722Decoder wraps a stateful ITU-T G.722 64 kbit/s 16 kHz decoder.
+type G722Decoder struct {
+	dec *g722.Decoder
+}
+
+func NewG722Decoder() *G722Decoder {
+	return &G722Decoder{dec: g722.NewDecoder(g722.Rate64000, 0)}
+}
+
+// Decode converts G.722 (160 bytes per 20 ms) into 16 kHz s16le mono PCM (640 bytes).
+func (d *G722Decoder) Decode(payload []byte) []byte {
+	dst := make([]int16, len(payload)*2)
+	n := d.dec.Decode(dst, payload)
+	out := make([]byte, n*2)
+	for i := 0; i < n; i++ {
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(dst[i]))
+	}
+	return out
+}
+
+func clampPCM16(v float64) int16 {
+	if v > 32767 {
+		return 32767
+	}
+	if v < -32768 {
+		return -32768
+	}
+	if v >= 0 {
+		return int16(v + 0.5)
+	}
+	return int16(v - 0.5)
+}
+
+// resampler8to16 upsamples 20 ms 8 kHz s16le mono PCM (320 bytes) to 16 kHz (640 bytes).
+type resampler8to16 struct {
+	hist [5]int16
+}
+
+func (r *resampler8to16) process(pcm8k []byte) []byte {
+	var s [5 + SamplesPerFrame]float64
+	for i := 0; i < 5; i++ {
+		s[i] = float64(r.hist[i])
+	}
+	for i := 0; i < SamplesPerFrame; i++ {
+		s[5+i] = float64(int16(binary.LittleEndian.Uint16(pcm8k[i*2:])))
+	}
+	out := make([]byte, PCMBytesPerFrameWB)
+	for i := 0; i < SamplesPerFrame; i++ {
+		c := i + 2
+		even := s[c]
+		odd := 0.625*(s[c]+s[c+1]) - 0.15625*(s[c-1]+s[c+2]) + 0.03125*(s[c-2]+s[c+3])
+		binary.LittleEndian.PutUint16(out[i*4:], uint16(clampPCM16(even)))
+		binary.LittleEndian.PutUint16(out[i*4+2:], uint16(clampPCM16(odd)))
+	}
+	for i := 0; i < 5; i++ {
+		r.hist[i] = int16(binary.LittleEndian.Uint16(pcm8k[(SamplesPerFrame-5+i)*2:]))
+	}
+	return out
+}
+
+// resampler16to8 downsamples 20 ms 16 kHz s16le mono PCM (640 bytes) to 8 kHz (320 bytes).
+type resampler16to8 struct {
+	hist [10]int16
+}
+
+func (r *resampler16to8) process(pcm16k []byte) []byte {
+	var s [10 + SamplesPerFrameWB]float64
+	for i := 0; i < 10; i++ {
+		s[i] = float64(r.hist[i])
+	}
+	for i := 0; i < SamplesPerFrameWB; i++ {
+		s[10+i] = float64(int16(binary.LittleEndian.Uint16(pcm16k[i*2:])))
+	}
+	out := make([]byte, PCMBytesPerFrame)
+	for i := 0; i < SamplesPerFrame; i++ {
+		c := 5 + 2*i
+		v := 0.5*s[c] + 0.3125*(s[c-1]+s[c+1]) - 0.078125*(s[c-3]+s[c+3]) + 0.015625*(s[c-5]+s[c+5])
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(clampPCM16(v)))
+	}
+	for i := 0; i < 10; i++ {
+		r.hist[i] = int16(binary.LittleEndian.Uint16(pcm16k[(SamplesPerFrameWB-10+i)*2:]))
+	}
+	return out
+}
 
 // LinearToMuLaw encodes a signed 16-bit PCM sample into ITU-T G.711 mu-law.
 func LinearToMuLaw(sample int16) byte {

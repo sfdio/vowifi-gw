@@ -218,6 +218,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"ok":                 true,
 		"version":            s.cfg.Version,
 		"amr_nb":             mobilecore.AMRNBAvailable(),
+		"amr_wb":             mobilecore.AMRWBAvailable(),
 		"pcsc_available":     s.pcsc != nil && s.pcsc.Available(),
 		"lpac_available":     lpacAvail,
 		"lpac_version":       lpacVer,

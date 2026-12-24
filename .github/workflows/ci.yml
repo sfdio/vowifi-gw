@@ -19,10 +19,10 @@ jobs:
         with:
           go-version: "1.26.x"
           cache: true
-      - name: Install PC/SC dev headers
+      - name: Install PC/SC and AMR-WB dev headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc g++ libpcsclite-dev pkg-config
+          sudo apt-get install -y --no-install-recommends gcc g++ libpcsclite-dev libvo-amrwbenc-dev libopencore-amrwb-dev pkg-config
       - name: Check gofmt
         run: |
           UNFMT=$(gofmt -l ./cmd ./internal)
@@ -37,15 +37,16 @@ jobs:
         run: |
           go vet ./...
           go test ./...
-      - name: Vet, race test, and build (CGO=1, pcsc + built-in AMR-NB)
+      - name: Vet, race test, and build (CGO=1, pcsc + built-in AMR-NB + AMR-WB)
         env:
           CGO_ENABLED: "1"
         run: |
-          go vet -tags pcsc ./...
-          go test -race -tags pcsc ./internal/... ./cmd/...
-          go test ./core/internal/vowifi/imscore -run "TestAMR"
+          go vet -tags "pcsc amrwb" ./...
+          go test -race -tags "pcsc amrwb" ./internal/... ./cmd/...
+          go test -tags amrwb ./core/internal/amrwb/...
+          go test -tags amrwb ./core/internal/vowifi/imscore -run "TestAMR|TestResampler"
           go test ./core -run "TestEffective|TestSubscriber"
-          go build -tags pcsc -o /tmp/vowifi-gw ./cmd/vowifi-gw
+          go build -tags "pcsc amrwb" -o /tmp/vowifi-gw ./cmd/vowifi-gw
 
   docker:
     needs: test

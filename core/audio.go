@@ -36,10 +36,11 @@ func (e *Engine) syncAudio(call imscore.CallState) {
 	_, _ = conn.Write(frame)
 }
 
-// WritePCM accepts exactly one 20 ms little-endian signed16 mono 8 kHz frame.
+// WritePCM accepts exactly one 20 ms little-endian signed16 mono frame:
+// 320 bytes (8 kHz) or 640 bytes (16 kHz).
 func (e *Engine) WritePCM(pcm []byte) error {
-	if len(pcm) != 320 {
-		return errors.New("PCM frame must contain 160 signed16 samples")
+	if len(pcm) != 320 && len(pcm) != 640 {
+		return errors.New("PCM frame must contain 160 (8 kHz) or 320 (16 kHz) signed16 samples")
 	}
 	e.mu.Lock()
 	conn, token := e.audio, e.audioToken
@@ -51,7 +52,7 @@ func (e *Engine) WritePCM(pcm []byte) error {
 	return err
 }
 
-// ReadPCM returns one 320-byte PCM frame, or nil after 500 ms / teardown.
+// ReadPCM returns one 320-byte (8 kHz) or 640-byte (16 kHz) PCM frame, or nil after 500 ms / teardown.
 // The host calls this on a dedicated worker, never its audio callback.
 func (e *Engine) ReadPCM() []byte {
 	e.audioReadMu.Lock()
@@ -70,7 +71,8 @@ func (e *Engine) ReadPCM() []byte {
 		return nil
 	}
 	prefix := token + "\x00"
-	if n != len(prefix)+320 || string(buffer[:len(prefix)]) != prefix {
+	payloadLen := n - len(prefix)
+	if (payloadLen != 320 && payloadLen != 640) || string(buffer[:len(prefix)]) != prefix {
 		return nil
 	}
 	return append([]byte(nil), buffer[len(prefix):n]...)

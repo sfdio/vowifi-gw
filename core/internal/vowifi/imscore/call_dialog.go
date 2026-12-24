@@ -654,6 +654,7 @@ func (c *callRuntime) applyReoffer(body []byte) ([]byte, error) {
 	}
 	c.mu.Lock()
 	needAMR := c.state.Codec == "AMR" && c.amr == nil
+	needAMRWB := c.state.Codec == "AMR-WB" && c.amrWB == nil
 	c.mu.Unlock()
 	if needAMR {
 		amr, err := newAMRNBCodec()
@@ -671,6 +672,24 @@ func (c *callRuntime) applyReoffer(body []byte) ([]byte, error) {
 		c.mu.Unlock()
 		if amr != nil {
 			amr.close()
+		}
+	}
+	if needAMRWB {
+		wb, err := newAMRWBCodec()
+		if err != nil {
+			c.mu.Lock()
+			c.restoreMediaLocked(before)
+			c.mu.Unlock()
+			return nil, err
+		}
+		c.mu.Lock()
+		if c.amrWB == nil {
+			c.amrWB = wb
+			wb = nil
+		}
+		c.mu.Unlock()
+		if wb != nil {
+			wb.close()
 		}
 	}
 	c.mu.Lock()

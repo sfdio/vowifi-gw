@@ -67,6 +67,7 @@ type StartSessionInput struct {
 	OnCallSignaling          func(event string, fields map[string]string)
 	IMSI                     string
 	DisableAMR               bool
+	EnableAMRWB              bool
 	MCC                      string
 	MNC                      string
 	CellID                   string
@@ -141,6 +142,7 @@ func internalConfigFromIMS(ims IMSConfig, in StartSessionInput) Config {
 		HomeDomain:                 strings.TrimSpace(ims.Domain),
 		IMSI:                       strings.TrimSpace(in.IMSI),
 		DisableAMR:                 in.DisableAMR,
+		EnableAMRWB:                in.EnableAMRWB,
 		AKA:                        in.AKA,
 		EAPDirectAuth:              in.EAPDirectAuth.clone(),
 		Template:                   template,

@@ -299,6 +299,7 @@ async function loadHealth() {
     `<span class="mini-chip">v${esc(h.version)}</span>`,
     `<span class="mini-chip ${h.pcsc_available ? 'ok' : 'err'}">PC/SC</span>`,
     `<span class="mini-chip ${h.amr_nb ? 'ok' : 'err'}">AMR-NB</span>`,
+    `<span class="mini-chip ${h.amr_wb ? 'ok' : 'err'}">AMR-WB 16k</span>`,
     `<span class="mini-chip ${h.lpac_available ? 'ok' : 'err'}">lpac</span>`,
     `<span class="mini-chip">SIP:${esc(h.sip_port)}</span>`,
   ].join('');

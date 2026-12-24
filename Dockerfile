@@ -32,11 +32,11 @@ RUN apk add --no-cache ca-certificates curl unzip && \
     mv /tmp/lpac/lpac /out-lpac && \
     chmod 0755 /out-lpac
 
-# ---- Stage 1: build Go binary with CGO AMR-NB + PC/SC ----
+# ---- Stage 1: build Go binary with CGO AMR-NB + AMR-WB + PC/SC ----
 FROM golang:1.26-trixie AS go-builder
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      gcc g++ libpcsclite-dev pkg-config ca-certificates && \
+      gcc g++ libpcsclite-dev libvo-amrwbenc-dev libopencore-amrwb-dev pkg-config ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 
@@ -45,7 +45,7 @@ COPY core ./core
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=1 \
-    go build -tags pcsc -trimpath -ldflags "-s -w" \
+    go build -tags "pcsc amrwb" -trimpath -ldflags "-s -w" \
     -o /out/vowifi-gw ./cmd/vowifi-gw
 
 # ---- Stage 2: minimal runtime (Debian Trixie ships pcsc-lite 2.3.x) ----
@@ -55,7 +55,7 @@ LABEL org.opencontainers.image.source="https://github.com/sfdio/vowifi-gw" \
       org.opencontainers.image.licenses="MIT"
 RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates tzdata pcscd libpcsclite1 libccid libcurl4t64 && \
+      ca-certificates tzdata pcscd libpcsclite1 libccid libcurl4t64 libvo-amrwbenc0 libopencore-amrwb0 && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /data /run/pcscd
 

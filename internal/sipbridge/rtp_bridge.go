@@ -96,8 +96,9 @@ func (j *jitterBuffer) pop() ([]byte, bool) {
 	return f, true
 }
 
-// RTPBridge pumps bidirectional 20ms G.711 RTP <-> s16le PCM frames with
-// symmetric RTP peer learning, ring jitter buffering, and RFC 4733 DTMF hooks.
+// RTPBridge pumps bidirectional 20ms G.722 (16 kHz) / G.711 (8 kHz) RTP <->
+// s16le PCM frames with symmetric RTP peer learning, ring jitter buffering,
+// automatic 8 kHz <-> 16 kHz resampling, and RFC 4733 DTMF hooks.
 type RTPBridge struct {
 	conn      *net.UDPConn
 	localPort int
@@ -106,6 +107,8 @@ type RTPBridge struct {
 	dtmfPT    byte
 	onDTMF    func(digit string)
 	stream    PCMStream
+	g722Enc   *G722Encoder // owned exclusively by sendLoop
+	g722Dec   *G722Decoder // owned exclusively by recvLoop
 
 	mu        sync.RWMutex
 	peer      *net.UDPAddr
@@ -135,6 +138,8 @@ func NewRTPBridge(conn *net.UDPConn, localPort int, pool *PortPool, peer *net.UD
 		dtmfPT:    dtmfPT,
 		onDTMF:    onDTMF,
 		stream:    stream,
+		g722Enc:   NewG722Encoder(),
+		g722Dec:   NewG722Decoder(),
 		peer:      peer,
 		ssrc:      RandomSSRC(),
 		ctx:       ctx,
@@ -202,21 +207,28 @@ func (b *RTPBridge) recvLoop(jb *jitterBuffer) {
 			}
 			continue
 		}
-		if pkt.PayloadType != PayloadPCMA && pkt.PayloadType != PayloadPCMU {
+		var pcm []byte
+		frameBytes := PCMBytesPerFrame
+		switch pkt.PayloadType {
+		case PayloadG722:
+			pcm = b.g722Dec.Decode(pkt.Payload)
+			frameBytes = PCMBytesPerFrameWB
+		case PayloadPCMA, PayloadPCMU:
+			pcm = DecodePCMFrame(pkt.Payload, pkt.PayloadType)
+		default:
 			_ = codecPT
 			continue
 		}
-		pcm := DecodePCMFrame(pkt.Payload, pkt.PayloadType)
 		if pcmHasVoice(pcm) {
 			b.mu.Lock()
 			b.rxVoice++
 			b.mu.Unlock()
 		}
-		if len(pcm) == PCMBytesPerFrame {
+		if len(pcm) == frameBytes {
 			jb.push(pcm)
 		} else if len(pcm) > 0 {
-			for off := 0; off+PCMBytesPerFrame <= len(pcm); off += PCMBytesPerFrame {
-				jb.push(pcm[off : off+PCMBytesPerFrame])
+			for off := 0; off+frameBytes <= len(pcm); off += frameBytes {
+				jb.push(pcm[off : off+frameBytes])
 			}
 		}
 	}
@@ -226,7 +238,8 @@ func (b *RTPBridge) playoutLoop(jb *jitterBuffer) {
 	defer b.wg.Done()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	silence := make([]byte, PCMBytesPerFrame)
+	silence8k := make([]byte, PCMBytesPerFrame)
+	silence16k := make([]byte, PCMBytesPerFrameWB)
 	for {
 		select {
 		case <-b.ctx.Done():
@@ -237,7 +250,14 @@ func (b *RTPBridge) playoutLoop(jb *jitterBuffer) {
 			}
 			frame, ok := jb.pop()
 			if !ok {
-				frame = silence
+				b.mu.RLock()
+				isWB := b.codecPT == PayloadG722
+				b.mu.RUnlock()
+				if isWB {
+					frame = silence16k
+				} else {
+					frame = silence8k
+				}
 			}
 			_ = b.stream.WritePCM(frame)
 		}
@@ -246,6 +266,8 @@ func (b *RTPBridge) playoutLoop(jb *jitterBuffer) {
 
 func (b *RTPBridge) sendLoop() {
 	defer b.wg.Done()
+	var up resampler8to16
+	var down resampler16to8
 	for {
 		if b.ctx.Err() != nil {
 			return
@@ -255,7 +277,7 @@ func (b *RTPBridge) sendLoop() {
 			continue
 		}
 		pcm := b.stream.ReadPCM()
-		if len(pcm) != PCMBytesPerFrame {
+		if len(pcm) != PCMBytesPerFrame && len(pcm) != PCMBytesPerFrameWB {
 			continue
 		}
 		b.mu.Lock()
@@ -265,6 +287,7 @@ func (b *RTPBridge) sendLoop() {
 		ts := b.ts
 		ssrc := b.ssrc
 		b.seq++
+		// Per RFC 3551, G.722, PCMA, and PCMU all advance RTP timestamp by 160 per 20 ms.
 		b.ts += SamplesPerFrame
 		b.mu.Unlock()
 
@@ -272,7 +295,18 @@ func (b *RTPBridge) sendLoop() {
 			continue
 		}
 		voice := pcmHasVoice(pcm)
-		encoded := EncodePCMFrame(pcm, pt)
+		var encoded []byte
+		if pt == PayloadG722 {
+			if len(pcm) == PCMBytesPerFrame {
+				pcm = up.process(pcm)
+			}
+			encoded = b.g722Enc.Encode(pcm)
+		} else {
+			if len(pcm) == PCMBytesPerFrameWB {
+				pcm = down.process(pcm)
+			}
+			encoded = EncodePCMFrame(pcm, pt)
+		}
 		raw := EncodeRTP(RTPPacket{
 			PayloadType: pt,
 			Sequence:    seq,

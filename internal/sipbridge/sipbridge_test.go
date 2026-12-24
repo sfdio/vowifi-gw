@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -62,13 +63,137 @@ func TestSDPParsingAndBuilding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.IP != "192.168.0.108" || info.Port != 20010 || info.Codec != "PCMA" || info.PayloadType != PayloadPCMA || !info.HasDTMF || info.DTMFPT != 101 {
+	if info.IP != "192.168.0.108" || info.Port != 20010 || info.Codec != "G722" || info.PayloadType != PayloadG722 || !info.HasDTMF || info.DTMFPT != 101 {
 		t.Fatalf("unexpected parsed SDP: %+v", info)
 	}
-	ans := BuildSDPAnswer("10.0.0.1", 20020, 100, PayloadPCMU, 101, true)
-	info2, err := ParseSDP(ans)
+	ansG722 := BuildSDPAnswer("10.0.0.1", 20020, 100, PayloadG722, 101, true)
+	infoG, err := ParseSDP(ansG722)
+	if err != nil || infoG.Codec != "G722" || infoG.PayloadType != PayloadG722 || !strings.Contains(string(ansG722), "G722/8000") {
+		t.Fatalf("unexpected G722 answer SDP: %+v err=%v\n%s", infoG, err, string(ansG722))
+	}
+	ansPCMA := BuildSDPAnswer("10.0.0.1", 20020, 100, PayloadPCMA, 101, true)
+	infoA, err := ParseSDP(ansPCMA)
+	if err != nil || infoA.Codec != "PCMA" || infoA.Port != 20020 {
+		t.Fatalf("unexpected PCMA answer SDP: %+v err=%v", infoA, err)
+	}
+	ans2 := BuildSDPAnswer("10.0.0.1", 20020, 100, PayloadPCMU, 101, true)
+	info2, err := ParseSDP(ans2)
 	if err != nil || info2.Codec != "PCMU" || info2.Port != 20020 {
-		t.Fatalf("unexpected parsed answer SDP: %+v err=%v", info2, err)
+		t.Fatalf("unexpected PCMU answer SDP: %+v err=%v", info2, err)
+	}
+}
+
+func TestG722CodecWidebandRoundTrip(t *testing.T) {
+	enc := NewG722Encoder()
+	dec := NewG722Decoder()
+	for _, freq := range []float64{1000, 5000} {
+		var energyIn, energyOut float64
+		pcm := make([]byte, PCMBytesPerFrameWB)
+		for f := 0; f < 40; f++ {
+			for i := 0; i < SamplesPerFrameWB; i++ {
+				s := int16(8000 * math.Sin(2*math.Pi*freq*float64(f*SamplesPerFrameWB+i)/16000))
+				binary.LittleEndian.PutUint16(pcm[i*2:], uint16(s))
+				if f >= 10 {
+					energyIn += float64(s) * float64(s)
+				}
+			}
+			encoded := enc.Encode(pcm)
+			if len(encoded) != 160 {
+				t.Fatalf("freq=%.0f frame=%d encoded len=%d, want 160", freq, f, len(encoded))
+			}
+			decoded := dec.Decode(encoded)
+			if len(decoded) != PCMBytesPerFrameWB {
+				t.Fatalf("freq=%.0f frame=%d decoded len=%d, want %d", freq, f, len(decoded), PCMBytesPerFrameWB)
+			}
+			if f >= 10 {
+				for i := 0; i < SamplesPerFrameWB; i++ {
+					s := float64(int16(binary.LittleEndian.Uint16(decoded[i*2:])))
+					energyOut += s * s
+				}
+			}
+		}
+		if ratio := math.Sqrt(energyOut / energyIn); ratio < 0.7 || ratio > 1.3 {
+			t.Fatalf("G.722 %.0f Hz energy ratio = %.2f, want in [0.7, 1.3]", freq, ratio)
+		}
+	}
+}
+
+func TestRTPBridgeG722AndCrossRateResampling(t *testing.T) {
+	makeTone := func(samples, sampleRate int) []byte {
+		buf := make([]byte, samples*2)
+		for i := 0; i < samples; i++ {
+			s := int16(6000 * math.Sin(2*math.Pi*1000*float64(i)/float64(sampleRate)))
+			binary.LittleEndian.PutUint16(buf[i*2:], uint16(s))
+		}
+		return buf
+	}
+
+	cases := []struct {
+		name         string
+		codecPT      byte
+		inPCM        []byte
+		wantWireLen  int
+		wantDecBytes int
+	}{
+		{"G722_16k_direct", PayloadG722, makeTone(SamplesPerFrameWB, 16000), 160, PCMBytesPerFrameWB},
+		{"G722_8k_upsample", PayloadG722, makeTone(SamplesPerFrame, 8000), 160, PCMBytesPerFrameWB},
+		{"PCMA_16k_downsample", PayloadPCMA, makeTone(SamplesPerFrameWB, 16000), 160, PCMBytesPerFrame},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := NewPortPool(26200+i*10, 26209+i*10)
+			bConn, bPort, err := pool.AllocateUDP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			peerConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peerConn.Close()
+
+			pcm := &fakePCM{readCh: make(chan []byte, 4)}
+			bridge := NewRTPBridge(bConn, bPort, pool, peerConn.LocalAddr().(*net.UDPAddr), tc.codecPT, 101, pcm, nil)
+			bridge.Start()
+			defer bridge.Close()
+
+			// Send direction: stream PCM -> RTP packet
+			pcm.readCh <- tc.inPCM
+			_ = peerConn.SetReadDeadline(time.Now().Add(time.Second))
+			buf := make([]byte, 512)
+			n, _, err := peerConn.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatalf("softphone did not receive RTP: %v", err)
+			}
+			pkt, err := DecodeRTP(buf[:n])
+			if err != nil || pkt.PayloadType != tc.codecPT || len(pkt.Payload) != tc.wantWireLen {
+				t.Fatalf("unexpected RTP packet: pt=%d len=%d err=%v", pkt.PayloadType, len(pkt.Payload), err)
+			}
+
+			// Recv direction: send 3 RTP packets back -> verify WritePCM frame size
+			bridgeAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: bPort}
+			for seq := 0; seq < 3; seq++ {
+				in := EncodeRTP(RTPPacket{
+					PayloadType: tc.codecPT,
+					Sequence:    uint16(seq),
+					Timestamp:   uint32(seq * SamplesPerFrame),
+					SSRC:        1234,
+					Payload:     pkt.Payload,
+				})
+				_, _ = peerConn.WriteToUDP(in, bridgeAddr)
+			}
+			time.Sleep(100 * time.Millisecond)
+			pcm.mu.Lock()
+			var gotLen int
+			if len(pcm.written) > 0 {
+				gotLen = len(pcm.written[len(pcm.written)-1])
+			}
+			pcm.mu.Unlock()
+			if gotLen != tc.wantDecBytes {
+				t.Fatalf("decoded WritePCM len=%d, want %d", gotLen, tc.wantDecBytes)
+			}
+		})
 	}
 }
 
