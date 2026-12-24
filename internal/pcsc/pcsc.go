@@ -28,6 +28,7 @@ var (
 	ErrICCIDUnreadable = errors.New("pcsc: failed to read card ICCID")
 	ErrInvalidSelector = errors.New("pcsc: empty reader selector")
 	ErrAmbiguousReader = errors.New("pcsc: reader selector matches multiple readers")
+	ErrReaderChanged   = errors.New("pcsc: target reader identity changed while waiting")
 )
 
 type ReaderInfo struct {
@@ -122,25 +123,34 @@ type CacheInvalidator interface {
 	InvalidateCache()
 }
 
+type slotLease struct {
+	keys map[string]struct{}
+}
+
 type Service struct {
-	backend     Backend
-	metaMu      sync.Mutex
-	readerLocks map[string]*sync.Mutex
-	legacyMu    sync.Mutex
+	backend      Backend
+	metaMu       sync.Mutex
+	slotCond     *sync.Cond
+	activeLeases map[*slotLease]struct{}
+	legacyMu     sync.Mutex
 }
 
 func New() *Service {
-	return &Service{
-		backend:     newNativeBackend(),
-		readerLocks: make(map[string]*sync.Mutex),
+	s := &Service{
+		backend:      newNativeBackend(),
+		activeLeases: make(map[*slotLease]struct{}),
 	}
+	s.slotCond = sync.NewCond(&s.metaMu)
+	return s
 }
 
 func NewWithBackend(backend Backend) *Service {
-	return &Service{
-		backend:     backend,
-		readerLocks: make(map[string]*sync.Mutex),
+	s := &Service{
+		backend:      backend,
+		activeLeases: make(map[*slotLease]struct{}),
 	}
+	s.slotCond = sync.NewCond(&s.metaMu)
+	return s
 }
 
 func (s *Service) Available() bool {
@@ -156,34 +166,151 @@ func (s *Service) InvalidateCache() {
 	}
 }
 
-func (s *Service) lockForReader(key string) *sync.Mutex {
-	k := strings.ToLower(strings.TrimSpace(key))
-	if k == "" {
-		k = "__default__"
+func (s *Service) ensureSlotCondLocked() *sync.Cond {
+	if s.slotCond == nil {
+		s.slotCond = sync.NewCond(&s.metaMu)
 	}
-	s.metaMu.Lock()
-	if s.readerLocks == nil {
-		s.readerLocks = make(map[string]*sync.Mutex)
+	if s.activeLeases == nil {
+		s.activeLeases = make(map[*slotLease]struct{})
 	}
-	mu := s.readerLocks[k]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		s.readerLocks[k] = mu
-	}
-	s.metaMu.Unlock()
-	return mu
+	return s.slotCond
 }
 
-// WithReaderLock executes fn while holding only the target reader's mutex so
-// long-running operations (such as lpac downloads) on one reader never block others.
-func (s *Service) WithReaderLock(readerKey string, fn func() error) error {
+func normalizeLockKey(key string) string {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "" {
+		return "__default__"
+	}
+	return k
+}
+
+func makeKeySet(keys []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		nk := normalizeLockKey(k)
+		set[nk] = struct{}{}
+	}
+	if len(set) == 0 {
+		set["__default__"] = struct{}{}
+	}
+	return set
+}
+
+func (s *Service) hasOverlapLocked(keys map[string]struct{}, ignore *slotLease) bool {
+	for l := range s.activeLeases {
+		if l == ignore {
+			continue
+		}
+		for k := range keys {
+			if _, ok := l.keys[k]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) acquireSlotLease(ctx context.Context, keys []string) (*slotLease, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	want := makeKeySet(keys)
+	stop := context.AfterFunc(ctx, func() {
+		s.metaMu.Lock()
+		s.ensureSlotCondLocked().Broadcast()
+		s.metaMu.Unlock()
+	})
+	defer stop()
+
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	cond := s.ensureSlotCondLocked()
+	for s.hasOverlapLocked(want, nil) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lease := &slotLease{keys: want}
+	s.activeLeases[lease] = struct{}{}
+	return lease, nil
+}
+
+func (s *Service) expandSlotLease(ctx context.Context, lease *slotLease, extraKeys []string) error {
+	if lease == nil || len(extraKeys) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stop := context.AfterFunc(ctx, func() {
+		s.metaMu.Lock()
+		s.ensureSlotCondLocked().Broadcast()
+		s.metaMu.Unlock()
+	})
+	defer stop()
+
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	cond := s.ensureSlotCondLocked()
+	missing := make(map[string]struct{})
+	for _, k := range extraKeys {
+		nk := normalizeLockKey(k)
+		if _, held := lease.keys[nk]; !held {
+			missing[nk] = struct{}{}
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	for s.hasOverlapLocked(missing, lease) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cond.Wait()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for k := range missing {
+		lease.keys[k] = struct{}{}
+	}
+	return nil
+}
+
+func (s *Service) releaseSlotLease(lease *slotLease) {
+	if s == nil || lease == nil {
+		return
+	}
+	s.metaMu.Lock()
+	cond := s.ensureSlotCondLocked()
+	delete(s.activeLeases, lease)
+	cond.Broadcast()
+	s.metaMu.Unlock()
+}
+
+// WithReaderKeysLock executes fn while exclusively holding all supplied slot
+// identity keys atomically so identity upgrades (e.g. serial -> USB+serial)
+// never split mutual exclusion across two separate mutexes.
+func (s *Service) WithReaderKeysLock(ctx context.Context, keys []string, fn func() error) error {
 	if s == nil {
 		return fn()
 	}
-	mu := s.lockForReader(readerKey)
-	mu.Lock()
-	defer mu.Unlock()
+	lease, err := s.acquireSlotLease(ctx, keys)
+	if err != nil {
+		return err
+	}
+	defer s.releaseSlotLease(lease)
 	return fn()
+}
+
+// WithReaderLock executes fn while holding only the target reader's slot key so
+// long-running operations (such as lpac downloads) on one reader never block others.
+func (s *Service) WithReaderLock(readerKey string, fn func() error) error {
+	return s.WithReaderKeysLock(context.Background(), []string{readerKey}, fn)
 }
 
 // WithLock preserves legacy serialization compatibility. Prefer WithReaderLock.
@@ -263,7 +390,72 @@ func normalizeReaders(raw []RawReader) []RawReader {
 	return out
 }
 
-// ReaderLockKey returns the canonical per-slot mutex key shared by PC/SC and eSIM.
+// ReaderLockKeys returns all canonical physical slot identity keys for r so
+// operations addressing the same device by serial or USB path share one lease.
+func ReaderLockKeys(r RawReader) []string {
+	if r.ReaderKey == "" && !r.IdentityAmbiguous {
+		populateReaderIdentity(&r)
+	}
+	var keys []string
+	seen := make(map[string]bool)
+	add := func(k string) {
+		k = strings.ToLower(strings.TrimSpace(k))
+		if k != "" && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	if !r.IdentityAmbiguous {
+		if port := strings.ToLower(strings.TrimSpace(r.USBPath)); port != "" {
+			add(fmt.Sprintf("usb:%s#%d", port, r.SlotNo))
+		}
+		if sn := strings.ToLower(strings.TrimSpace(r.SerialNo)); sn != "" {
+			add(fmt.Sprintf("serial:%s#%d", sn, r.SlotNo))
+		}
+	}
+	if len(keys) == 0 {
+		add("name:" + strings.TrimSpace(r.Name))
+	}
+	return keys
+}
+
+func isKeyCollision(r RawReader) bool {
+	return r.IdentityAmbiguous && r.ReaderKey != ""
+}
+
+// SamePhysicalSlot verifies continuity of a reader's physical slot across
+// re-enumeration, allowing serial -> USB+serial identity upgrades (and the
+// reverse) while rejecting port moves, serial changes, slot changes, or key collisions.
+func SamePhysicalSlot(before, after RawReader) bool {
+	if isKeyCollision(before) || isKeyCollision(after) {
+		return false
+	}
+	if before.SlotNo != after.SlotNo {
+		return false
+	}
+	bPort := strings.ToLower(strings.TrimSpace(before.USBPath))
+	aPort := strings.ToLower(strings.TrimSpace(after.USBPath))
+	bSN := strings.TrimSpace(before.SerialNo)
+	aSN := strings.TrimSpace(after.SerialNo)
+	if bPort != "" && aPort != "" && bPort != aPort {
+		return false
+	}
+	if bSN != "" && aSN != "" && bSN != aSN {
+		return false
+	}
+	if bPort != "" && aPort != "" && bPort == aPort {
+		return true
+	}
+	if bSN != "" && aSN != "" && bSN == aSN {
+		return true
+	}
+	if bPort == "" && aPort == "" && bSN == "" && aSN == "" {
+		return strings.TrimSpace(before.Name) != "" && strings.TrimSpace(before.Name) == strings.TrimSpace(after.Name)
+	}
+	return false
+}
+
+// ReaderLockKey returns the canonical primary slot key shared by PC/SC and eSIM.
 func ReaderLockKey(r RawReader) string {
 	return readerLockKey(r)
 }
@@ -397,14 +589,22 @@ func (s *Service) ListReaders(ctx context.Context) ([]ReaderInfo, error) {
 
 // DiffReaderSnapshots compares consecutive PC/SC snapshots to emit hotplug and
 // quick card-swap events (via EventCounter or ATR change) without issuing APDUs.
+// Readers marked IdentityAmbiguous are skipped so colliding keys never overwrite
+// each other or generate spurious cross-device events.
 func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
 	pMap := make(map[string]RawReader, len(prev))
 	for _, r := range normalizeReaders(prev) {
+		if r.IdentityAmbiguous || r.ReaderKey == "" {
+			continue
+		}
 		pMap[readerLockKey(r)] = r
 	}
 	cMap := make(map[string]RawReader, len(cur))
 	var events []WatchEvent
 	for _, r := range normalizeReaders(cur) {
+		if r.IdentityAmbiguous || r.ReaderKey == "" {
+			continue
+		}
 		k := readerLockKey(r)
 		cMap[k] = r
 		old, existed := pMap[k]
@@ -500,40 +700,78 @@ func (s *Service) ProbeReader(ctx context.Context, sel Selector, pin string) (Re
 	return s.ProbeBoundReader(ctx, sel, "", pin)
 }
 
-// acquireLockedTarget locates sel, acquires that slot's mutex, invalidates
-// cached USB/serial metadata, and re-verifies sel after acquiring the lock so
-// a queued operation never opens a reader that moved or disappeared while waiting.
+// acquireLockedTarget locates sel, acquires a multi-key lease covering all
+// strong slot identities (USB path and serial), invalidates cached metadata,
+// and re-verifies continuity after locking. Port moves or identity loss fail
+// explicitly with ErrReaderChanged instead of retrying on another device.
 func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawReader, func(), error) {
-	for attempt := 0; attempt < 3; attempt++ {
-		raw, err := s.backend.ListReaders(ctx)
-		if err != nil {
-			return RawReader{}, nil, err
-		}
-		target, err := MatchReaderStrict(raw, sel)
-		if err != nil {
-			return RawReader{}, nil, err
-		}
-		lockKey := readerLockKey(target)
-		mu := s.lockForReader(lockKey)
-		mu.Lock()
-		s.InvalidateCache()
-		raw2, err := s.backend.ListReaders(ctx)
-		if err != nil {
-			mu.Unlock()
-			return RawReader{}, nil, err
-		}
-		target2, err := MatchReaderStrict(raw2, sel)
-		if err != nil {
-			mu.Unlock()
-			return RawReader{}, nil, err
-		}
-		if readerLockKey(target2) != lockKey {
-			mu.Unlock()
-			continue
-		}
-		return target2, mu.Unlock, nil
+	raw, err := s.backend.ListReaders(ctx)
+	if err != nil {
+		return RawReader{}, nil, err
 	}
-	return RawReader{}, nil, ErrAmbiguousReader
+	target, err := MatchReaderStrict(raw, sel)
+	if err != nil {
+		return RawReader{}, nil, err
+	}
+	if isKeyCollision(target) {
+		return RawReader{}, nil, fmt.Errorf("%w: target reader identity is ambiguous", ErrAmbiguousReader)
+	}
+	lease, err := s.acquireSlotLease(ctx, ReaderLockKeys(target))
+	if err != nil {
+		return RawReader{}, nil, err
+	}
+	s.InvalidateCache()
+	raw2, err := s.backend.ListReaders(ctx)
+	if err != nil {
+		s.releaseSlotLease(lease)
+		return RawReader{}, nil, err
+	}
+	target2, err := MatchReaderStrict(raw2, sel)
+	if err != nil {
+		s.releaseSlotLease(lease)
+		return RawReader{}, nil, err
+	}
+	if !SamePhysicalSlot(target, target2) {
+		s.releaseSlotLease(lease)
+		return RawReader{}, nil, fmt.Errorf("%w: %s -> %s", ErrReaderChanged, readerLockKey(target), readerLockKey(target2))
+	}
+	newKeys := ReaderLockKeys(target2)
+	if len(newKeys) > len(lease.keys) {
+		if err := s.expandSlotLease(ctx, lease, newKeys); err != nil {
+			s.releaseSlotLease(lease)
+			return RawReader{}, nil, err
+		}
+		raw3, err := s.backend.ListReaders(ctx)
+		if err != nil {
+			s.releaseSlotLease(lease)
+			return RawReader{}, nil, err
+		}
+		target3, err := MatchReaderStrict(raw3, sel)
+		if err != nil {
+			s.releaseSlotLease(lease)
+			return RawReader{}, nil, err
+		}
+		if !SamePhysicalSlot(target, target3) {
+			s.releaseSlotLease(lease)
+			return RawReader{}, nil, fmt.Errorf("%w: %s -> %s", ErrReaderChanged, readerLockKey(target), readerLockKey(target3))
+		}
+		target2 = target3
+	}
+	return target2, func() { s.releaseSlotLease(lease) }, nil
+}
+
+// WithTargetLock acquires the same multi-key slot lease and continuity guard
+// used by direct PC/SC calls, invoking fn with the verified reader snapshot.
+func (s *Service) WithTargetLock(ctx context.Context, sel Selector, fn func(RawReader) error) error {
+	if s == nil || s.backend == nil {
+		return ErrUnavailable
+	}
+	target, unlock, err := s.acquireLockedTarget(ctx, sel)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn(target)
 }
 
 // ProbeBoundReader verifies EF.ICCID read-only before sending any PIN or

@@ -51,6 +51,7 @@ func runMigrateCLI(args []string) int {
 	workDir := fs.String("work-dir", "", "working directory for dry-run copy and backup")
 	imageDigest := fs.String("image-digest", "", "current image digest to record in schema_meta")
 	sinceStr := fs.String("since", "", "RFC3339 timestamp for export-delta")
+	confirmLinesStr := fs.String("confirm-history-lines", "", "comma-separated legacy line IDs whose unverified history is explicitly confirmed")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -58,19 +59,29 @@ func runMigrateCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "--db is required")
 		return 2
 	}
+	var confirmLines []string
+	for _, part := range strings.Split(*confirmLinesStr, ",") {
+		if id := strings.TrimSpace(part); id != "" {
+			confirmLines = append(confirmLines, id)
+		}
+	}
+	pfOpts := store.PreflightOptions{
+		CountryResolver:       proxy.MCCCountry,
+		ConfirmedHistoryLines: confirmLines,
+	}
 	ctx := context.Background()
 	var out any
 	var err error
 	switch sub {
 	case "preflight":
-		out, err = store.PreflightV1ToV2(ctx, *dbPath, store.PreflightOptions{CountryResolver: proxy.MCCCountry})
+		out, err = store.PreflightV1ToV2(ctx, *dbPath, pfOpts)
 	case "dry-run":
 		if strings.TrimSpace(*workDir) == "" {
 			fmt.Fprintln(os.Stderr, "--work-dir is required for dry-run")
 			return 2
 		}
 		out, err = store.DryRunMigrateOnCopy(ctx, *dbPath, *workDir, store.MigrateOptions{
-			PreflightOptions: store.PreflightOptions{CountryResolver: proxy.MCCCountry},
+			PreflightOptions: pfOpts,
 			ImageDigest:      *imageDigest,
 		})
 	case "export-delta":

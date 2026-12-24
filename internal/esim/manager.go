@@ -412,35 +412,24 @@ func (m *Manager) runLPAC(
 	if !m.available {
 		return nil, nil, pcsc.ReaderInfo{}, errors.New("lpac binary is not available")
 	}
-	reader, err := m.resolveReader(ctx, target)
-	if err != nil {
-		return nil, nil, pcsc.ReaderInfo{}, err
-	}
-	slotLockKey := pcsc.ReaderLockKey(pcsc.RawReader{
-		Name:      reader.Name,
-		ReaderKey: reader.ReaderKey,
-	})
-
 	var (
 		stdout, stderr bytes.Buffer
-		finalReader    = reader
+		finalReader    pcsc.ReaderInfo
 	)
-	runUnderLock := func() error {
-		// Re-verify reader identity and card presence after acquiring the slot lock.
-		if m.pcsc != nil {
-			m.pcsc.InvalidateCache()
-			cur, rErr := m.resolveReader(ctx, target)
-			if rErr != nil {
-				return rErr
-			}
-			curKey := pcsc.ReaderLockKey(pcsc.RawReader{
-				Name:      cur.Name,
-				ReaderKey: cur.ReaderKey,
-			})
-			if curKey != slotLockKey {
-				return fmt.Errorf("%w: target reader changed from %s to %s while waiting for lock", pcsc.ErrAmbiguousReader, slotLockKey, curKey)
-			}
-			finalReader = cur
+	runWithReader := func(matched pcsc.RawReader) error {
+		if !matched.CardPresent {
+			return pcsc.ErrNoCard
+		}
+		finalReader = pcsc.ReaderInfo{
+			Name:              matched.Name,
+			Index:             matched.Index,
+			USBPath:           matched.USBPath,
+			SerialNo:          matched.SerialNo,
+			SlotNo:            matched.SlotNo,
+			ReaderKey:         matched.ReaderKey,
+			IdentityAmbiguous: matched.IdentityAmbiguous,
+			CardPresent:       matched.CardPresent,
+			EventCounter:      matched.EventCounter,
 		}
 		ifid, ifErr := m.resolveLPACReaderIFID(ctx, finalReader)
 		if ifErr != nil {
@@ -483,13 +472,13 @@ func (m *Manager) runLPAC(
 
 	var runErr error
 	if m.pcsc != nil {
-		// Unify lpac and PC/SC card access onto the exact same per-slot mutex.
-		runErr = m.pcsc.WithReaderLock(slotLockKey, runUnderLock)
+		// Share the exact multi-key slot lease and continuity guard with PC/SC operations.
+		runErr = m.pcsc.WithTargetLock(ctx, pcsc.Selector{
+			USBPath: target.ReaderPort,
+			Name:    target.ReaderName,
+		}, runWithReader)
 	} else {
-		rl := m.readerLock(slotLockKey)
-		rl.Lock()
-		runErr = runUnderLock()
-		rl.Unlock()
+		return nil, nil, pcsc.ReaderInfo{}, pcsc.ErrUnavailable
 	}
 	if stdout.Len() == 0 && stderr.Len() == 0 && runErr != nil {
 		return nil, nil, finalReader, runErr

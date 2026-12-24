@@ -269,12 +269,13 @@ func TestFullV1ToV2MigrationPreflightDedupConflictAndRollbackDrill(t *testing.T)
 		t.Fatal("expected duplicate provenance injection to fail")
 	}
 
-	// Full copy migration dry-run
+	// Full copy migration dry-run (explicitly confirming L1/L2 history for dedup/conflict test)
 	workDir := t.TempDir()
 	upgradeTime := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
 	res, err := DryRunMigrateOnCopy(ctx, srcPath, workDir, MigrateOptions{
-		ImageDigest: "sha256:stage1test",
-		Now:         func() time.Time { return upgradeTime },
+		PreflightOptions: PreflightOptions{ConfirmedHistoryLines: []string{"L1", "L2"}},
+		ImageDigest:      "sha256:stage1test",
+		Now:              func() time.Time { return upgradeTime },
 	})
 	if err != nil {
 		t.Fatalf("DryRunMigrateOnCopy failed: %v", err)
@@ -757,5 +758,282 @@ func TestCrossVersionConcatSMSMigrationAndReplay(t *testing.T) {
 	var cnt int
 	if err := v2.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE card_iccid=?`, ca).Scan(&cnt); err != nil || cnt != 1 {
 		t.Fatalf("expected exactly 1 assembled message, got %d err=%v", cnt, err)
+	}
+}
+
+func TestEarlyV1UnconfirmedHistoryIsolatedAndConfirmable(t *testing.T) {
+	ctx := context.Background()
+	const ca = "89000000000000000001"
+	const cb = "89000000000000000002"
+	p := filepath.Join(t.TempDir(), "early-swap.db")
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(earlyV1SchemaSQL); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Exec(`INSERT INTO lines(id,name,iccid,reader_port,sip_username,sip_password,created_at,updated_at) VALUES ('L1','Mock',?,'1-9','1001','demo',1,1)`, ca)
+	_, _ = db.Exec(`INSERT INTO messages(id,line_id,direction,peer,body,status,created_at) VALUES ('mA','L1','in','123','only-A','received',2)`)
+	_, _ = db.Exec(`INSERT INTO calls(id,line_id,call_id,direction,peer,state,started_at) VALUES ('cA','L1','old','in','123','ended',2)`)
+	_, _ = db.Exec(`UPDATE lines SET iccid=?,updated_at=3 WHERE id='L1'`, cb)
+	_ = db.Close()
+
+	// Default migration isolates unverified history and surfaces it in preflight.
+	res, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Preflight.UnconfirmedHistory) != 1 || res.Preflight.UnconfirmedHistory[0].Messages != 1 || res.Preflight.UnconfirmedHistory[0].Calls != 1 {
+		t.Fatalf("expected UnconfirmedHistory report for L1, got %+v", res.Preflight.UnconfirmedHistory)
+	}
+	v2, err := OpenV2(res.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+	var mOwner, cOwner string
+	_ = v2.db.QueryRow(`SELECT card_iccid FROM messages WHERE id='mA'`).Scan(&mOwner)
+	_ = v2.db.QueryRow(`SELECT card_iccid FROM calls WHERE id='cA'`).Scan(&cOwner)
+	if mOwner != "unassigned:L1" || cOwner != "unassigned:L1" {
+		t.Fatalf("unconfirmed early history leaked to %q / %q", mOwner, cOwner)
+	}
+
+	// Explicit confirmation assigns unverified history when no contrary SIM evidence exists.
+	resConf, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), MigrateOptions{
+		PreflightOptions: PreflightOptions{ConfirmedHistoryLines: []string{"L1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vc, err := OpenV2(resConf.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vc.Close()
+	_ = vc.db.QueryRow(`SELECT card_iccid FROM messages WHERE id='mA'`).Scan(&mOwner)
+	if mOwner != cb {
+		t.Fatalf("expected confirmed owner %s, got %s", cb, mOwner)
+	}
+}
+
+func TestMultiSlotMigrationSeparatesSlotsAndFlagsUnparseable(t *testing.T) {
+	ctx := context.Background()
+	p := filepath.Join(t.TempDir(), "multislot.db")
+	seedBasicV1DB(t, p)
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = db.Exec(`UPDATE lines SET reader_port='1-9', reader_name=CASE WHEN id='L1' THEN 'Dual 00 00' ELSE 'Dual 00 01' END`)
+	_ = db.Close()
+
+	res, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := OpenV2(res.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+	var readers, distinctLinks int
+	_ = v2.db.QueryRow(`SELECT COUNT(*) FROM readers`).Scan(&readers)
+	_ = v2.db.QueryRow(`SELECT COUNT(DISTINCT last_reader_id) FROM sim_cards`).Scan(&distinctLinks)
+	if readers != 2 || distinctLinks != 2 {
+		t.Fatalf("expected 2 distinct readers/links, got readers=%d links=%d", readers, distinctLinks)
+	}
+
+	// Unparseable non-empty sibling names must be flagged ambiguous.
+	pAmb := filepath.Join(t.TempDir(), "amb.db")
+	seedBasicV1DB(t, pAmb)
+	adb, err := sql.Open("sqlite", pAmb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = adb.Exec(`UPDATE lines SET reader_port='1-9', reader_name=CASE WHEN id='L1' THEN 'CustomA' ELSE 'CustomB' END`)
+	_ = adb.Close()
+	resAmb, err := DryRunMigrateOnCopy(ctx, pAmb, t.TempDir(), MigrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resAmb.Preflight.AmbiguousReaders) != 2 {
+		t.Fatalf("expected 2 ambiguous readers flagged, got %+v", resAmb.Preflight.AmbiguousReaders)
+	}
+}
+
+func TestCrossUpgradeConcatSMSVisibleInRollbackDelta(t *testing.T) {
+	ctx := context.Background()
+	const ca = "89000000000000000001"
+	p := filepath.Join(t.TempDir(), "cross.db")
+	seedBasicV1DB(t, p)
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	st, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := SMSPart{LineID: "L1", SIM: iccidSHA256Hex(ca), MessageID: "p1", Sender: "123", At: at.Add(-time.Second).Format(time.RFC3339), RefBits: 8, Ref: 17, Total: 2, Seq: 1, Content: "hello "}
+	if _, err := st.SaveSMSPart(ctx, part, at.Add(-time.Second), nil, ConcatTimeout(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	res, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), MigrateOptions{Now: func() time.Time { return at }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := OpenV2(res.WorkDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.LineID = ""
+	part.CardICCID = ca
+	part.MessageID = "p2"
+	part.Seq = 2
+	part.Content = "world"
+	part.At = at.Add(time.Second).Format(time.RFC3339)
+	b, err := v2.SaveSMSPart(ctx, part, at.Add(time.Second), nil, ConcatTimeout(time.Hour))
+	if err != nil || len(b.Messages) != 1 {
+		t.Fatalf("expected 1 assembled message, got %+v err=%v", b, err)
+	}
+	_ = v2.Close()
+
+	drill, err := RollbackDrill(ctx, res.WorkDBPath, res.BackupPath, t.TempDir(), res.MigratedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drill.Delta.NewMessages) != 1 || drill.Delta.NewMessages[0]["body"] != "hello world" {
+		t.Fatalf("expected cross-upgrade message in rollback delta, got %+v", drill.Delta.NewMessages)
+	}
+	if drill.Delta.NewMessages[0]["persisted_at"] == nil {
+		t.Fatalf("expected persisted_at populated, got %+v", drill.Delta.NewMessages[0])
+	}
+}
+
+func TestArchiveCardAutoStartBlockedOnBothAPIsAndDDL(t *testing.T) {
+	v2, err := OpenV2(filepath.Join(t.TempDir(), "arch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+	c, err := v2.UpsertSimCard(SimCard{ICCID: "unassigned:L1", ArchivedUnassigned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.SetCardAutoStartChecked(c.ICCID, true, c.PolicyVersion); err == nil {
+		t.Fatal("SetCardAutoStartChecked allowed archived card auto_start")
+	}
+	yes := true
+	if _, err := v2.UpdateSimCardPolicy(c.ICCID, c.PolicyVersion, SimCardPolicyPatch{AutoStart: &yes}); err == nil {
+		t.Fatal("UpdateSimCardPolicy allowed archived card auto_start")
+	}
+	got, err := v2.GetSimCard(c.ICCID)
+	if err != nil || got.AutoStart || got.PolicyVersion != c.PolicyVersion {
+		t.Fatalf("archived card altered on rejected policy patch: %+v err=%v", got, err)
+	}
+	if _, err := v2.db.Exec(`UPDATE sim_cards SET auto_start=1 WHERE iccid='unassigned:L1'`); err == nil {
+		t.Fatal("DDL CHECK constraint failed to block archived auto_start")
+	}
+}
+
+func TestPartialFakeSchemaRejectedReadOnly(t *testing.T) {
+	ctx := context.Background()
+	for _, ver := range []string{"v1", "v2"} {
+		t.Run(ver, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "fake.db")
+			db, err := sql.Open("sqlite", p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ver == "v1" {
+				_, err = db.Exec(`CREATE TABLE lines(id INTEGER PRIMARY KEY, note TEXT)`)
+			} else {
+				_, err = db.Exec(`CREATE TABLE readers(id INTEGER PRIMARY KEY); CREATE TABLE sim_cards(id INTEGER PRIMARY KEY)`)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = db.Close()
+
+			before, err := InspectDatabaseReadOnly(ctx, p)
+			if err != nil || before.Kind != DBKindUnknown {
+				t.Fatalf("expected unknown classification for partial %s, got %+v err=%v", ver, before, err)
+			}
+			if ver == "v1" {
+				if s, oErr := Open(p); oErr == nil {
+					_ = s.Close()
+					t.Fatal("Store.Open accepted partial v1 schema")
+				}
+			} else {
+				if s, oErr := OpenV2(p); oErr == nil {
+					_ = s.Close()
+					t.Fatal("OpenV2 accepted partial v2 schema")
+				}
+			}
+			after, err := InspectDatabaseReadOnly(ctx, p)
+			if err != nil || len(before.Tables) != len(after.Tables) || before.JournalMode != after.JournalMode {
+				t.Fatalf("partial %s schema was mutated: before=%+v after=%+v err=%v", ver, before, after, err)
+			}
+		})
+	}
+}
+
+func TestReconcileRejectsSMSPartPayloadAndMetadataCorruption(t *testing.T) {
+	ctx := context.Background()
+	const ca = "89000000000000000001"
+	p := filepath.Join(t.TempDir(), "payload.db")
+	seedBasicV1DB(t, p)
+	db, err := sql.Open("sqlite", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO sms_parts(line_id,sim,message_id,sender,sender_key,ref,total,seq,content,received_at,alphabet,payload,lang_lock,lang_shift,ambiguous) VALUES ('L1',?,'p1','123','123',17,2,1,'A',1,'ucs2',x'0041',-1,-1,0)`, iccidSHA256Hex(ca))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	for _, tc := range []struct{ name, q string }{
+		{"payload", "UPDATE sms_parts SET payload=x'0042' WHERE message_id='p1'"},
+		{"alphabet", "UPDATE sms_parts SET alphabet='gsm7' WHERE message_id='p1'"},
+		{"lang_lock", "UPDATE sms_parts SET lang_lock=1 WHERE message_id='p1'"},
+		{"sender_key", "UPDATE sms_parts SET sender_key='other' WHERE message_id='p1'"},
+		{"ambiguous", "UPDATE sms_parts SET ambiguous=1 WHERE message_id='p1'"},
+		{"received_at", "UPDATE sms_parts SET received_at=999 WHERE message_id='p1'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), MigrateOptions{
+				TestHookBeforeReconcile: func(tx *sql.Tx) error {
+					_, e := tx.Exec(tc.q)
+					return e
+				},
+			}); err == nil {
+				t.Fatalf("expected reconciliation rejection for %s mutation", tc.name)
+			}
+		})
+	}
+}
+
+func TestV2SaveSMSPartRejectsContradictorySIMOwner(t *testing.T) {
+	ctx := context.Background()
+	const ca = "89000000000000000001"
+	const cb = "89000000000000000002"
+	v2, err := OpenV2(filepath.Join(t.TempDir(), "owner.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+	_, _ = v2.UpsertSimCard(SimCard{ICCID: ca})
+	_, _ = v2.UpsertSimCard(SimCard{ICCID: cb})
+	_, err = v2.SaveSMSPart(ctx, SMSPart{
+		CardICCID: cb, SIM: iccidSHA256Hex(ca), Sender: "123", RefBits: 8, Ref: 12, Total: 2, Seq: 1, MessageID: "a-1", Content: "sample",
+	}, time.Now().UTC(), nil)
+	if !errors.Is(err, ErrSIMOwnerMismatch) {
+		t.Fatalf("expected ErrSIMOwnerMismatch, got %v", err)
+	}
+	var cnt int
+	_ = v2.db.QueryRow(`SELECT COUNT(*) FROM sms_parts`).Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("expected 0 parts persisted, got %d", cnt)
 	}
 }

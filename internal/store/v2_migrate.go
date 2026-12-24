@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -116,6 +117,103 @@ func columnSet(ctx context.Context, q interface {
 	return out, rows.Err()
 }
 
+func tableColumnPKs(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, table string) (map[string]int, error) {
+	rows, err := q.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		out[name] = pk
+	}
+	return out, rows.Err()
+}
+
+func validateTableShape(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, table string, requiredCols, requiredPKs []string) (bool, error) {
+	cols, err := tableColumnPKs(ctx, q, table)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range requiredCols {
+		if _, ok := cols[c]; !ok {
+			return false, nil
+		}
+	}
+	pkSet := make(map[string]bool, len(requiredPKs))
+	for _, p := range requiredPKs {
+		pkSet[p] = true
+		if cols[p] <= 0 {
+			return false, nil
+		}
+	}
+	pkCount := 0
+	for _, ord := range cols {
+		if ord > 0 {
+			pkCount++
+		}
+	}
+	return pkCount == len(pkSet), nil
+}
+
+type tableShapeSpec struct {
+	name string
+	cols []string
+	pks  []string
+}
+
+var requiredV2Tables = []tableShapeSpec{
+	{"schema_meta", []string{"key", "value", "updated_at"}, []string{"key"}},
+	{"readers", []string{"id", "reader_key", "usb_path", "slot_no", "default_imei"}, []string{"id"}},
+	{"sim_cards", []string{"iccid", "proxy_mode", "auto_start", "policy_version", "needs_review", "archived_unassigned"}, []string{"iccid"}},
+	{"euiccs", []string{"eid", "last_reader_id"}, []string{"eid"}},
+	{"esim_profiles", []string{"eid", "iccid", "state"}, []string{"eid", "iccid"}},
+	{"sip_extensions", []string{"id", "username", "password", "bind_type", "reader_id", "card_iccid"}, []string{"id"}},
+	{"messages", []string{"id", "card_iccid", "direction", "peer", "body", "created_at"}, []string{"id"}},
+	{"sms_parts", []string{"id", "card_iccid", "sim", "message_id", "sender", "ref", "total", "seq", "content", "received_at", "assembled_id"}, []string{"id"}},
+	{"calls", []string{"id", "card_iccid", "call_id", "direction", "peer", "started_at"}, []string{"id"}},
+}
+
+var requiredV1Tables = []tableShapeSpec{
+	{"lines", []string{"id", "name", "enabled", "reader_port", "iccid", "sip_username", "sip_password", "created_at", "updated_at"}, []string{"id"}},
+	{"messages", []string{"id", "line_id", "direction", "peer", "body", "status", "created_at"}, []string{"id"}},
+	{"calls", []string{"id", "line_id", "call_id", "direction", "peer", "state", "started_at"}, []string{"id"}},
+	{"proxies", []string{"id", "name", "protocol", "outbound_json"}, []string{"id"}},
+	{"country_exits", []string{"country_code", "proxy_id"}, []string{"country_code"}},
+	{"settings", []string{"key", "value", "updated_at"}, []string{"key"}},
+}
+
+var requiredV1SMSPartsSpec = tableShapeSpec{
+	"sms_parts", []string{"id", "line_id", "sim", "message_id", "sender", "ref", "total", "seq", "content", "received_at", "assembled_id"}, []string{"id"},
+}
+
+func validateAllTables(ctx context.Context, db *sql.DB, tbls map[string]bool, specs []tableShapeSpec) (bool, string, error) {
+	for _, sp := range specs {
+		if !tbls[sp.name] {
+			return false, fmt.Sprintf("missing required table %s", sp.name), nil
+		}
+		ok, err := validateTableShape(ctx, db, sp.name, sp.cols, sp.pks)
+		if err != nil {
+			return false, "", err
+		}
+		if !ok {
+			return false, fmt.Sprintf("incompatible columns or primary key on table %s", sp.name), nil
+		}
+	}
+	return true, "", nil
+}
+
 // InspectDatabaseReadOnly classifies a SQLite file strictly read-only without
 // enabling WAL, creating missing files, or running any DDL.
 func InspectDatabaseReadOnly(ctx context.Context, path string) (DBInspection, error) {
@@ -144,7 +242,9 @@ func InspectDatabaseReadOnly(ctx context.Context, path string) (DBInspection, er
 	sort.Strings(insp.Tables)
 
 	if tbls["schema_meta"] {
-		_ = db.QueryRowContext(ctx, `SELECT value FROM schema_meta WHERE key='version'`).Scan(&insp.SchemaVersion)
+		if ok, _ := validateTableShape(ctx, db, "schema_meta", []string{"key", "value"}, []string{"key"}); ok {
+			_ = db.QueryRowContext(ctx, `SELECT value FROM schema_meta WHERE key='version'`).Scan(&insp.SchemaVersion)
+		}
 	}
 	if tbls["calls"] {
 		cols, err := columnSet(ctx, db, "calls")
@@ -168,25 +268,53 @@ func InspectDatabaseReadOnly(ctx context.Context, path string) (DBInspection, er
 		return insp, nil
 	}
 	if tbls["readers"] && tbls["sim_cards"] {
+		ok, reason, err := validateAllTables(ctx, db, tbls, requiredV2Tables)
+		if err != nil {
+			return insp, err
+		}
+		if !ok || insp.SchemaVersion != CurrentV2SchemaVersion {
+			insp.Kind = DBKindUnknown
+			if reason == "" {
+				reason = fmt.Sprintf("v2 schema_meta version is %q, expected %q", insp.SchemaVersion, CurrentV2SchemaVersion)
+			}
+			insp.Message = "partial or incompatible v2 schema: " + reason
+			return insp, nil
+		}
 		insp.Kind = DBKindV2
 		return insp, nil
 	}
 	if tbls["lines"] {
+		ok, reason, err := validateAllTables(ctx, db, tbls, requiredV1Tables)
+		if err != nil {
+			return insp, err
+		}
+		if !ok {
+			insp.Kind = DBKindUnknown
+			insp.Message = "partial or incompatible v1 schema: " + reason
+			return insp, nil
+		}
 		if !tbls["sms_parts"] {
 			insp.Kind = DBKindV1Early
 			insp.Message = "early v1 schema (missing sms_parts)"
 			return insp, nil
 		}
-		if tbls["messages"] {
-			mCols, err := columnSet(ctx, db, "messages")
-			if err != nil {
-				return insp, err
-			}
-			if !mCols["incomplete"] {
-				insp.Kind = DBKindV1Early
-				insp.Message = "early v1 schema (missing messages.incomplete)"
-				return insp, nil
-			}
+		spOK, err := validateTableShape(ctx, db, requiredV1SMSPartsSpec.name, requiredV1SMSPartsSpec.cols, requiredV1SMSPartsSpec.pks)
+		if err != nil {
+			return insp, err
+		}
+		if !spOK {
+			insp.Kind = DBKindUnknown
+			insp.Message = "partial or incompatible v1 schema: invalid sms_parts table"
+			return insp, nil
+		}
+		mCols, err := columnSet(ctx, db, "messages")
+		if err != nil {
+			return insp, err
+		}
+		if !mCols["incomplete"] {
+			insp.Kind = DBKindV1Early
+			insp.Message = "early v1 schema (missing messages.incomplete)"
+			return insp, nil
 		}
 		insp.Kind = DBKindV1Full
 		return insp, nil
@@ -481,21 +609,32 @@ type ExtensionPlan struct {
 	Reason       string `json:"reason"`
 }
 
+type UnconfirmedHistorySummary struct {
+	LineID       string `json:"line_id"`
+	CurrentICCID string `json:"current_iccid,omitempty"`
+	Messages     int    `json:"messages"`
+	Calls        int    `json:"calls"`
+	SMSParts     int    `json:"sms_parts"`
+	Reason       string `json:"reason"`
+}
+
 type PreflightReport struct {
-	Inspection            DBInspection            `json:"inspection"`
-	Counts                MigrationCounts         `json:"counts"`
-	PolicyConflicts       []PolicyConflictSummary `json:"policy_conflicts"`
-	UnassignedLines       []string                `json:"unassigned_lines"`
-	AmbiguousReaders      []string                `json:"ambiguous_readers"`
-	CallCollisions        []CollisionSummary      `json:"call_collisions"`
-	SMSPartCollisions     []CollisionSummary      `json:"sms_part_collisions"`
-	SIMHashChecks         []SIMHashCheck          `json:"sim_hash_checks"`
-	StrategyAWaitingCards []StrategyAWarning      `json:"strategy_a_waiting_cards"`
-	SIPExtensionsPlan     []ExtensionPlan         `json:"sip_extensions_plan"`
+	Inspection            DBInspection                `json:"inspection"`
+	Counts                MigrationCounts             `json:"counts"`
+	PolicyConflicts       []PolicyConflictSummary     `json:"policy_conflicts"`
+	UnassignedLines       []string                    `json:"unassigned_lines"`
+	UnconfirmedHistory    []UnconfirmedHistorySummary `json:"unconfirmed_history,omitempty"`
+	AmbiguousReaders      []string                    `json:"ambiguous_readers"`
+	CallCollisions        []CollisionSummary          `json:"call_collisions"`
+	SMSPartCollisions     []CollisionSummary          `json:"sms_part_collisions"`
+	SIMHashChecks         []SIMHashCheck              `json:"sim_hash_checks"`
+	StrategyAWaitingCards []StrategyAWarning          `json:"strategy_a_waiting_cards"`
+	SIPExtensionsPlan     []ExtensionPlan             `json:"sip_extensions_plan"`
 }
 
 type PreflightOptions struct {
-	CountryResolver func(mcc string) string
+	CountryResolver       func(mcc string) string
+	ConfirmedHistoryLines []string
 }
 
 type MigrateOptions struct {
@@ -877,9 +1016,58 @@ type v1OwnershipPlan struct {
 	callOwner            map[string]string
 	extraUnassignedCards map[string]v1Line
 	simHashChecks        []SIMHashCheck
+	unconfirmedHistory   []UnconfirmedHistorySummary
 }
 
-func planV1Ownership(lines []v1Line, msgs []v1Message, calls []v1Call, parts []v1SMSPart) v1OwnershipPlan {
+func confirmedLineSet(ids []string) map[string]bool {
+	out := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if t := strings.TrimSpace(id); t != "" {
+			out[t] = true
+		}
+	}
+	return out
+}
+
+func resolveV1ReaderIdentity(l v1Line, portLines []v1Line) (key string, slotNo int, ambiguous bool) {
+	port := strings.TrimSpace(l.ReaderPort)
+	if port == "" {
+		return "ambiguous:" + l.ID, 0, true
+	}
+	if slot, ok := parsePCSCSlotFromName(l.ReaderName); ok {
+		k, _ := BuildReaderKey(port, "", slot)
+		return k, slot, false
+	}
+	if strings.TrimSpace(l.ReaderName) == "" {
+		for _, peer := range portLines {
+			if peer.ID == l.ID {
+				continue
+			}
+			if ps, ok := parsePCSCSlotFromName(peer.ReaderName); ok && ps > 0 {
+				return "ambiguous:" + l.ID, 0, true
+			}
+			if strings.TrimSpace(peer.ReaderName) != "" {
+				return "ambiguous:" + l.ID, 0, true
+			}
+		}
+		k, _ := BuildReaderKey(port, "", 0)
+		return k, 0, false
+	}
+	return "ambiguous:" + l.ID, 0, true
+}
+
+func groupLinesByPort(lines []v1Line) map[string][]v1Line {
+	byPort := make(map[string][]v1Line)
+	for _, l := range lines {
+		p := strings.ToLower(strings.TrimSpace(l.ReaderPort))
+		if p != "" {
+			byPort[p] = append(byPort[p], l)
+		}
+	}
+	return byPort
+}
+
+func planV1Ownership(lines []v1Line, msgs []v1Message, calls []v1Call, parts []v1SMSPart, confirmedLines map[string]bool) v1OwnershipPlan {
 	plan := v1OwnershipPlan{
 		lineByID:             make(map[string]v1Line, len(lines)),
 		lineCard:             make(map[string]string, len(lines)),
@@ -961,18 +1149,9 @@ func planV1Ownership(lines []v1Line, msgs []v1Message, calls []v1Call, parts []v
 		}
 	}
 
-	// Pass 2: parts lacking explicit SIM evidence.
-	for _, p := range deferred {
-		l := plan.lineByID[p.LineID]
-		lineICCID := strings.TrimSpace(l.ICCID)
-		if lineICCID == "" || plan.lineHasContrarySIM[p.LineID] {
-			plan.partOwner[p.ID] = "unassigned:" + p.LineID
-		} else {
-			plan.partOwner[p.ID] = lineICCID
-		}
-	}
-
-	// Reconcile assembled_id <-> messages.dedup_key so both ends share one owner.
+	// Reconcile assembled_id <-> messages.dedup_key using direct SIM evidence
+	// so deferred parts without SIM evidence inherit a sole proven owner instead
+	// of triggering a spurious conflict.
 	byAssembled := make(map[string][]v1SMSPart)
 	for _, p := range parts {
 		if aid := strings.TrimSpace(p.AssembledID); aid != "" {
@@ -980,38 +1159,83 @@ func planV1Ownership(lines []v1Line, msgs []v1Message, calls []v1Call, parts []v
 		}
 	}
 	assembledOwner := make(map[string]string, len(byAssembled))
-	newlyFlagged := false
 	for aid, grp := range byAssembled {
 		owners := make(map[string]bool)
 		for _, p := range grp {
-			owners[plan.partOwner[p.ID]] = true
+			if owner, ok := plan.partOwner[p.ID]; ok {
+				owners[owner] = true
+			}
+		}
+		if len(owners) == 0 {
+			continue
 		}
 		if len(owners) == 1 {
-			for sole := range owners {
-				assembledOwner[aid] = sole
+			var sole string
+			for o := range owners {
+				sole = o
+			}
+			assembledOwner[aid] = sole
+			for _, p := range grp {
+				if _, ok := plan.partOwner[p.ID]; !ok {
+					plan.partOwner[p.ID] = sole
+				}
 			}
 			continue
 		}
-		// Conflicting owners among parts sharing one assembled_id -> isolate all to unassigned.
 		sort.Slice(grp, func(i, j int) bool { return grp[i].ID < grp[j].ID })
 		fallback := "unassigned:" + grp[0].LineID
 		for _, p := range grp {
-			if !plan.lineHasContrarySIM[p.LineID] {
-				plan.lineHasContrarySIM[p.LineID] = true
-				newlyFlagged = true
-			}
+			plan.lineHasContrarySIM[p.LineID] = true
 			plan.partOwner[p.ID] = fallback
 		}
 		assembledOwner[aid] = fallback
 	}
-	if newlyFlagged {
-		for _, p := range deferred {
-			if plan.lineHasContrarySIM[p.LineID] {
-				plan.partOwner[p.ID] = "unassigned:" + p.LineID
+
+	unconf := make(map[string]*UnconfirmedHistorySummary)
+	markUnconfirmed := func(lineID, kind, reason string) {
+		u := unconf[lineID]
+		if u == nil {
+			u = &UnconfirmedHistorySummary{
+				LineID:       lineID,
+				CurrentICCID: strings.TrimSpace(plan.lineByID[lineID].ICCID),
+				Reason:       reason,
 			}
+			unconf[lineID] = u
+		} else if reason == "contrary SIM evidence" {
+			u.Reason = reason
+		}
+		switch kind {
+		case "msg":
+			u.Messages++
+		case "call":
+			u.Calls++
+		case "part":
+			u.SMSParts++
 		}
 	}
+	resolveUnverifiedOwner := func(lineID, kind string) string {
+		lineICCID := strings.TrimSpace(plan.lineByID[lineID].ICCID)
+		if lineICCID == "" {
+			markUnconfirmed(lineID, kind, "line has no bound ICCID")
+			return "unassigned:" + lineID
+		}
+		if plan.lineHasContrarySIM[lineID] {
+			markUnconfirmed(lineID, kind, "contrary SIM evidence")
+			return "unassigned:" + lineID
+		}
+		if !confirmedLines[lineID] {
+			markUnconfirmed(lineID, kind, "no per-row SIM evidence and line not confirmed via ConfirmedHistoryLines")
+			return "unassigned:" + lineID
+		}
+		return lineICCID
+	}
 
+	for _, p := range deferred {
+		if _, hasAssembled := assembledOwner[strings.TrimSpace(p.AssembledID)]; hasAssembled && strings.TrimSpace(p.AssembledID) != "" {
+			continue
+		}
+		plan.partOwner[p.ID] = resolveUnverifiedOwner(p.LineID, "part")
+	}
 	for _, m := range msgs {
 		if m.DedupKey.Valid {
 			if aid := strings.TrimSpace(m.DedupKey.String); aid != "" {
@@ -1021,19 +1245,19 @@ func planV1Ownership(lines []v1Line, msgs []v1Message, calls []v1Call, parts []v
 				}
 			}
 		}
-		lineICCID := strings.TrimSpace(plan.lineByID[m.LineID].ICCID)
-		if lineICCID == "" || plan.lineHasContrarySIM[m.LineID] {
-			plan.msgOwner[m.ID] = "unassigned:" + m.LineID
-		} else {
-			plan.msgOwner[m.ID] = lineICCID
-		}
+		plan.msgOwner[m.ID] = resolveUnverifiedOwner(m.LineID, "msg")
 	}
 	for _, c := range calls {
-		lineICCID := strings.TrimSpace(plan.lineByID[c.LineID].ICCID)
-		if lineICCID == "" || plan.lineHasContrarySIM[c.LineID] {
-			plan.callOwner[c.ID] = "unassigned:" + c.LineID
-		} else {
-			plan.callOwner[c.ID] = lineICCID
+		plan.callOwner[c.ID] = resolveUnverifiedOwner(c.LineID, "call")
+	}
+	if len(unconf) > 0 {
+		ids := make([]string, 0, len(unconf))
+		for id := range unconf {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			plan.unconfirmedHistory = append(plan.unconfirmedHistory, *unconf[id])
 		}
 	}
 
@@ -1152,7 +1376,7 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 		countryFn = defaultMCCCountry
 	}
 
-	plan := planV1Ownership(lines, msgs, calls, parts)
+	plan := planV1Ownership(lines, msgs, calls, parts, confirmedLineSet(opts.ConfirmedHistoryLines))
 	rep := PreflightReport{
 		Inspection: insp,
 		Counts: MigrationCounts{
@@ -1164,9 +1388,11 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 			Proxies:        totalProxies,
 			CountryExits:   len(exits),
 		},
-		SIMHashChecks: plan.simHashChecks,
+		UnconfirmedHistory: plan.unconfirmedHistory,
+		SIMHashChecks:      plan.simHashChecks,
 	}
 
+	byPort := groupLinesByPort(lines)
 	byICCID := make(map[string][]v1Line)
 	for _, l := range lines {
 		iccid := strings.TrimSpace(l.ICCID)
@@ -1176,7 +1402,7 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 		}
 		byICCID[cardKey] = append(byICCID[cardKey], l)
 
-		if _, amb := BuildReaderKey(l.ReaderPort, "", 0); amb {
+		if _, _, amb := resolveV1ReaderIdentity(l, byPort[strings.ToLower(strings.TrimSpace(l.ReaderPort))]); amb {
 			rep.AmbiguousReaders = append(rep.AmbiguousReaders, l.ID)
 		}
 		if l.Enabled != 0 {
@@ -1451,10 +1677,11 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		}
 	}
 
-	plan := planV1Ownership(lines, msgs, calls, parts)
+	plan := planV1Ownership(lines, msgs, calls, parts, confirmedLineSet(opts.ConfirmedHistoryLines))
 
-	// Build physical readers independently from card IMEI/UA so sibling profiles
-	// never inherit another legacy line's device identity.
+	// Build physical readers independently from card IMEI/UA while preserving
+	// pcsc-lite hex slot numbers and flagging unparseable multi-slot names ambiguous.
+	byPort := groupLinesByPort(lines)
 	readerIDByLine := make(map[string]string, len(lines))
 	readerIDByKey := make(map[string]string)
 	for _, l := range lines {
@@ -1463,10 +1690,7 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		if port == "" && name == "" {
 			continue
 		}
-		key, amb := BuildReaderKey(port, "", 0)
-		if amb {
-			key = "ambiguous:" + l.ID
-		}
+		key, slotNo, amb := resolveV1ReaderIdentity(l, byPort[strings.ToLower(port)])
 		if existing, ok := readerIDByKey[key]; ok {
 			readerIDByLine[l.ID] = existing
 			continue
@@ -1478,8 +1702,8 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO readers
 			(id, reader_key, usb_path, serial_no, slot_no, reader_name, display_name, default_imei, default_user_agent, identity_ambiguous, created_at, updated_at)
-			VALUES (?,?,?,?,0,?,?,?,?,?,?,?)`,
-			rid, key, port, "", name, display, generateValidIMEI(), "", boolInt(amb), nowMs, nowMs,
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			rid, key, port, "", slotNo, name, display, generateValidIMEI(), "", boolInt(amb), nowMs, nowMs,
 		); err != nil {
 			return MigrationResult{Preflight: preflight}, fmt.Errorf("store: insert reader for %s: %w", l.ID, err)
 		}
@@ -2030,7 +2254,7 @@ func reconcileMigrationTx(
 		return nil, nil, "", 0, err
 	}
 
-	// Step 3f: semantic content, ownership, and assembled_id link checks for sms_parts.
+	// Step 3f: full-field content, raw payload, ownership, and assembled_id checks for sms_parts.
 	if hasSMSParts {
 		partByID := make(map[string]v1SMSPart, len(parts))
 		for _, p := range parts {
@@ -2038,7 +2262,9 @@ func reconcileMigrationTx(
 		}
 		checkPartProv := func(table, pkExpr string) error {
 			rows, err := tx.QueryContext(ctx, fmt.Sprintf(
-				`SELECT mp.legacy_row_id, t.card_iccid, t.sim, t.message_id, t.sender, t.ref_bits, t.ref, t.total, t.seq, t.content, t.assembled_id
+				`SELECT mp.legacy_row_id, t.card_iccid, t.sim, t.message_id, t.sender, t.sender_key,
+				        t.ref_bits, t.ref, t.total, t.seq, t.content, t.alphabet, t.payload,
+				        t.lang_lock, t.lang_shift, t.ambiguous, t.at, t.received_at, t.assembled_id
 				 FROM migration_provenance mp
 				 JOIN %s t ON %s
 				 WHERE mp.entity_type='sms_part' AND mp.target_table='%s'`, table, pkExpr, table))
@@ -2047,18 +2273,28 @@ func reconcileMigrationTx(
 			}
 			defer rows.Close()
 			for rows.Next() {
-				var legID, card, sim, mid, sender, content, aid string
-				var refBits, refNum, total, seq int
-				if err := rows.Scan(&legID, &card, &sim, &mid, &sender, &refBits, &refNum, &total, &seq, &content, &aid); err != nil {
+				var legID, card, sim, mid, sender, senderKey, content, alphabet, at, aid string
+				var refBits, refNum, total, seq, langLock, langShift, ambig int
+				var payload []byte
+				var recvAt int64
+				if err := rows.Scan(
+					&legID, &card, &sim, &mid, &sender, &senderKey,
+					&refBits, &refNum, &total, &seq, &content, &alphabet, &payload,
+					&langLock, &langShift, &ambig, &at, &recvAt, &aid,
+				); err != nil {
 					return err
 				}
 				orig, ok := partByID[legID]
 				if !ok {
 					return fmt.Errorf("reconcile: sms_part provenance references unknown legacy row %s", legID)
 				}
-				if card != plan.partOwner[orig.ID] || sim != orig.SIM || mid != orig.MessageID || sender != orig.Sender ||
+				payloadMatch := bytes.Equal(payload, orig.Payload) && (payload == nil) == (orig.Payload == nil)
+				if card != plan.partOwner[orig.ID] || sim != orig.SIM || mid != orig.MessageID ||
+					sender != orig.Sender || senderKey != orig.SenderKey ||
 					refBits != orig.RefBits || refNum != orig.Ref || total != orig.Total || seq != orig.Seq ||
-					content != orig.Content || aid != orig.AssembledID {
+					content != orig.Content || alphabet != orig.Alphabet || !payloadMatch ||
+					langLock != orig.LangLock || langShift != orig.LangShift || ambig != orig.Ambiguous ||
+					at != orig.At || recvAt != orig.ReceivedAt || aid != orig.AssembledID {
 					return fmt.Errorf("reconcile: sms_part %s in %s mismatches legacy row or planned owner", legID, table)
 				}
 				if strings.TrimSpace(aid) != "" && legacyDedupKeys[strings.TrimSpace(aid)] {
@@ -2311,22 +2547,46 @@ func ExportDeltaSince(ctx context.Context, v2DBPath string, since time.Time) (De
 		_ = tx.QueryRowContext(ctx, `SELECT value FROM schema_meta WHERE key='migrated_at'`).Scan(&out.RestorePoint)
 	}
 
-	mRows, err := tx.QueryContext(ctx, `SELECT id, card_iccid, direction, peer, body, status, read, incomplete, created_at FROM messages WHERE created_at >= ? ORDER BY created_at, id`, sinceMs)
+	mCols, _ := columnSet(ctx, tx, "messages")
+	var mRows *sql.Rows
+	if mCols["persisted_at"] && tbls["sms_parts"] {
+		mRows, err = tx.QueryContext(ctx,
+			`SELECT id, card_iccid, direction, peer, body, status, read, incomplete, created_at, persisted_at
+			 FROM messages
+			 WHERE created_at >= ?
+			    OR persisted_at >= ?
+			    OR (dedup_key IS NOT NULL AND dedup_key <> '' AND EXISTS (
+			        SELECT 1 FROM sms_parts sp WHERE sp.assembled_id = messages.dedup_key AND sp.received_at >= ?
+			    ))
+			 ORDER BY created_at, id`, sinceMs, sinceMs, sinceMs)
+	} else if mCols["persisted_at"] {
+		mRows, err = tx.QueryContext(ctx,
+			`SELECT id, card_iccid, direction, peer, body, status, read, incomplete, created_at, persisted_at
+			 FROM messages WHERE created_at >= ? OR persisted_at >= ? ORDER BY created_at, id`, sinceMs, sinceMs)
+	} else {
+		mRows, err = tx.QueryContext(ctx,
+			`SELECT id, card_iccid, direction, peer, body, status, read, incomplete, created_at, 0
+			 FROM messages WHERE created_at >= ? ORDER BY created_at, id`, sinceMs)
+	}
 	if err != nil {
 		return DeltaExport{}, err
 	}
 	for mRows.Next() {
 		var id, iccid, dir, peer, body, status string
 		var rd, inc int
-		var ms int64
-		if err := mRows.Scan(&id, &iccid, &dir, &peer, &body, &status, &rd, &inc, &ms); err != nil {
+		var ms, persistedMs int64
+		if err := mRows.Scan(&id, &iccid, &dir, &peer, &body, &status, &rd, &inc, &ms, &persistedMs); err != nil {
 			_ = mRows.Close()
 			return DeltaExport{}, err
 		}
-		out.NewMessages = append(out.NewMessages, map[string]any{
+		entry := map[string]any{
 			"id": id, "card_iccid": iccid, "direction": dir, "peer": peer, "body": body,
 			"status": status, "read": rd != 0, "incomplete": inc != 0, "created_at": time.UnixMilli(ms).UTC().Format(time.RFC3339Nano),
-		})
+		}
+		if persistedMs > 0 {
+			entry["persisted_at"] = time.UnixMilli(persistedMs).UTC().Format(time.RFC3339Nano)
+		}
+		out.NewMessages = append(out.NewMessages, entry)
 	}
 	_ = mRows.Close()
 

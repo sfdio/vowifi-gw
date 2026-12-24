@@ -33,9 +33,10 @@ const (
 )
 
 var (
-	ErrEmptyMessageID = errors.New("store: empty message_id")
-	ErrEmptyLineID    = errors.New("store: empty line_id")
-	ErrInvalidPart    = errors.New("store: invalid SMS part metadata")
+	ErrEmptyMessageID   = errors.New("store: empty message_id")
+	ErrEmptyLineID      = errors.New("store: empty line_id")
+	ErrInvalidPart      = errors.New("store: invalid SMS part metadata")
+	ErrSIMOwnerMismatch = errors.New("store: SMS part SIM identity does not match card_iccid")
 )
 
 func NormalizeSender(sender string) string { return SenderKey(sender, "") }
@@ -181,10 +182,25 @@ func (s *Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook 
 
 // SaveSMSPart stores and reassembles concatenated SMS parts in the v2 schema
 // keyed by card_iccid (falling back to p.LineID when p.CardICCID is empty).
+// Contradictory SIM evidence is rejected before writing to SQLite.
 func (s *V2Store) SaveSMSPart(ctx context.Context, p SMSPart, now time.Time, hook OutboxHook, opts ...PartOption) (PartResult, error) {
-	if strings.TrimSpace(p.CardICCID) != "" {
-		p.LineID = strings.TrimSpace(p.CardICCID)
+	cardICCID := strings.TrimSpace(p.CardICCID)
+	if cardICCID == "" {
+		cardICCID = strings.TrimSpace(p.LineID)
 	}
+	if cardICCID == "" {
+		return PartResult{}, ErrEmptyLineID
+	}
+	if strings.HasPrefix(cardICCID, "unassigned:") {
+		return PartResult{}, ErrInvalidTarget
+	}
+	sim := strings.TrimSpace(p.SIM)
+	if sim == "" {
+		p.SIM = iccidSHA256Hex(cardICCID)
+	} else if !strings.EqualFold(sim, iccidSHA256Hex(cardICCID)) && sim != cardICCID {
+		return PartResult{}, fmt.Errorf("%w: card=%s", ErrSIMOwnerMismatch, cardICCID)
+	}
+	p.LineID = cardICCID
 	return saveSMSPartWithCol(ctx, s.db, "card_iccid", p, now, hook, opts...)
 }
 
@@ -226,7 +242,7 @@ func saveSMSPartWithCol(ctx context.Context, db *sql.DB, ownerCol string, p SMSP
 	if err != nil {
 		return res, err
 	}
-	if err := settled.expireWithCol(ctx, tx, ownerCol); err != nil {
+	if err := settled.expireWithCol(ctx, tx, ownerCol, now); err != nil {
 		return res, err
 	}
 	res.Messages, res.Expired = settled.messages, settled.expired
@@ -271,7 +287,7 @@ func saveSMSPartWithCol(ctx context.Context, db *sql.DB, ownerCol string, p SMSP
 	var open []storedPart
 	for _, o := range waitingNow {
 		if replaceable(waitingNow, o, me) {
-			m, err := assembleWithCol(ctx, tx, ownerCol, k, []storedPart{o})
+			m, err := assembleWithCol(ctx, tx, ownerCol, k, []storedPart{o}, now)
 			if err != nil {
 				return res, err
 			}
@@ -293,7 +309,7 @@ func saveSMSPartWithCol(ctx context.Context, db *sql.DB, ownerCol string, p SMSP
 	}
 	res.Inserted = true
 	if parts := completeSet(append(open, me), me, k.n); parts != nil {
-		m, err := assembleWithCol(ctx, tx, ownerCol, k, parts)
+		m, err := assembleWithCol(ctx, tx, ownerCol, k, parts, now)
 		if err != nil {
 			return res, err
 		}
@@ -656,7 +672,7 @@ func joinText(run []storedPart) string {
 	return b.String()
 }
 
-func assembleWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey, parts []storedPart) (*Message, error) {
+func assembleWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey, parts []storedPart, persistedAt time.Time) (*Message, error) {
 	incomplete := len(parts) < k.n
 	var body strings.Builder
 	if incomplete {
@@ -715,8 +731,19 @@ func assembleWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey
 		}
 		digest := sha256.Sum256([]byte(seed))
 		m.DedupKey = "concat-" + hex.EncodeToString(digest[:16])
-		r, err := tx.ExecContext(ctx, `INSERT INTO messages (id, `+ownerCol+`, direction, peer, body, status, dedup_key, read, incomplete, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (dedup_key) DO NOTHING`,
-			m.ID, m.LineID, m.Direction, m.Peer, m.Body, m.Status, m.DedupKey, boolInt(m.Read), boolInt(m.Incomplete), m.CreatedAt.UnixMilli())
+		var r sql.Result
+		var err error
+		if ownerCol == "card_iccid" {
+			pMs := persistedAt.UTC().UnixMilli()
+			if persistedAt.IsZero() {
+				pMs = time.Now().UTC().UnixMilli()
+			}
+			r, err = tx.ExecContext(ctx, `INSERT INTO messages (id, card_iccid, direction, peer, body, status, dedup_key, read, incomplete, created_at, persisted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (dedup_key) DO NOTHING`,
+				m.ID, m.LineID, m.Direction, m.Peer, m.Body, m.Status, m.DedupKey, boolInt(m.Read), boolInt(m.Incomplete), m.CreatedAt.UnixMilli(), pMs)
+		} else {
+			r, err = tx.ExecContext(ctx, `INSERT INTO messages (id, `+ownerCol+`, direction, peer, body, status, dedup_key, read, incomplete, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (dedup_key) DO NOTHING`,
+				m.ID, m.LineID, m.Direction, m.Peer, m.Body, m.Status, m.DedupKey, boolInt(m.Read), boolInt(m.Incomplete), m.CreatedAt.UnixMilli())
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -799,7 +826,7 @@ func sweepSMSPartsWithCol(ctx context.Context, db *sql.DB, ownerCol, ownerID, si
 		all.due = append(all.due, settled.due...)
 		next = earliest(next, n)
 	}
-	if err := all.expireWithCol(ctx, tx, ownerCol); err != nil {
+	if err := all.expireWithCol(ctx, tx, ownerCol, now); err != nil {
 		return res, err
 	}
 	res.Messages, res.Expired = all.messages, all.expired
@@ -858,11 +885,11 @@ type dueParts struct {
 	parts    []storedPart
 }
 
-func (s *settledKey) expireWithCol(ctx context.Context, tx *sql.Tx, ownerCol string) error {
+func (s *settledKey) expireWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, persistedAt time.Time) error {
 	sort.SliceStable(s.due, func(i, j int) bool { return s.due[i].deadline < s.due[j].deadline })
 	for _, d := range s.due {
 		for _, msg := range splitExpired(d.parts) {
-			m, err := assembleWithCol(ctx, tx, ownerCol, d.key, msg)
+			m, err := assembleWithCol(ctx, tx, ownerCol, d.key, msg, persistedAt)
 			if err != nil {
 				return err
 			}
@@ -878,7 +905,7 @@ func settleKeyWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKe
 	var out settledKey
 	groups, rest := completeGroups(parts, k.n)
 	for _, g := range groups {
-		m, err := assembleWithCol(ctx, tx, ownerCol, k, g)
+		m, err := assembleWithCol(ctx, tx, ownerCol, k, g, now)
 		if err != nil {
 			return out, time.Time{}, err
 		}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -81,7 +82,9 @@ var V2SchemaStatements = []string{
 		last_seen_at           INTEGER,
 		created_at             INTEGER NOT NULL,
 		updated_at             INTEGER NOT NULL,
-		CHECK (NOT (needs_review = 1 AND auto_start = 1))
+		CHECK (NOT (needs_review = 1 AND auto_start = 1)),
+		CHECK (NOT (archived_unassigned = 1 AND auto_start = 1)),
+		CHECK (NOT (iccid LIKE 'unassigned:%' AND auto_start = 1))
 	)`,
 	`CREATE TABLE IF NOT EXISTS euiccs (
 		eid              TEXT PRIMARY KEY,
@@ -142,7 +145,8 @@ var V2SchemaStatements = []string{
 		dedup_key      TEXT UNIQUE,
 		read           INTEGER NOT NULL DEFAULT 0,
 		incomplete     INTEGER NOT NULL DEFAULT 0,
-		created_at     INTEGER NOT NULL
+		created_at     INTEGER NOT NULL,
+		persisted_at   INTEGER NOT NULL DEFAULT 0
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_v2_messages_card_created ON messages(card_iccid, created_at DESC)`,
 	`CREATE TABLE IF NOT EXISTS sms_parts (
@@ -298,6 +302,26 @@ func BuildReaderKey(usbPath, serialNo string, slotNo int) (key string, ambiguous
 		return fmt.Sprintf("serial:%s#%d", sn, slotNo), false
 	}
 	return "", true
+}
+
+func isTwoHex(s string) bool {
+	if len(s) != 2 {
+		return false
+	}
+	_, err := strconv.ParseUint(s, 16, 16)
+	return err == nil
+}
+
+// parsePCSCSlotFromName mirrors pcsc-lite 2.3.3 readerfactory.c ("<inst> <slot>").
+func parsePCSCSlotFromName(name string) (int, bool) {
+	fields := strings.Fields(strings.TrimSpace(name))
+	if len(fields) >= 3 && isTwoHex(fields[len(fields)-2]) && isTwoHex(fields[len(fields)-1]) {
+		v, err := strconv.ParseUint(fields[len(fields)-1], 16, 16)
+		if err == nil {
+			return int(v), true
+		}
+	}
+	return 0, false
 }
 
 type Reader struct {
@@ -688,6 +712,27 @@ func (s *V2Store) UpdateSimCardPolicy(iccid string, expectedVersion int64, patch
 	if iccid == "" {
 		return SimCard{}, errors.New("store: card iccid is required")
 	}
+	cur, err := s.GetSimCard(iccid)
+	if err != nil {
+		return SimCard{}, err
+	}
+	if cur.PolicyVersion != expectedVersion {
+		return cur, fmt.Errorf("%w: expected %d, current %d", ErrVersionConflict, expectedVersion, cur.PolicyVersion)
+	}
+	nextAutoStart := cur.AutoStart
+	if patch.AutoStart != nil {
+		nextAutoStart = *patch.AutoStart
+	}
+	nextNeedsReview := cur.NeedsReview
+	if patch.NeedsReview != nil {
+		nextNeedsReview = *patch.NeedsReview
+	}
+	if nextAutoStart && (cur.ArchivedUnassigned || strings.HasPrefix(iccid, "unassigned:")) {
+		return cur, ErrInvalidTarget
+	}
+	if nextAutoStart && nextNeedsReview {
+		return cur, ErrCardNeedsReview
+	}
 	sets := []string{"policy_version=policy_version+1", "updated_at=?"}
 	args := []any{time.Now().UTC().UnixMilli()}
 	if patch.Name != nil {
@@ -742,21 +787,34 @@ func (s *V2Store) UpdateSimCardPolicy(iccid string, expectedVersion int64, patch
 		sets = append(sets, "fallback_to_reader_ext=?")
 		args = append(args, boolInt(*patch.FallbackToReaderExt))
 	}
+	where := `iccid=? AND policy_version=?`
+	if nextAutoStart {
+		where += ` AND archived_unassigned=0 AND needs_review=0 AND iccid NOT LIKE 'unassigned:%'`
+	}
 	args = append(args, iccid, expectedVersion)
-	res, err := s.db.Exec(`UPDATE sim_cards SET `+strings.Join(sets, ", ")+` WHERE iccid=? AND policy_version=?`, args...)
+	res, err := s.db.Exec(`UPDATE sim_cards SET `+strings.Join(sets, ", ")+` WHERE `+where, args...)
 	if err != nil {
-		return SimCard{}, err
+		return cur, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return SimCard{}, err
+		return cur, err
 	}
 	if n == 0 {
-		cur, gErr := s.GetSimCard(iccid)
+		latest, gErr := s.GetSimCard(iccid)
 		if gErr != nil {
-			return SimCard{}, gErr
+			return cur, gErr
 		}
-		return cur, fmt.Errorf("%w: expected %d, current %d", ErrVersionConflict, expectedVersion, cur.PolicyVersion)
+		if latest.PolicyVersion != expectedVersion {
+			return latest, fmt.Errorf("%w: expected %d, current %d", ErrVersionConflict, expectedVersion, latest.PolicyVersion)
+		}
+		if nextAutoStart && (latest.ArchivedUnassigned || strings.HasPrefix(iccid, "unassigned:")) {
+			return latest, ErrInvalidTarget
+		}
+		if nextAutoStart && nextNeedsReview {
+			return latest, ErrCardNeedsReview
+		}
+		return latest, ErrVersionConflict
 	}
 	return s.GetSimCard(iccid)
 }

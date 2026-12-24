@@ -176,30 +176,7 @@ func TestStoreLegacyLinesMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`CREATE TABLE lines (
-		id TEXT PRIMARY KEY,
-		name TEXT NOT NULL,
-		enabled INTEGER NOT NULL DEFAULT 0,
-		reader_port TEXT NOT NULL DEFAULT '',
-		reader_name TEXT NOT NULL DEFAULT '',
-		iccid TEXT NOT NULL DEFAULT '',
-		imsi TEXT NOT NULL DEFAULT '',
-		mcc TEXT NOT NULL DEFAULT '',
-		mnc TEXT NOT NULL DEFAULT '',
-		msisdn TEXT NOT NULL DEFAULT '',
-		smsc TEXT NOT NULL DEFAULT '',
-		imei TEXT NOT NULL DEFAULT '',
-		pin TEXT NOT NULL DEFAULT '',
-		epdg_override TEXT NOT NULL DEFAULT '',
-		apn_override TEXT NOT NULL DEFAULT '',
-		carrier_overrides_yaml TEXT NOT NULL DEFAULT '',
-		proxy_mode TEXT NOT NULL DEFAULT 'auto',
-		proxy_id TEXT NOT NULL DEFAULT '',
-		sip_username TEXT NOT NULL UNIQUE,
-		sip_password TEXT NOT NULL,
-		created_at INTEGER NOT NULL,
-		updated_at INTEGER NOT NULL
-	);
+	_, err = db.Exec(earlyV1SchemaSQL + `
 	INSERT INTO lines (id, name, enabled, reader_port, sip_username, sip_password, created_at, updated_at)
 	VALUES ('line-old', 'LegacyLine', 1, '1-12', 'sim_old', 'pw_old', 1000, 1000);`)
 	if err != nil {

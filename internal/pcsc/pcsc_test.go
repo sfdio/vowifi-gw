@@ -492,3 +492,92 @@ func TestQueuedOperationReverifiesTargetAfterLock(t *testing.T) {
 	default:
 	}
 }
+
+type movedNameBackend struct {
+	moved  bool
+	seen   chan struct{}
+	opened bool
+	fn     func() (string, bool)
+}
+
+func (b *movedNameBackend) Available() bool { return true }
+func (b *movedNameBackend) ListReaders(context.Context) ([]RawReader, error) {
+	port, wasMoved := b.fn()
+	if !wasMoved {
+		select {
+		case b.seen <- struct{}{}:
+		default:
+		}
+	}
+	return []RawReader{{Name: "Same 00 00", USBPath: port, CardPresent: true}}, nil
+}
+func (b *movedNameBackend) Open(context.Context, string) (Card, error) {
+	b.opened = true
+	return nil, errors.New("unexpected Open")
+}
+
+func TestQueuedNameSelectorRejectsPortMove(t *testing.T) {
+	moved := make(chan struct{})
+	b := &movedNameBackend{
+		seen: make(chan struct{}, 1),
+		fn: func() (string, bool) {
+			select {
+			case <-moved:
+				return "1-12", true
+			default:
+				return "1-9", false
+			}
+		},
+	}
+	svc := NewWithBackend(b)
+	done := make(chan error, 1)
+	err := svc.WithReaderLock("usb:1-9#0", func() error {
+		go func() {
+			_, rErr := svc.ReadICCID(context.Background(), Selector{Name: "Same 00 00"})
+			done <- rErr
+		}()
+		select {
+		case <-b.seen:
+		case <-time.After(2 * time.Second):
+			return errors.New("lookup timeout")
+		}
+		close(moved)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rErr := <-done:
+		if !errors.Is(rErr, ErrReaderChanged) {
+			t.Fatalf("expected ErrReaderChanged, got %v", rErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("operation timeout")
+	}
+	if b.opened {
+		t.Fatal("queued name-only selector must not follow device to new port")
+	}
+}
+
+func TestAmbiguousDuplicateSerialWatchStabilityAndDisambiguation(t *testing.T) {
+	a := []RawReader{
+		{Name: "X 00 00", SerialNo: "Shared", CardPresent: true},
+		{Name: "X 01 00", SerialNo: "Shared", CardPresent: false},
+	}
+	b := []RawReader{a[1], a[0]}
+	if ev := DiffReaderSnapshots(a, a); len(ev) != 0 {
+		t.Fatalf("expected 0 events on identical ambiguous snapshot, got %+v", ev)
+	}
+	if ev := DiffReaderSnapshots(a, b); len(ev) != 0 {
+		t.Fatalf("expected 0 events on reordered ambiguous snapshot, got %+v", ev)
+	}
+	resolved := []RawReader{
+		{Name: "X 00 00", USBPath: "1-9", SerialNo: "Shared", CardPresent: true},
+		{Name: "X 01 00", USBPath: "1-12", SerialNo: "Shared", CardPresent: false},
+	}
+	ev := DiffReaderSnapshots(a, resolved)
+	if len(ev) < 2 {
+		t.Fatalf("expected reader_added events after disambiguation, got %+v", ev)
+	}
+}
