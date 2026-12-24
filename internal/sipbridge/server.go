@@ -60,10 +60,21 @@ type activeCall struct {
 	remoteAddr      string
 	advIP           string
 	cseq            uint32
+	lastRemoteCSeq  uint32
 	transport       string
 	rtpConn         *net.UDPConn
 	rtpPort         int
 	bridge          *RTPBridge
+	sdpSessionID    uint32
+	sdpVersion      uint32
+	codecPT         byte
+	dtmfPT          byte
+	hasDTMF         bool
+	mediaDir        string
+	lastAnswerSDP   []byte
+	reinviteCSeq    uint32
+	reinviteRespSDP []byte
+	reinviteAckCh   chan struct{}
 	cancel          context.CancelFunc
 	ackCh           chan struct{}
 	ackOnce         sync.Once
@@ -586,6 +597,12 @@ func (s *Server) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 }
 
 func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
+	if to := req.To(); to != nil {
+		if tag, hasTag := to.Params.Get("tag"); hasTag && strings.TrimSpace(tag) != "" {
+			s.handleReinvite(req, tx)
+			return
+		}
+	}
 	lineID, _, ok := s.authenticateRequest(req, tx)
 	if !ok {
 		return
@@ -617,7 +634,11 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 		callCancel()
 		_ = rtpConn.Close()
 		s.pool.Release(rtpPort)
-		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusTemporarilyUnavailable, err.Error(), nil))
+		status := sip.StatusTemporarilyUnavailable
+		if strings.Contains(strings.ToLower(err.Error()), "active call") || strings.Contains(strings.ToLower(err.Error()), "busy") {
+			status = sip.StatusBusyHere
+		}
+		_ = tx.Respond(sip.NewResponseFromRequest(req, status, err.Error(), nil))
 		return
 	}
 
@@ -674,6 +695,19 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	s.calls[callID] = ac
 	s.mu.Unlock()
 
+	sdpAnswer := BuildSDPAnswer(advIP, rtpPort, sessID, remoteSDP.PayloadType, dtmfPT, remoteSDP.HasDTMF)
+	s.mu.Lock()
+	ac.lastRemoteCSeq = initialCSeq
+	ac.rtpPort = rtpPort
+	ac.sdpSessionID = sessID
+	ac.sdpVersion = sessID
+	ac.codecPT = remoteSDP.PayloadType
+	ac.dtmfPT = dtmfPT
+	ac.hasDTMF = remoteSDP.HasDTMF
+	ac.mediaDir = "sendrecv"
+	ac.lastAnswerSDP = append([]byte(nil), sdpAnswer...)
+	s.mu.Unlock()
+
 	s.emitLog("info", lineID, fmt.Sprintf("SIP outbound INVITE -> %s from %s (%s, adv=%s, codec=%s, sdp=%s:%d, initial_peer=%s)",
 		dest, req.Source(), strings.ToUpper(transportLower), advIP, remoteSDP.Codec, remoteSDP.IP, remoteSDP.Port, peerAddr.String()))
 
@@ -684,8 +718,6 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 			_ = s.controller.Hangup(s.ctx, lineID)
 		}()
 	})
-
-	sdpAnswer := BuildSDPAnswer(advIP, rtpPort, sessID, remoteSDP.PayloadType, dtmfPT, remoteSDP.HasDTMF)
 
 	earlySent := false
 	ringSent := false
@@ -846,13 +878,234 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	}
 }
 
+func (s *Server) handleReinvite(req *sip.Request, tx sip.ServerTransaction) {
+	callID := ""
+	if h := req.CallID(); h != nil {
+		callID = h.Value()
+	}
+	toTag := ""
+	if to := req.To(); to != nil {
+		toTag, _ = to.Params.Get("tag")
+	}
+	fromTag := ""
+	if from := req.From(); from != nil {
+		fromTag, _ = from.Params.Get("tag")
+	}
+	var cseq uint32
+	if h := req.CSeq(); h != nil {
+		cseq = h.SeqNo
+	}
+
+	s.mu.Lock()
+	ac := s.calls[callID]
+	if ac == nil || ac.closed || ac.localTag != toTag || ac.remoteTag != fromTag {
+		s.mu.Unlock()
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusCallTransactionDoesNotExists, "Call/Transaction Does Not Exist", nil))
+		return
+	}
+	if cseq > 0 && cseq == ac.reinviteCSeq && ac.reinviteRespSDP != nil {
+		cachedSDP := append([]byte(nil), ac.reinviteRespSDP...)
+		advIP := ac.advIP
+		transportLower := ac.transport
+		s.mu.Unlock()
+		if advIP == "" {
+			advIP = s.advertiseIP(req.Source())
+		}
+		if transportLower == "" {
+			transportLower = strings.ToLower(strings.TrimSpace(req.Transport()))
+			if transportLower == "" {
+				transportLower = "udp"
+			}
+		}
+		dupOK := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", cachedSDP)
+		dupOK.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		dupOK.AppendHeader(sip.NewHeader("Contact", fmt.Sprintf("<sip:%s@%s:%d;transport=%s>", req.Recipient.User, advIP, s.ListenPort(), transportLower)))
+		dupOK.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS"))
+		_ = tx.Respond(dupOK)
+		return
+	}
+	if cseq == 0 || cseq <= ac.lastRemoteCSeq {
+		s.mu.Unlock()
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusInternalServerError, "Invalid CSeq", nil))
+		return
+	}
+	lineID := ac.lineID
+	advIP := ac.advIP
+	rtpPort := ac.rtpPort
+	sessID := ac.sdpSessionID
+	curVer := ac.sdpVersion
+	curCodec := ac.codecPT
+	curDTMF := ac.dtmfPT
+	curHasDTMF := ac.hasDTMF
+	lastSDP := append([]byte(nil), ac.lastAnswerSDP...)
+	bridge := ac.bridge
+	transportLower := ac.transport
+	s.mu.Unlock()
+
+	if advIP == "" {
+		advIP = s.advertiseIP(req.Source())
+	}
+	if transportLower == "" {
+		transportLower = strings.ToLower(strings.TrimSpace(req.Transport()))
+		if transportLower == "" {
+			transportLower = "udp"
+		}
+	}
+
+	body := req.Body()
+	var (
+		answerSDP []byte
+		newVer    = curVer
+		chosenPT  = curCodec
+		dtmfPT    = curDTMF
+		hasDTMF   = curHasDTMF
+		answerDir = "sendrecv"
+		held      bool
+		peer      *net.UDPAddr
+		hasPeer   bool
+	)
+	if len(body) == 0 {
+		answerSDP = lastSDP
+	} else {
+		remoteSDP, err := ParseSDP(body)
+		if err != nil {
+			s.emitLog("warn", lineID, "SIP re-INVITE SDP rejected (488): "+err.Error())
+			s.mu.Lock()
+			if !ac.closed && cseq > ac.lastRemoteCSeq {
+				ac.lastRemoteCSeq = cseq
+			}
+			s.mu.Unlock()
+			_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusNotAcceptableHere, err.Error(), nil))
+			return
+		}
+		// Keep the previously negotiated codec if still offered; otherwise switch to first supported.
+		chosenPT = remoteSDP.PayloadType
+		for _, pt := range remoteSDP.OfferedCodecs {
+			if pt == curCodec {
+				chosenPT = curCodec
+				break
+			}
+		}
+		dtmfPT = curDTMF
+		hasDTMF = remoteSDP.HasDTMF
+		if hasDTMF {
+			dtmfPT = remoteSDP.DTMFPT
+		}
+		parsedIP := net.ParseIP(strings.TrimSpace(remoteSDP.IP))
+		unspecified := parsedIP == nil || parsedIP.IsUnspecified()
+		switch {
+		case unspecified || remoteSDP.Direction == "inactive":
+			answerDir = "inactive"
+			held = true
+		case remoteSDP.Direction == "sendonly":
+			answerDir = "recvonly"
+			held = true
+		case remoteSDP.Direction == "recvonly":
+			answerDir = "sendonly"
+			held = false
+		default:
+			answerDir = "sendrecv"
+			held = false
+		}
+		if !unspecified {
+			peer = resolveInitialRTPPeer(remoteSDP.IP, remoteSDP.Port, req.Source())
+			hasPeer = true
+		}
+		newVer = curVer + 1
+		answerSDP = BuildSDPAnswerWithDir(advIP, rtpPort, sessID, newVer, chosenPT, dtmfPT, hasDTMF, answerDir)
+	}
+
+	ok200 := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", answerSDP)
+	ok200.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	ok200.AppendHeader(sip.NewHeader("Contact", fmt.Sprintf("<sip:%s@%s:%d;transport=%s>", req.Recipient.User, advIP, s.ListenPort(), transportLower)))
+	ok200.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS"))
+
+	ackCh := make(chan struct{})
+	s.mu.Lock()
+	if ac.closed {
+		s.mu.Unlock()
+		_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusCallTransactionDoesNotExists, "Call ended", nil))
+		return
+	}
+	ac.lastRemoteCSeq = cseq
+	ac.reinviteCSeq = cseq
+	ac.reinviteRespSDP = append([]byte(nil), answerSDP...)
+	ac.reinviteAckCh = ackCh
+	if len(body) > 0 {
+		ac.sdpVersion = newVer
+		ac.codecPT = chosenPT
+		ac.dtmfPT = dtmfPT
+		ac.hasDTMF = hasDTMF
+		ac.mediaDir = answerDir
+		ac.lastAnswerSDP = append([]byte(nil), answerSDP...)
+	}
+	if contact := req.Contact(); contact != nil && contact.Address.Host != "" {
+		ac.remoteURI = rewriteURIAddr(contact.Address, req.Source())
+	}
+	s.mu.Unlock()
+
+	if bridge != nil && len(body) > 0 {
+		if hasPeer {
+			bridge.SetRemote(peer, chosenPT, dtmfPT)
+		}
+		bridge.SetHold(held)
+	}
+	if err := tx.Respond(ok200); err != nil {
+		s.emitLog("warn", lineID, "SIP re-INVITE 200 OK send failed: "+err.Error())
+		return
+	}
+	if len(body) > 0 {
+		s.emitLog("info", lineID, fmt.Sprintf("SIP re-INVITE accepted (cseq=%d, dir=%s, held=%v, pt=%d)", cseq, answerDir, held, chosenPT))
+	} else {
+		s.emitLog("info", lineID, fmt.Sprintf("SIP offerless re-INVITE accepted (cseq=%d)", cseq))
+	}
+
+	if transportLower != "udp" {
+		return
+	}
+	interval := 500 * time.Millisecond
+	deadline := time.Now().Add(32 * time.Second)
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ackCh:
+			return
+		case <-tx.Acks():
+			return
+		case <-tx.Done():
+			return
+		case <-timer.C:
+			if s.isCallClosed(callID) || !time.Now().Before(deadline) {
+				return
+			}
+			_ = tx.Respond(ok200)
+			interval *= 2
+			if interval > 4*time.Second {
+				interval = 4 * time.Second
+			}
+			timer.Reset(interval)
+		}
+	}
+}
+
 func (s *Server) handleAck(req *sip.Request, _ sip.ServerTransaction) {
 	if h := req.CallID(); h != nil {
-		s.mu.RLock()
+		s.mu.Lock()
 		ac := s.calls[h.Value()]
-		s.mu.RUnlock()
+		var reinviteAck chan struct{}
 		if ac != nil {
 			ac.markAcked()
+			if ac.reinviteAckCh != nil {
+				reinviteAck = ac.reinviteAckCh
+				ac.reinviteAckCh = nil
+			}
+		}
+		s.mu.Unlock()
+		if reinviteAck != nil {
+			close(reinviteAck)
 		}
 	}
 }
@@ -1172,6 +1425,13 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 					s.mu.Lock()
 					ac.bridge = bridge
 					ac.rtpConn = nil
+					ac.sdpSessionID = sessID
+					ac.sdpVersion = sessID
+					ac.codecPT = remoteSDP.PayloadType
+					ac.dtmfPT = dtmfPT
+					ac.hasDTMF = remoteSDP.HasDTMF
+					ac.mediaDir = "sendrecv"
+					ac.lastAnswerSDP = append([]byte(nil), sdpOffer...)
 					s.mu.Unlock()
 					bridge.Start()
 					answered = true

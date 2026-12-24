@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
@@ -257,5 +258,156 @@ esac
 	}
 	if !strings.Contains(logs, "ARGS=profile delete 8944110000000000001") {
 		t.Fatalf("expected delete call, logs:\n%s", logs)
+	}
+}
+
+type matcherLineCoord struct {
+	mu      sync.Mutex
+	stopped []string
+	resumed []string
+	matched []string
+}
+
+func (f *matcherLineCoord) ActiveLinesForReader(port, _ string) []string {
+	if port == "1-9" {
+		return []string{"line-a"}
+	}
+	return nil
+}
+
+func (f *matcherLineCoord) StopLinesForReader(port, _ string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if port == "1-9" {
+		f.stopped = append(f.stopped, "line-a")
+		return []string{"line-a"}
+	}
+	return nil
+}
+
+func (f *matcherLineCoord) ResumeLines(_ context.Context, ids []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumed = append(f.resumed, ids...)
+}
+
+func (f *matcherLineCoord) ResumeMatchingLinesForReader(_ context.Context, port, _, iccid string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.matched = append(f.matched, port+":"+iccid)
+	return []string{"line-b"}
+}
+
+func TestFailedOperationDoesNotLeaveLineStopped(t *testing.T) {
+	// 1. Unavailable lpac must fail preflight before pausing any line.
+	for _, action := range []string{"disable", "delete"} {
+		t.Run("unavailable_"+action, func(t *testing.T) {
+			c := &fakeLineCoord{}
+			mgr := NewManager(nil, nil, c, filepath.Join(t.TempDir(), "missing-lpac"), nil)
+			var err error
+			if action == "disable" {
+				_, err = mgr.DisableProfile(context.Background(), Target{ReaderPort: "1-9"}, "89000000000000000001", true)
+			} else {
+				_, err = mgr.DeleteProfile(context.Background(), Target{ReaderPort: "1-9"}, "89000000000000000001", "", false)
+			}
+			if err == nil {
+				t.Fatal("expected unavailable lpac error")
+			}
+			c.mu.Lock()
+			stopped := len(c.stopped)
+			c.mu.Unlock()
+			if stopped != 0 {
+				t.Fatalf("expected 0 stopped lines on preflight failure, got %d", stopped)
+			}
+		})
+	}
+
+	// 2. Failing lpac execution after pause must trigger matched resume recovery.
+	dir := t.TempDir()
+	failScript := filepath.Join(dir, "fail-lpac.sh")
+	body := `#!/bin/sh
+if [ "$1" = "version" ]; then
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":"2.3.0"}}'
+  exit 0
+fi
+if [ "$1 $2" = "driver apdu" ]; then
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"env":"0","name":"Reader 00 00"}]}}'
+  exit 0
+fi
+echo '{"type":"lpa","payload":{"code":-1,"message":"simulated_failure","data":null}}'
+exit 1
+`
+	if err := os.WriteFile(failScript, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pcscSvc := pcsc.NewWithBackend(&fakePCSCBackend{
+		readers: []pcsc.RawReader{{Name: "Reader 00 00", Index: 0, USBPath: "1-9", CardPresent: true}},
+	})
+	coord := &matcherLineCoord{}
+	mgr := NewManager(pcscSvc, fakeProxyResolver{}, coord, failScript, nil)
+	if _, err := mgr.DisableProfile(context.Background(), Target{ReaderPort: "1-9"}, "89000000000000000001", true); err == nil {
+		t.Fatal("expected disable failure")
+	}
+	if _, err := mgr.DeleteProfile(context.Background(), Target{ReaderPort: "1-9"}, "89000000000000000001", "", false); err == nil {
+		t.Fatal("expected delete failure")
+	}
+	// Wait for 1.5s deferred matched resume.
+	done := false
+	for i := 0; i < 40; i++ {
+		coord.mu.Lock()
+		n := len(coord.matched)
+		coord.mu.Unlock()
+		if n >= 2 {
+			done = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !done {
+		t.Fatalf("expected ResumeMatchingLinesForReader called twice after failed disable/delete")
+	}
+}
+
+func TestEnableProfileUsesCardMatcher(t *testing.T) {
+	dir := t.TempDir()
+	okScript := filepath.Join(dir, "ok-lpac.sh")
+	body := `#!/bin/sh
+if [ "$1" = "version" ]; then
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":"2.3.0"}}'
+  exit 0
+fi
+if [ "$1 $2" = "driver apdu" ]; then
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"env":"0","name":"Reader 00 00"}]}}'
+  exit 0
+fi
+echo '{"type":"lpa","payload":{"code":0,"message":"success","data":null}}'
+`
+	if err := os.WriteFile(okScript, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pcscSvc := pcsc.NewWithBackend(&fakePCSCBackend{
+		readers: []pcsc.RawReader{{Name: "Reader 00 00", Index: 0, USBPath: "1-9", CardPresent: true}},
+	})
+	coord := &matcherLineCoord{}
+	mgr := NewManager(pcscSvc, fakeProxyResolver{}, coord, okScript, nil)
+	if _, err := mgr.EnableProfile(context.Background(), Target{ReaderPort: "1-9"}, "8944110000000000002", true); err != nil {
+		t.Fatalf("EnableProfile failed: %v", err)
+	}
+	ok := false
+	for i := 0; i < 40; i++ {
+		coord.mu.Lock()
+		mLen, rLen := len(coord.matched), len(coord.resumed)
+		coord.mu.Unlock()
+		if mLen > 0 {
+			if rLen != 0 {
+				t.Fatalf("EnableProfile must not blindly call ResumeLines, got resumed=%d", rLen)
+			}
+			ok = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ok {
+		t.Fatal("expected EnableProfile to call ResumeMatchingLinesForReader")
 	}
 }

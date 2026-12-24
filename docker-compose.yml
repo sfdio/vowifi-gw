@@ -14,8 +14,9 @@ services:
       VOWIFI_SIP_ADVERTISE_IP: "192.168.0.108"
       VOWIFI_RTP_START: "20000"
       VOWIFI_RTP_END: "20099"
-      # Optional: leave empty to disable WebUI login on trusted LAN/VPN.
-      VOWIFI_ADMIN_PASSWORD: ""
+      # Required in this example compose file. The binary still honors an
+      # explicit empty VOWIFI_ADMIN_PASSWORD for trusted local development.
+      VOWIFI_ADMIN_PASSWORD: "${VOWIFI_ADMIN_PASSWORD:?please set VOWIFI_ADMIN_PASSWORD}"
     volumes:
       - ./data:/data
       # Option A (standalone USB reader): uncomment devices below and let entrypoint start pcscd.

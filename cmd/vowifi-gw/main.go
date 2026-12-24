@@ -54,6 +54,7 @@ func main() {
 		logger.Error("create data dir failed", "dir", dataDir, "error", err)
 		os.Exit(1)
 	}
+	store.SetConcatDecoder(mobilecore.DecodeConcatUserData)
 	dbPath := filepath.Join(dataDir, "vowifi-gw.db")
 	st, err := store.Open(dbPath)
 	if err != nil {

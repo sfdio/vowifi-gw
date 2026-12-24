@@ -1,6 +1,7 @@
 package sipbridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -1463,5 +1464,235 @@ func TestRTPBridgeDownlinkComfortWarmupAndSmoothPlayout(t *testing.T) {
 	}
 	if st.TxUnderflows == 0 {
 		t.Fatalf("expected TxUnderflows > 0 after carrier PCM stopped, got %+v", st)
+	}
+}
+
+func TestUplinkPacketDurationAndReorder(t *testing.T) {
+	// 1. 10ms, 20ms, 30ms PCMA packets totaling 120ms must produce exact 6 non-silent 20ms PCM frames.
+	for _, ms := range []int{20, 10, 30} {
+		t.Run(fmt.Sprintf("ptime_%dms", ms), func(t *testing.T) {
+			open := func() *net.UDPConn {
+				c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return c
+			}
+			src, dst := open(), open()
+			defer src.Close()
+			dest := dst.LocalAddr().(*net.UDPAddr)
+			pcm := &fakePCM{readCh: make(chan []byte)}
+			b := NewRTPBridge(dst, dest.Port, nil, src.LocalAddr().(*net.UDPAddr), PayloadPCMA, 101, pcm, nil)
+			b.Start()
+			defer b.Close()
+
+			size := ms * 8
+			n := 120 / ms
+			for i := 0; i < n; i++ {
+				pkt := RTPPacket{
+					Sequence:    uint16(i),
+					Timestamp:   uint32(i * size),
+					SSRC:        1,
+					PayloadType: PayloadPCMA,
+					Payload:     bytes.Repeat([]byte{0xa0}, size),
+				}
+				if _, err := src.WriteToUDP(EncodeRTP(pkt), dest); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+			}
+			time.Sleep(260 * time.Millisecond)
+			pcm.mu.Lock()
+			nonempty := 0
+			for _, f := range pcm.written {
+				if pcmHasVoice(f) {
+					nonempty++
+				}
+			}
+			pcm.mu.Unlock()
+			if nonempty != 6 {
+				t.Fatalf("%d valid packets (%d ms), expected 6 non-silent PCM frames, got %d", n, n*ms, nonempty)
+			}
+		})
+	}
+
+	// 2. Unit-test pre-decode rtpReorderQueue: out-of-order delivery & duplicate filtering.
+	rq := newRTPReorderQueue(30*time.Millisecond, 8)
+	now := time.Now()
+	p0 := RTPPacket{SSRC: 42, PayloadType: PayloadG722, Sequence: 100, Timestamp: 0}
+	p1 := RTPPacket{SSRC: 42, PayloadType: PayloadG722, Sequence: 101, Timestamp: 160}
+	p2 := RTPPacket{SSRC: 42, PayloadType: PayloadG722, Sequence: 102, Timestamp: 320}
+	ready, reset, gap := rq.push(p0, now)
+	if !reset || gap || len(ready) != 1 || ready[0].Sequence != 100 {
+		t.Fatalf("expected p0 initial emit: ready=%v reset=%v gap=%v", ready, reset, gap)
+	}
+	// Duplicate p0 dropped.
+	if ready, _, _ := rq.push(p0, now); len(ready) != 0 {
+		t.Fatalf("expected dup p0 dropped, got %v", ready)
+	}
+	// Out-of-order p2 held.
+	if ready, _, _ := rq.push(p2, now); len(ready) != 0 {
+		t.Fatalf("expected out-of-order p2 buffered, got %v", ready)
+	}
+	// Duplicate buffered p2 dropped.
+	if ready, _, _ := rq.push(p2, now); len(ready) != 0 {
+		t.Fatalf("expected dup buffered p2 dropped, got %v", ready)
+	}
+	// Missing p1 arrives -> emits [p1, p2] in order without gap!
+	ready, reset, gap = rq.push(p1, now.Add(5*time.Millisecond))
+	if reset || gap || len(ready) != 2 || ready[0].Sequence != 101 || ready[1].Sequence != 102 {
+		t.Fatalf("expected ordered [101, 102], got ready=%v reset=%v gap=%v", ready, reset, gap)
+	}
+	// Out-of-order p4 expires after maxWait -> emits with gap=true.
+	p4 := RTPPacket{SSRC: 42, PayloadType: PayloadG722, Sequence: 104, Timestamp: 640}
+	if ready, _, _ := rq.push(p4, now.Add(10*time.Millisecond)); len(ready) != 0 {
+		t.Fatalf("expected p4 buffered, got %v", ready)
+	}
+	exp, gap := rq.flushExpired(now.Add(50 * time.Millisecond))
+	if !gap || len(exp) != 1 || exp[0].Sequence != 104 {
+		t.Fatalf("expected p4 flushed with gap=true, got exp=%v gap=%v", exp, gap)
+	}
+}
+
+func TestInDialogReInviteHoldResumePortChangeAndReject488(t *testing.T) {
+	evCh := make(chan CallEvent, 4)
+	ctrl := &fakeController{
+		user: "sim_ri",
+		pass: "s3cr3t",
+		line: "line-ri",
+		onDial: func(_ context.Context, _, _ string) (PCMStream, <-chan CallEvent, error) {
+			return &fakePCM{readCh: make(chan []byte)}, evCh, nil
+		},
+	}
+	srv := startTestSIPServer(t, ctrl, 27800, 27810)
+
+	softConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer softConn.Close()
+	localPort := softConn.LocalAddr().(*net.UDPAddr).Port
+	callID := "reinvite-call-1"
+	fromTag := "ri1"
+	reqURI := fmt.Sprintf("sip:+18002428478@127.0.0.1:%d", srv.ListenPort())
+
+	_, srvAddr := sendAuthInvite(t, softConn, srv.ListenPort(), "sim_ri", "s3cr3t", "+18002428478", callID, fromTag, BuildSDPOffer("127.0.0.1", 29300, 1))
+	_, _ = readSIPResponse(t, softConn, 2*time.Second, 100)
+	evCh <- CallEvent{State: "active"}
+	r200, _ := readSIPResponse(t, softConn, 2*time.Second, 200)
+	toHdr := r200.To().Value()
+	ack200 := fmt.Sprintf(
+		"ACK %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-ack-ri;rport\r\n"+
+			"From: <sip:sim_ri@127.0.0.1:%d>;tag=%s\r\nTo: %s\r\n"+
+			"Call-ID: %s\r\nCSeq: 2 ACK\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+		reqURI, localPort, srv.ListenPort(), fromTag, toHdr, callID,
+	)
+	_, _ = softConn.WriteToUDP([]byte(ack200), srvAddr)
+	time.Sleep(30 * time.Millisecond)
+
+	sendReinv := func(cseq int, branch, to, sdp string) *sip.Response {
+		msg := fmt.Sprintf(
+			"INVITE %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=%s;rport\r\n"+
+				"From: <sip:sim_ri@127.0.0.1:%d>;tag=%s\r\nTo: %s\r\n"+
+				"Call-ID: %s\r\nCSeq: %d INVITE\r\nContact: <sip:sim_ri@127.0.0.1:%d;transport=udp>\r\n"+
+				"Max-Forwards: 70\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s",
+			reqURI, localPort, branch, srv.ListenPort(), fromTag, to, callID, cseq, localPort, len(sdp), sdp,
+		)
+		if _, err := softConn.WriteToUDP([]byte(msg), srvAddr); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				t.Fatalf("timed out waiting for response to branch=%s cseq=%d", branch, cseq)
+			}
+			parsed, _ := readSIPMessage(t, softConn, rem)
+			res, ok := parsed.(*sip.Response)
+			if !ok || res.StatusCode < 200 {
+				continue
+			}
+			if v := res.Via(); v != nil {
+				if b, ok := v.Params.Get("branch"); ok && b == branch {
+					return res
+				}
+			}
+		}
+	}
+	sendAck := func(cseq int, branch string) {
+		msg := fmt.Sprintf(
+			"ACK %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=%s;rport\r\n"+
+				"From: <sip:sim_ri@127.0.0.1:%d>;tag=%s\r\nTo: %s\r\n"+
+				"Call-ID: %s\r\nCSeq: %d ACK\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+			reqURI, localPort, branch, srv.ListenPort(), fromTag, toHdr, callID, cseq,
+		)
+		_, _ = softConn.WriteToUDP([]byte(msg), srvAddr)
+	}
+
+	// 1. Mismatched To tag -> 481.
+	badTo := "<" + reqURI + ">;tag=wrong-tag"
+	res481 := sendReinv(3, "z9hG4bK-ri-bad", badTo, string(BuildSDPOffer("127.0.0.1", 29300, 1)))
+	if res481.StatusCode != sip.StatusCallTransactionDoesNotExists {
+		t.Fatalf("expected 481 for mismatched To tag, got %d", res481.StatusCode)
+	}
+	sendAck(3, "z9hG4bK-ri-bad")
+
+	// 2. Hold (sendonly) -> 200 OK with a=recvonly and held=true.
+	holdSDP := strings.ReplaceAll(string(BuildSDPOffer("127.0.0.1", 29300, 2)), "a=sendrecv", "a=sendonly")
+	resHold := sendReinv(3, "z9hG4bK-ri-hold", toHdr, holdSDP)
+	if resHold.StatusCode != sip.StatusOK || !strings.Contains(string(resHold.Body()), "a=recvonly") {
+		t.Fatalf("expected 200 a=recvonly on hold, got %d body=%s", resHold.StatusCode, string(resHold.Body()))
+	}
+	sendAck(3, "z9hG4bK-ri-hold-ack")
+
+	srv.mu.RLock()
+	ac := srv.calls[callID]
+	bridge := ac.bridge
+	srv.mu.RUnlock()
+	bridge.mu.RLock()
+	isHeld := bridge.held
+	bridge.mu.RUnlock()
+	if !isHeld {
+		t.Fatal("expected bridge.held=true after sendonly re-INVITE")
+	}
+
+	// 3. Repeated CSeq 3 with new branch returns cached 200 OK with recvonly.
+	resDup := sendReinv(3, "z9hG4bK-ri-hold-dup", toHdr, holdSDP)
+	if resDup.StatusCode != sip.StatusOK || !strings.Contains(string(resDup.Body()), "a=recvonly") {
+		t.Fatalf("expected cached 200 recvonly on repeated CSeq, got %d", resDup.StatusCode)
+	}
+	sendAck(3, "z9hG4bK-ri-hold-dup-ack")
+
+	// 4. Resume (sendrecv) with new port 29444 -> 200 OK with a=sendrecv, peer updated, held=false.
+	resResume := sendReinv(4, "z9hG4bK-ri-res", toHdr, string(BuildSDPOffer("127.0.0.1", 29444, 3)))
+	if resResume.StatusCode != sip.StatusOK || !strings.Contains(string(resResume.Body()), "a=sendrecv") {
+		t.Fatalf("expected 200 a=sendrecv on resume, got %d body=%s", resResume.StatusCode, string(resResume.Body()))
+	}
+	sendAck(4, "z9hG4bK-ri-res-ack")
+	bridge.mu.RLock()
+	isHeld = bridge.held
+	peerStr := bridge.peer.String()
+	bridge.mu.RUnlock()
+	if isHeld || peerStr != "127.0.0.1:29444" {
+		t.Fatalf("expected held=false peer=127.0.0.1:29444 after resume, got held=%v peer=%s", isHeld, peerStr)
+	}
+
+	// 5. Lower CSeq -> 500.
+	res500 := sendReinv(2, "z9hG4bK-ri-old", toHdr, string(BuildSDPOffer("127.0.0.1", 29444, 3)))
+	if res500.StatusCode != sip.StatusInternalServerError {
+		t.Fatalf("expected 500 for stale CSeq, got %d", res500.StatusCode)
+	}
+
+	// 6. Unsupported codec -> 488 while preserving active call & bridge peer.
+	badSDP := "v=0\r\no=- 4 4 IN IP4 127.0.0.1\r\ns=x\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 29555 RTP/AVP 98\r\na=rtpmap:98 opus/48000/2\r\na=sendrecv\r\n"
+	res488 := sendReinv(5, "z9hG4bK-ri-488", toHdr, badSDP)
+	if res488.StatusCode != sip.StatusNotAcceptableHere {
+		t.Fatalf("expected 488 for unsupported codec, got %d", res488.StatusCode)
+	}
+	bridge.mu.RLock()
+	peerAfter := bridge.peer.String()
+	bridge.mu.RUnlock()
+	if peerAfter != "127.0.0.1:29444" || srv.isCallClosed(callID) {
+		t.Fatalf("expected active call preserved after 488, closed=%v peer=%s", srv.isCallClosed(callID), peerAfter)
 	}
 }

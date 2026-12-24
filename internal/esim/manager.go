@@ -23,6 +23,12 @@ type LineCoordinator interface {
 	ResumeLines(ctx context.Context, lineIDs []string)
 }
 
+// ReaderCardMatcher is optionally implemented by LineCoordinator so profile
+// switches only resume enabled lines whose bound ICCID matches the active card.
+type ReaderCardMatcher interface {
+	ResumeMatchingLinesForReader(ctx context.Context, usbPath, readerName, activeICCID string) []string
+}
+
 type ProxyResolver interface {
 	SOCKS5URLByID(proxyID string) (socksURL string, proxyName string, err error)
 }
@@ -458,6 +464,42 @@ func (m *Manager) scheduleResume(lineIDs []string) {
 	}()
 }
 
+func (m *Manager) scheduleResumeMatched(target Target, suspended []string, activeICCID string) {
+	if m.lines == nil {
+		return
+	}
+	if matcher, ok := m.lines.(ReaderCardMatcher); ok {
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			matcher.ResumeMatchingLinesForReader(ctx, target.ReaderPort, target.ReaderName, activeICCID)
+		}()
+		return
+	}
+	m.scheduleResume(suspended)
+}
+
+func (m *Manager) preflight(ctx context.Context, target Target, proxyID string) (pcsc.ReaderInfo, error) {
+	if !m.available {
+		return pcsc.ReaderInfo{}, errors.New("lpac binary is not available")
+	}
+	var reader pcsc.ReaderInfo
+	if m.pcsc != nil {
+		r, err := m.resolveReader(ctx, target)
+		if err != nil {
+			return pcsc.ReaderInfo{}, err
+		}
+		reader = r
+	}
+	if id := strings.TrimSpace(proxyID); id != "" && !strings.EqualFold(id, "direct") && m.proxies != nil {
+		if _, _, err := m.proxies.SOCKS5URLByID(id); err != nil {
+			return reader, err
+		}
+	}
+	return reader, nil
+}
+
 func parseChipInfo(raw json.RawMessage) ChipInfo {
 	info := ChipInfo{Raw: raw}
 	var doc struct {
@@ -581,6 +623,9 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (ActionResu
 		args = append(args, "-i", imei)
 	}
 
+	if _, err := m.preflight(ctx, req.Target, req.ProxyID); err != nil {
+		return ActionResult{}, err
+	}
 	suspended := m.pauseReaderLines(req.Target)
 	defer m.scheduleResume(suspended)
 
@@ -648,20 +693,23 @@ func (m *Manager) EnableProfile(ctx context.Context, target Target, id string, r
 	if refresh {
 		rf = "1"
 	}
+	if _, err := m.preflight(ctx, target, ""); err != nil {
+		return ActionResult{}, err
+	}
 	suspended := m.pauseReaderLines(target)
-	defer m.scheduleResume(suspended)
 
 	data, progress, _, err := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "enable", validID, rf)
 	if err != nil {
-		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended, ResumedLines: suspended}, err
+		m.scheduleResumeMatched(target, suspended, "")
+		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended}, err
 	}
+	m.scheduleResumeMatched(target, suspended, "")
 	return ActionResult{
 		OK:             true,
-		Message:        "Profile 已启用",
+		Message:        "Profile 已启用（将仅恢复与新激活 ICCID 匹配的已启用线路）",
 		Progress:       progress,
 		Data:           data,
 		SuspendedLines: suspended,
-		ResumedLines:   suspended,
 	}, nil
 }
 
@@ -674,9 +722,13 @@ func (m *Manager) DisableProfile(ctx context.Context, target Target, id string, 
 	if refresh {
 		rf = "1"
 	}
+	if _, err := m.preflight(ctx, target, ""); err != nil {
+		return ActionResult{}, err
+	}
 	suspended := m.pauseReaderLines(target)
 	data, progress, _, err := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "disable", validID, rf)
 	if err != nil {
+		m.scheduleResumeMatched(target, suspended, "")
 		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended}, err
 	}
 	return ActionResult{
@@ -695,6 +747,9 @@ func (m *Manager) SetNickname(ctx context.Context, target Target, iccid, nicknam
 	}
 	cleanName, err := ValidateNoControl(nickname, 64)
 	if err != nil {
+		return ActionResult{}, err
+	}
+	if _, err := m.preflight(ctx, target, ""); err != nil {
 		return ActionResult{}, err
 	}
 	suspended := m.pauseReaderLines(target)
@@ -719,9 +774,13 @@ func (m *Manager) DeleteProfile(ctx context.Context, target Target, id, proxyID 
 	if err != nil {
 		return ActionResult{}, err
 	}
+	if _, err := m.preflight(ctx, target, ""); err != nil {
+		return ActionResult{}, err
+	}
 	suspended := m.pauseReaderLines(target)
 	data, progress, _, err := m.runLPAC(ctx, target, "", true, 30*time.Second, "profile", "delete", validID)
 	if err != nil {
+		m.scheduleResumeMatched(target, suspended, "")
 		return ActionResult{OK: false, Progress: progress, SuspendedLines: suspended}, err
 	}
 	res := ActionResult{
@@ -738,6 +797,9 @@ func (m *Manager) DeleteProfile(ctx context.Context, target Target, id, proxyID 
 			res.Progress = append(res.Progress, nProg...)
 		}
 	}
+	if _, ok := m.lines.(ReaderCardMatcher); ok {
+		m.scheduleResumeMatched(target, suspended, "")
+	}
 	return res, nil
 }
 
@@ -752,6 +814,9 @@ func (m *Manager) ProcessNotifications(ctx context.Context, target Target, seq *
 		args = append(args, strconv.FormatUint(*seq, 10))
 	} else {
 		return ActionResult{}, errors.New("specify seq number or all=true")
+	}
+	if _, err := m.preflight(ctx, target, proxyID); err != nil {
+		return ActionResult{}, err
 	}
 	suspended := m.pauseReaderLines(target)
 	defer m.scheduleResume(suspended)
@@ -778,6 +843,9 @@ func (m *Manager) RemoveNotifications(ctx context.Context, target Target, seq *u
 		args = append(args, strconv.FormatUint(*seq, 10))
 	} else {
 		return ActionResult{}, errors.New("specify seq number or all=true")
+	}
+	if _, err := m.preflight(ctx, target, ""); err != nil {
+		return ActionResult{}, err
 	}
 	suspended := m.pauseReaderLines(target)
 	defer m.scheduleResume(suspended)

@@ -122,6 +122,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/lines", s.handleCreateLine)
 	api.HandleFunc("PUT /api/lines/{id}", s.handleUpdateLine)
 	api.HandleFunc("DELETE /api/lines/{id}", s.handleDeleteLine)
+	api.HandleFunc("GET /api/lines/{id}/sip-secret", s.handleGetLineSIPSecret)
 	api.HandleFunc("POST /api/lines/{id}/start", s.handleStartLine)
 	api.HandleFunc("POST /api/lines/{id}/stop", s.handleStopLine)
 	api.HandleFunc("POST /api/lines/{id}/reconnect", s.handleReconnectLine)
@@ -320,8 +321,26 @@ func (s *Server) handleProbeReader(w http.ResponseWriter, r *http.Request) {
 }
 
 func sanitizeLineForAPI(l store.Line) store.Line {
+	l.HasPIN = l.PIN != ""
+	l.HasSIPPassword = l.SIPPassword != ""
 	l.PIN = ""
+	l.SIPPassword = ""
 	return l
+}
+
+func (s *Server) handleGetLineSIPSecret(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	line, err := s.store.GetLine(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"line_id":      line.ID,
+		"sip_username": line.SIPUsername,
+		"sip_password": line.SIPPassword,
+	})
 }
 
 func sanitizeUserAgent(raw string) string {
@@ -906,11 +925,11 @@ func (s *Server) handleSIPStatus(w http.ResponseWriter, _ *http.Request) {
 	exts := make([]map[string]any, 0, len(lines))
 	for _, l := range lines {
 		exts = append(exts, map[string]any{
-			"line_id":      l.ID,
-			"name":         l.Name,
-			"msisdn":       l.MSISDN,
-			"sip_username": l.SIPUsername,
-			"sip_password": l.SIPPassword,
+			"line_id":          l.ID,
+			"name":             l.Name,
+			"msisdn":           l.MSISDN,
+			"sip_username":     l.SIPUsername,
+			"has_sip_password": l.SIPPassword != "",
 		})
 	}
 	regs := []sipbridge.Registration{}

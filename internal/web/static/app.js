@@ -17,7 +17,7 @@ const state = {
   selectedThreadKey: null,
   isNewSMSMode: false,
   logLevel: 'all',
-  revealedPasswords: new Set(),
+  revealedPasswords: new Map(),
   evtSource: null,
 };
 
@@ -506,19 +506,56 @@ window.jumpLineSMS = (lineId) => {
   switchTab('sms');
 };
 
-window.showLineSIP = (lineId) => {
+async function fetchSIPSecret(lineId) {
+  if (state.revealedPasswords.has(lineId)) return state.revealedPasswords.get(lineId);
+  const data = await api(`/api/lines/${encodeURIComponent(lineId)}/sip-secret`);
+  const pw = data.sip_password || '';
+  state.revealedPasswords.set(lineId, pw);
+  return pw;
+}
+
+window.copySIPPwd = async (lineId) => {
+  try {
+    const pw = await fetchSIPSecret(lineId);
+    copyText(pw, '密码');
+  } catch (e) {
+    toast('获取密码失败: ' + e.message, 'err');
+  }
+};
+
+window.showLineSIP = async (lineId) => {
   const found = state.lines.find((x) => x.line.id === lineId);
   if (!found) return;
   const l = found.line;
   const addr = state.sipInfo.advertise_ip || '请到「日志与设置」填写 NAS IP';
+  const pwId = `modal-sip-pw-${l.id}`;
   const body = `<div class="kv-grid">
     <div class="kv"><div class="k">SIP 服务器</div><div class="v"><code class="mono">${esc(addr)}:${esc(state.sipInfo.port)}</code><button class="btn sm ghost" onclick="copyText('${esc(addr + ':' + state.sipInfo.port)}','服务器地址')">复制</button></div></div>
-    <div class="kv"><div class="k">传输协议 / 编码</div><div class="v"><span>UDP/TCP · PCMA/PCMU</span></div></div>
+    <div class="kv"><div class="k">传输协议 / 编码</div><div class="v"><span>UDP/TCP · G.722/PCMA/PCMU</span></div></div>
     <div class="kv"><div class="k">用户名</div><div class="v"><code class="mono">${esc(l.sip_username)}</code><button class="btn sm ghost" onclick="copyText('${esc(l.sip_username)}','用户名')">复制</button></div></div>
-    <div class="kv"><div class="k">密码</div><div class="v"><code class="mono">${esc(l.sip_password)}</code><button class="btn sm ghost" onclick="copyText('${esc(l.sip_password)}','密码')">复制</button></div></div>
+    <div class="kv"><div class="k">密码</div><div class="v"><code class="mono" id="${esc(pwId)}">••••••••</code><button class="btn sm ghost" onclick="revealModalSIPPwd('${esc(l.id)}','${esc(pwId)}',this)">显示</button><button class="btn sm ghost" onclick="copySIPPwd('${esc(l.id)}')">复制</button></div></div>
   </div>
   <p class="muted mt-12">在 Linphone / Groundwire / Zoiper 中添加 SIP 账号，填入上述信息即可通过手机接打电话。</p>`;
   openInfoModal(`SIP 分机凭证 · ${l.name}`, body);
+};
+
+window.revealModalSIPPwd = async (lineId, elId, btn) => {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  if (el.dataset.shown === '1') {
+    el.textContent = '••••••••';
+    el.dataset.shown = '0';
+    if (btn) btn.textContent = '显示';
+    return;
+  }
+  try {
+    const pw = await fetchSIPSecret(lineId);
+    el.textContent = pw;
+    el.dataset.shown = '1';
+    if (btn) btn.textContent = '隐藏';
+  } catch (e) {
+    toast('获取密码失败: ' + e.message, 'err');
+  }
 };
 
 function populateProxyDropdown() {
@@ -1186,6 +1223,7 @@ function renderSIPExtensions(regsByLine = {}) {
   }
   el.innerHTML = state.sipExtensions.map((e) => {
     const shown = state.revealedPasswords.has(e.line_id);
+    const pwdVal = shown ? state.revealedPasswords.get(e.line_id) : '••••••••';
     const rs = regsByLine[e.line_id] || [];
     const online = rs.length > 0 || e._onlineCount > 0;
     return `
@@ -1202,9 +1240,9 @@ function renderSIPExtensions(regsByLine = {}) {
         <div class="ext-row">
           <span class="muted">密码</span>
           <span class="actions">
-            <code class="mono">${shown ? esc(e.sip_password) : '••••••••'}</code>
+            <code class="mono">${esc(pwdVal)}</code>
             <button class="btn sm ghost" onclick="toggleSIPPwd('${esc(e.line_id)}')">${shown ? '隐藏' : '显示'}</button>
-            <button class="btn sm ghost" onclick="copyText('${esc(e.sip_password)}','密码')">复制</button>
+            <button class="btn sm ghost" onclick="copySIPPwd('${esc(e.line_id)}')">复制</button>
           </span>
         </div>
         ${rs.length ? `<div class="muted">客户端: ${rs.map((r) => esc(r.user_agent || r.source_addr)).join(', ')}</div>` : ''}
@@ -1212,10 +1250,18 @@ function renderSIPExtensions(regsByLine = {}) {
   }).join('');
 }
 
-window.toggleSIPPwd = (lineId) => {
-  if (state.revealedPasswords.has(lineId)) state.revealedPasswords.delete(lineId);
-  else state.revealedPasswords.add(lineId);
-  loadSIP();
+window.toggleSIPPwd = async (lineId) => {
+  if (state.revealedPasswords.has(lineId)) {
+    state.revealedPasswords.delete(lineId);
+    loadSIP();
+    return;
+  }
+  try {
+    await fetchSIPSecret(lineId);
+    loadSIP();
+  } catch (e) {
+    toast('获取密码失败: ' + e.message, 'err');
+  }
 };
 
 async function loadCalls() {

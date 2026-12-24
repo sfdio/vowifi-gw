@@ -231,3 +231,46 @@ func TestStoreLegacyLinesMigration(t *testing.T) {
 		t.Fatalf("unexpected updated migrated row: %+v err=%v", updated, err)
 	}
 }
+
+func TestUpsertCallDurationMerged(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "dur.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	line, err := st.CreateLine(Line{Name: "L"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	end := start.Add(65 * time.Second)
+	if _, err := st.UpsertCall(CallRecord{LineID: line.ID, CallID: "c-split", Direction: "outgoing", State: "active", StartedAt: start, AnsweredAt: &start}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertCall(CallRecord{LineID: line.ID, CallID: "c-split", Direction: "outgoing", State: "ended", StartedAt: start, EndedAt: &end}); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate ended event later must preserve the 65s duration.
+	later := end.Add(10 * time.Second)
+	if _, err := st.UpsertCall(CallRecord{LineID: line.ID, CallID: "c-split", Direction: "outgoing", State: "ended", StartedAt: start, EndedAt: &later}); err != nil {
+		t.Fatal(err)
+	}
+	// Missed call (never answered) stays 0s.
+	if _, err := st.UpsertCall(CallRecord{LineID: line.ID, CallID: "c-missed", Direction: "incoming", State: "ended", StartedAt: start, EndedAt: &end}); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := st.ListCalls(line.ID, 10)
+	if err != nil || len(calls) != 2 {
+		t.Fatalf("calls=%+v err=%v", calls, err)
+	}
+	byID := map[string]CallRecord{}
+	for _, c := range calls {
+		byID[c.CallID] = c
+	}
+	if byID["c-split"].DurationSec != 65 {
+		t.Fatalf("split call duration=%ds, want 65s", byID["c-split"].DurationSec)
+	}
+	if byID["c-missed"].DurationSec != 0 {
+		t.Fatalf("missed call duration=%ds, want 0s", byID["c-missed"].DurationSec)
+	}
+}

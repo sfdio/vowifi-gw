@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,72 @@ import (
 	"github.com/sfdio/vowifi-gw/internal/sipbridge"
 	"github.com/sfdio/vowifi-gw/internal/store"
 )
+
+var ErrLineBusy = errors.New("line already has an active call")
+
+const concatSMSTimeout = 5 * time.Minute
+
+func init() {
+	store.SetConcatDecoder(mobilecore.DecodeConcatUserData)
+}
+
+func isActiveCallState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "outgoing", "early", "ringing", "incoming", "connecting", "active":
+		return true
+	default:
+		return false
+	}
+}
+
+type callEventSub struct {
+	mu     sync.Mutex
+	ch     chan sipbridge.CallEvent
+	closed bool
+}
+
+func newCallEventSub() *callEventSub {
+	return &callEventSub{ch: make(chan sipbridge.CallEvent, 16)}
+}
+
+func (s *callEventSub) emit(ev sipbridge.CallEvent) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	select {
+	case s.ch <- ev:
+		return
+	default:
+	}
+	if ev.State == "ended" || ev.State == "failed" {
+		select {
+		case <-s.ch:
+		default:
+		}
+		select {
+		case s.ch <- ev:
+		default:
+		}
+	}
+}
+
+func (s *callEventSub) close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	close(s.ch)
+}
 
 type LogEntry struct {
 	Time    time.Time `json:"time"`
@@ -83,12 +150,15 @@ type Manager struct {
 	logger   *slog.Logger
 	notifier InboundCallNotifier
 
-	mu       sync.RWMutex
-	runtimes map[string]*lineRuntime
-	logs     []LogEntry
-	subs     map[chan Event]struct{}
-	genSeq   atomic.Int64
-	closed   bool
+	mu        sync.RWMutex
+	runtimes  map[string]*lineRuntime
+	logs      []LogEntry
+	subs      map[chan Event]struct{}
+	genSeq    atomic.Int64
+	closed    bool
+	stopSweep chan struct{}
+	closeOnce sync.Once
+	bgWG      sync.WaitGroup
 }
 
 type lineRuntime struct {
@@ -102,25 +172,66 @@ type lineRuntime struct {
 	status             LineStatus
 	lastCallID         string
 	lastCallState      string
+	lastCallDir        string
+	lastCallPeer       string
+	lastCallCodec      string
 	lastCallEarlyMedia bool
-	callEvents         chan sipbridge.CallEvent
+	callSub            *callEventSub
+	dialPending        bool
 	incomingDone       chan struct{}
 	incomingCallID     string
 	stopped            bool
+}
+
+func (rt *lineRuntime) closeIncomingDoneLocked() {
+	if rt.incomingDone != nil {
+		close(rt.incomingDone)
+		rt.incomingDone = nil
+		rt.incomingCallID = ""
+	}
 }
 
 func NewManager(st *store.Store, pcscSvc *pcsc.Service, pxMgr *proxy.Manager, logger *slog.Logger) *Manager {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Manager{
-		store:    st,
-		pcsc:     pcscSvc,
-		proxies:  pxMgr,
-		logger:   logger,
-		runtimes: make(map[string]*lineRuntime),
-		logs:     make([]LogEntry, 0, 200),
-		subs:     make(map[chan Event]struct{}),
+	m := &Manager{
+		store:     st,
+		pcsc:      pcscSvc,
+		proxies:   pxMgr,
+		logger:    logger,
+		runtimes:  make(map[string]*lineRuntime),
+		logs:      make([]LogEntry, 0, 200),
+		subs:      make(map[chan Event]struct{}),
+		stopSweep: make(chan struct{}),
+	}
+	if st != nil {
+		m.bgWG.Add(1)
+		go m.sweepLoop()
+	}
+	return m
+}
+
+func (m *Manager) sweepLoop() {
+	defer m.bgWG.Done()
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopSweep:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			msgs, err := m.store.SweepAllSMSParts(ctx, time.Now().UTC(), concatSMSTimeout)
+			cancel()
+			if err != nil {
+				continue
+			}
+			for _, msg := range msgs {
+				m.addLog("info", msg.LineID, "concat SMS expired/settled from "+msg.Peer)
+				m.publish(Event{Type: "sms", LineID: msg.LineID, Payload: msg})
+			}
+		}
 	}
 }
 
@@ -240,24 +351,46 @@ func (m *Manager) StartEnabledLines(ctx context.Context) {
 }
 
 func (m *Manager) StartLine(ctx context.Context, lineID string) error {
+	return m.startLineInternal(ctx, lineID, true)
+}
+
+func (m *Manager) startLineInternal(ctx context.Context, lineID string, setEnabled bool) error {
 	line, err := m.store.GetLine(lineID)
 	if err != nil {
 		return err
+	}
+	if !setEnabled && !line.Enabled {
+		return nil
 	}
 	_ = m.StopLine(lineID)
 
 	gen := m.genSeq.Add(1)
 	sel := selectorForLine(line)
+	boundICCID := strings.TrimSpace(line.ICCID)
 
 	var probed pcsc.ReaderInfo
 	if m.pcsc != nil && m.pcsc.Available() && (sel.USBPath != "" || sel.Name != "") {
 		pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		pInfo, pErr := m.pcsc.ProbeReader(pCtx, sel, line.PIN)
+		pInfo, pErr := m.pcsc.ProbeBoundReader(pCtx, sel, boundICCID, line.PIN)
 		cancel()
-		if pErr == nil {
+		if pErr != nil {
+			if boundICCID != "" {
+				m.addLog("error", line.ID, "card binding check failed: "+pErr.Error())
+				return pErr
+			}
+			m.addLog("warn", line.ID, "reader probe warning: "+pErr.Error())
+		} else {
 			probed = pInfo
-			_ = m.store.UpdateLineIdentity(line.ID, pInfo.ICCID, pInfo.IMSI, pInfo.MCC, pInfo.MNC, pInfo.MSISDN, pInfo.SMSC)
-			if pInfo.ICCID != "" {
+			if boundICCID == "" && strings.TrimSpace(pInfo.ICCID) != "" {
+				if allLines, listErr := m.store.ListLines(); listErr == nil {
+					for _, other := range allLines {
+						if other.ID != line.ID && strings.EqualFold(strings.TrimSpace(other.ICCID), strings.TrimSpace(pInfo.ICCID)) && matchesReader(other, sel.USBPath, sel.Name) {
+							err := fmt.Errorf("card ICCID %s is already bound to line %s", pInfo.ICCID, other.Name)
+							m.addLog("error", line.ID, err.Error())
+							return err
+						}
+					}
+				}
 				line.ICCID = pInfo.ICCID
 			}
 			if pInfo.IMSI != "" {
@@ -275,8 +408,6 @@ func (m *Manager) StartLine(ctx context.Context, lineID string) error {
 			if pInfo.SMSC != "" {
 				line.SMSC = pInfo.SMSC
 			}
-		} else {
-			m.addLog("warn", line.ID, "reader probe warning: "+pErr.Error())
 		}
 	}
 
@@ -284,6 +415,15 @@ func (m *Manager) StartLine(ctx context.Context, lineID string) error {
 	if err != nil {
 		m.addLog("error", line.ID, "proxy resolution failed: "+err.Error())
 		return err
+	}
+	// Persist identity only after card-binding check and proxy resolution succeed.
+	// Never overwrite an already-bound line's ICCID here.
+	persistICCID := ""
+	if boundICCID == "" {
+		persistICCID = line.ICCID
+	}
+	if persistICCID != "" || probed.IMSI != "" || probed.MCC != "" || probed.MNC != "" || probed.MSISDN != "" || probed.SMSC != "" {
+		_ = m.store.UpdateLineIdentity(line.ID, persistICCID, probed.IMSI, probed.MCC, probed.MNC, probed.MSISDN, probed.SMSC)
 	}
 	imei := strings.TrimSpace(line.IMEI)
 	if imei == "" {
@@ -324,7 +464,9 @@ func (m *Manager) StartLine(ctx context.Context, lineID string) error {
 	m.runtimes[line.ID] = rt
 	m.mu.Unlock()
 
-	_ = m.store.SetLineEnabled(line.ID, true)
+	if setEnabled {
+		_ = m.store.SetLineEnabled(line.ID, true)
+	}
 
 	cfg := map[string]any{
 		"generation":             gen,
@@ -374,15 +516,41 @@ func (m *Manager) StopLine(lineID string) error {
 	}
 	rt.mu.Lock()
 	rt.stopped = true
-	if rt.incomingDone != nil {
-		close(rt.incomingDone)
-		rt.incomingDone = nil
-	}
-	if rt.callEvents != nil {
-		close(rt.callEvents)
-		rt.callEvents = nil
-	}
+	termSub := rt.callSub
+	rt.callSub = nil
+	wasActive := isActiveCallState(rt.lastCallState)
+	prevCallID := rt.lastCallID
+	prevDir := rt.lastCallDir
+	prevPeer := rt.lastCallPeer
+	prevCodec := rt.lastCallCodec
+	rt.lastCallState = "ended"
+	rt.lastCallEarlyMedia = false
+	rt.closeIncomingDoneLocked()
 	rt.mu.Unlock()
+
+	if termSub != nil {
+		termSub.emit(sipbridge.CallEvent{State: "ended", Reason: "line stopped"})
+		termSub.close()
+	}
+	if wasActive && prevCallID != "" {
+		now := time.Now().UTC()
+		rec := store.CallRecord{
+			LineID:    lineID,
+			CallID:    prevCallID,
+			Direction: prevDir,
+			Peer:      prevPeer,
+			State:     "ended",
+			Codec:     prevCodec,
+			Reason:    "line stopped",
+			StartedAt: now,
+			EndedAt:   &now,
+		}
+		m.bgWG.Add(1)
+		go func() {
+			defer m.bgWG.Done()
+			_, _ = m.store.UpsertCall(rec)
+		}()
+	}
 	err := rt.engine.Stop()
 	m.addLog("info", lineID, "stopped line")
 	m.publish(Event{Type: "line_status", LineID: lineID, Payload: LineStatus{LineID: lineID, Phase: "stopped", UpdatedAt: time.Now().UTC()}})
@@ -432,17 +600,63 @@ func (m *Manager) StopLinesForReader(usbPath, readerName string) []string {
 	return ids
 }
 
-// ResumeLines restarts lines previously paused for an eSIM operation.
+// ResumeLines restarts lines previously paused for an eSIM operation only if
+// they are still enabled in the database and not already running.
 func (m *Manager) ResumeLines(ctx context.Context, lineIDs []string) {
 	for _, id := range lineIDs {
-		if err := m.StartLine(ctx, id); err != nil {
+		line, err := m.store.GetLine(id)
+		if err != nil || !line.Enabled || m.IsLineRunning(id) {
+			continue
+		}
+		if err := m.startLineInternal(ctx, id, false); err != nil {
 			m.addLog("warn", id, "failed to resume line after eSIM op: "+err.Error())
 		}
 	}
 }
 
+// ResumeMatchingLinesForReader activates only enabled lines bound to the reader
+// whose bound ICCID matches the card/profile currently active in the reader.
+func (m *Manager) ResumeMatchingLinesForReader(ctx context.Context, usbPath, readerName, activeICCID string) []string {
+	iccid := strings.TrimSpace(activeICCID)
+	if iccid == "" && m.pcsc != nil && m.pcsc.Available() {
+		pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		got, err := m.pcsc.ReadICCID(pCtx, pcsc.Selector{USBPath: usbPath, Name: readerName})
+		cancel()
+		if err != nil {
+			m.addLog("warn", "", "failed to read active ICCID after eSIM op: "+err.Error())
+			return nil
+		}
+		iccid = strings.TrimSpace(got)
+	}
+	if iccid == "" {
+		return nil
+	}
+	lines, err := m.store.ListLines()
+	if err != nil {
+		return nil
+	}
+	var resumed []string
+	for _, l := range lines {
+		if !l.Enabled || !matchesReader(l, usbPath, readerName) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(l.ICCID), iccid) {
+			continue
+		}
+		if m.IsLineRunning(l.ID) {
+			continue
+		}
+		if err := m.startLineInternal(ctx, l.ID, false); err != nil {
+			m.addLog("warn", l.ID, "failed to resume matching line after eSIM switch: "+err.Error())
+			continue
+		}
+		resumed = append(resumed, l.ID)
+	}
+	return resumed
+}
+
 func (m *Manager) ReconnectLine(ctx context.Context, lineID string) error {
-	return m.StartLine(ctx, lineID)
+	return m.startLineInternal(ctx, lineID, false)
 }
 
 func (m *Manager) IsLineRunning(lineID string) bool {
@@ -489,7 +703,7 @@ func (m *Manager) ReconnectLinesWithChangedProxy(_ context.Context) []string {
 			changed = append(changed, s.lineID)
 			m.addLog("info", s.lineID, fmt.Sprintf("proxy exit changed (%s/%s -> %s/%s), reconnecting", s.oldMode, s.oldLabel, newMode, newName))
 			go func(id string) {
-				_ = m.StartLine(context.Background(), id)
+				_ = m.startLineInternal(context.Background(), id, false)
 			}(s.lineID)
 		}
 	}
@@ -535,6 +749,11 @@ func (m *Manager) LineStatuses() []LineStatus {
 }
 
 func (m *Manager) Close() error {
+	m.closeOnce.Do(func() {
+		if m.stopSweep != nil {
+			close(m.stopSweep)
+		}
+	})
 	m.mu.Lock()
 	m.closed = true
 	ids := make([]string, 0, len(m.runtimes))
@@ -545,6 +764,7 @@ func (m *Manager) Close() error {
 	for _, id := range ids {
 		_ = m.StopLine(id)
 	}
+	m.bgWG.Wait()
 	return nil
 }
 
@@ -606,26 +826,40 @@ func (m *Manager) Dial(_ context.Context, lineID, destination string) (sipbridge
 	if err != nil {
 		return nil, nil, err
 	}
-	evCh := make(chan sipbridge.CallEvent, 16)
+	// Atomically check busy state and mount the subscription BEFORE releasing
+	// rt.mu and calling engine.Command, because Command may emit OnEvent
+	// synchronously. Never close an existing active call's subscription.
 	rt.mu.Lock()
-	if rt.callEvents != nil {
-		close(rt.callEvents)
+	if rt.stopped {
+		rt.mu.Unlock()
+		return nil, nil, errors.New("line is stopped")
 	}
-	rt.callEvents = evCh
+	if rt.callSub != nil || rt.dialPending || isActiveCallState(rt.lastCallState) || isActiveCallState(rt.status.Call.State) || rt.incomingDone != nil {
+		rt.mu.Unlock()
+		return nil, nil, ErrLineBusy
+	}
+	sub := newCallEventSub()
+	rt.callSub = sub
+	rt.dialPending = true
+	eng := rt.engine
 	rt.mu.Unlock()
 
 	req, _ := json.Marshal(map[string]any{"action": "dial", "peer": destination})
-	if _, err := rt.engine.Command(string(req)); err != nil {
+	if _, err := eng.Command(string(req)); err != nil {
 		rt.mu.Lock()
-		if rt.callEvents == evCh {
-			close(evCh)
-			rt.callEvents = nil
+		rt.dialPending = false
+		if rt.callSub == sub {
+			rt.callSub = nil
 		}
 		rt.mu.Unlock()
+		sub.close()
 		return nil, nil, err
 	}
+	rt.mu.Lock()
+	rt.dialPending = false
+	rt.mu.Unlock()
 	m.addLog("info", lineID, "SIP outbound dial -> "+destination)
-	return rt.engine, evCh, nil
+	return eng, sub.ch, nil
 }
 
 func (m *Manager) Answer(_ context.Context, lineID string) (sipbridge.PCMStream, error) {
@@ -697,13 +931,70 @@ func (rt *lineRuntime) ExchangeAPDUs(requestJSON string) (string, error) {
 
 func (rt *lineRuntime) StoreSMS(eventJSON string) error {
 	var ev struct {
-		MessageID string `json:"message_id"`
-		Sender    string `json:"sender"`
-		Content   string `json:"content"`
-		At        string `json:"at"`
+		MessageID       string `json:"message_id"`
+		SIMID           string `json:"sim_id"`
+		Sender          string `json:"sender"`
+		SenderKind      string `json:"sender_kind"`
+		Content         string `json:"content"`
+		At              string `json:"at"`
+		ConcatReference int    `json:"concat_reference"`
+		ConcatRefBits   int    `json:"concat_ref_bits"`
+		ConcatTotal     int    `json:"concat_total"`
+		ConcatSequence  int    `json:"concat_sequence"`
+		ConcatAlphabet  string `json:"concat_alphabet"`
+		ConcatPayload   string `json:"concat_payload"`
+		ConcatLock      *int   `json:"concat_lock"`
+		ConcatShift     *int   `json:"concat_shift"`
 	}
 	if err := json.Unmarshal([]byte(eventJSON), &ev); err != nil {
 		return err
+	}
+	if ev.ConcatTotal > 1 {
+		var payload []byte
+		if strings.TrimSpace(ev.ConcatPayload) != "" {
+			decoded, err := hex.DecodeString(strings.TrimSpace(ev.ConcatPayload))
+			if err != nil {
+				return fmt.Errorf("invalid concat_payload hex: %w", err)
+			}
+			payload = decoded
+		}
+		simID := strings.TrimSpace(ev.SIMID)
+		if simID == "" {
+			simID = rt.lineID
+		}
+		lockShift, singleShift := -1, -1
+		if ev.ConcatLock != nil {
+			lockShift = *ev.ConcatLock
+		}
+		if ev.ConcatShift != nil {
+			singleShift = *ev.ConcatShift
+		}
+		part := store.SMSPart{
+			LineID:       rt.lineID,
+			SIM:          simID,
+			MessageID:    ev.MessageID,
+			Sender:       ev.Sender,
+			SenderKind:   ev.SenderKind,
+			Content:      ev.Content,
+			At:           ev.At,
+			RefBits:      ev.ConcatRefBits,
+			Ref:          ev.ConcatReference,
+			Total:        ev.ConcatTotal,
+			Seq:          ev.ConcatSequence,
+			Alphabet:     ev.ConcatAlphabet,
+			Payload:      payload,
+			LockingShift: lockShift,
+			SingleShift:  singleShift,
+		}
+		res, err := rt.mgr.store.SaveSMSPart(context.Background(), part, time.Now().UTC(), nil, store.ConcatTimeout(concatSMSTimeout))
+		if err != nil {
+			return err
+		}
+		for _, msg := range res.Messages {
+			rt.mgr.addLog("info", rt.lineID, "SMS received from "+msg.Peer)
+			rt.mgr.publish(Event{Type: "sms", LineID: rt.lineID, Payload: msg})
+		}
+		return nil
 	}
 	ts := time.Now().UTC()
 	if parsed, err := time.Parse(time.RFC3339Nano, ev.At); err == nil {
@@ -784,7 +1075,10 @@ func (rt *lineRuntime) OnEvent(eventJSON string) {
 	var notifyIncoming *CallStatus
 	var incomingDone chan struct{}
 	var callEvent *sipbridge.CallEvent
-	var evCh chan sipbridge.CallEvent
+	var targetSub *callEventSub
+	var termSub *callEventSub
+	var persistRec *store.CallRecord
+	terminal := false
 
 	rt.mu.Lock()
 	if rt.stopped {
@@ -808,43 +1102,117 @@ func (rt *lineRuntime) OnEvent(eventJSON string) {
 		rt.status.MNC = raw.MNC
 	}
 	rt.status.LastError = errText
-	rt.status.Call = raw.Call
 	rt.status.UpdatedAt = time.Now().UTC()
 
 	call := raw.Call
+	prevCallID := rt.lastCallID
 	prevCallState := rt.lastCallState
-	earlyChanged := call.State == "early" && call.EarlyMedia != rt.lastCallEarlyMedia
-	stateChanged := call.CallID != rt.lastCallID || call.State != rt.lastCallState || earlyChanged
+	prevCallDir := rt.lastCallDir
+	prevCallPeer := rt.lastCallPeer
+	prevCallCodec := rt.lastCallCodec
+	normState := strings.ToLower(strings.TrimSpace(call.State))
+	phaseLower := strings.ToLower(strings.TrimSpace(raw.Phase))
+	implicitDisconnect := isActiveCallState(prevCallState) &&
+		(phaseLower == "failed" || phaseLower == "stopped" || normState == "" || normState == "idle")
+	if implicitDisconnect {
+		termState := "ended"
+		if phaseLower == "failed" || errText != "" {
+			termState = "failed"
+		}
+		if call.CallID == "" {
+			call.CallID = prevCallID
+		}
+		if call.Direction == "" {
+			call.Direction = prevCallDir
+		}
+		if call.Peer == "" {
+			call.Peer = prevCallPeer
+		}
+		if call.Codec == "" {
+			call.Codec = prevCallCodec
+		}
+		if call.LastError == "" {
+			call.LastError = errText
+		}
+		call.State = termState
+		normState = termState
+	}
+	rt.status.Call = call
+
+	earlyChanged := normState == "early" && call.EarlyMedia != rt.lastCallEarlyMedia
+	stateChanged := call.CallID != rt.lastCallID || normState != rt.lastCallState || earlyChanged
 	if stateChanged {
 		rt.lastCallID = call.CallID
-		rt.lastCallState = call.State
+		rt.lastCallState = normState
 		rt.lastCallEarlyMedia = call.EarlyMedia
-		if rt.callEvents != nil {
-			evCh = rt.callEvents
-			switch strings.ToLower(call.State) {
-			case "early":
+		if call.Direction != "" {
+			rt.lastCallDir = call.Direction
+		}
+		if call.Peer != "" {
+			rt.lastCallPeer = call.Peer
+		}
+		if call.Codec != "" {
+			rt.lastCallCodec = call.Codec
+		}
+		switch normState {
+		case "early":
+			if rt.callSub != nil {
+				targetSub = rt.callSub
 				callEvent = &sipbridge.CallEvent{State: "early", EarlyMedia: call.EarlyMedia}
-			case "active":
+			}
+		case "active":
+			if rt.callSub != nil {
+				targetSub = rt.callSub
 				callEvent = &sipbridge.CallEvent{State: "active"}
-			case "ended", "idle":
-				if prevCallState != "" && prevCallState != "idle" && prevCallState != "ended" && prevCallState != "failed" {
+			}
+		case "ended", "idle":
+			if isActiveCallState(prevCallState) || normState == "ended" {
+				terminal = true
+				termSub = rt.callSub
+				rt.callSub = nil
+				targetSub = termSub
+				if termSub != nil {
 					callEvent = &sipbridge.CallEvent{State: "ended", Reason: call.LastError}
 				}
-			case "failed":
+			}
+		case "failed":
+			terminal = true
+			termSub = rt.callSub
+			rt.callSub = nil
+			targetSub = termSub
+			if termSub != nil {
 				callEvent = &sipbridge.CallEvent{State: "failed", Reason: call.LastError}
 			}
 		}
-		if call.Direction == "incoming" && call.State == "incoming" && call.CallID != "" && call.CallID != rt.incomingCallID {
+		if call.Direction == "incoming" && normState == "incoming" && call.CallID != "" && call.CallID != rt.incomingCallID {
 			rt.incomingCallID = call.CallID
 			incomingDone = make(chan struct{})
 			rt.incomingDone = incomingDone
 			cp := call
 			notifyIncoming = &cp
 		}
-		if (call.State == "" || call.State == "idle" || call.State == "ended" || call.State == "failed") && rt.incomingDone != nil {
-			close(rt.incomingDone)
-			rt.incomingDone = nil
-			rt.incomingCallID = ""
+		if normState == "" || normState == "idle" || normState == "ended" || normState == "failed" {
+			rt.closeIncomingDoneLocked()
+		}
+		if call.CallID != "" {
+			now := time.Now().UTC()
+			rec := store.CallRecord{
+				LineID:    rt.lineID,
+				CallID:    call.CallID,
+				Direction: call.Direction,
+				Peer:      call.Peer,
+				State:     call.State,
+				Codec:     call.Codec,
+				Reason:    call.LastError,
+				StartedAt: now,
+			}
+			if normState == "active" {
+				rec.AnsweredAt = &now
+			}
+			if normState == "ended" || normState == "failed" {
+				rec.EndedAt = &now
+			}
+			persistRec = &rec
 		}
 	}
 	snap := rt.status
@@ -864,32 +1232,15 @@ func (rt *lineRuntime) OnEvent(eventJSON string) {
 	if raw.MSISDN != "" {
 		_ = rt.mgr.store.UpdateLineIdentity(rt.lineID, "", "", raw.MCC, raw.MNC, raw.MSISDN, "")
 	}
-	if stateChanged && call.CallID != "" {
-		now := time.Now().UTC()
-		rec := store.CallRecord{
-			LineID:    rt.lineID,
-			CallID:    call.CallID,
-			Direction: call.Direction,
-			Peer:      call.Peer,
-			State:     call.State,
-			Codec:     call.Codec,
-			Reason:    call.LastError,
-			StartedAt: now,
-		}
-		if call.State == "active" {
-			rec.AnsweredAt = &now
-		}
-		if call.State == "ended" || call.State == "failed" {
-			rec.EndedAt = &now
-		}
-		_, _ = rt.mgr.store.UpsertCall(rec)
+	if persistRec != nil {
+		_, _ = rt.mgr.store.UpsertCall(*persistRec)
 		rt.mgr.publish(Event{Type: "call", LineID: rt.lineID, Payload: call})
 	}
-	if callEvent != nil && evCh != nil {
-		select {
-		case evCh <- *callEvent:
-		default:
-		}
+	if callEvent != nil && targetSub != nil {
+		targetSub.emit(*callEvent)
+	}
+	if terminal && termSub != nil {
+		termSub.close()
 	}
 	if notifyIncoming != nil {
 		rt.mgr.mu.RLock()

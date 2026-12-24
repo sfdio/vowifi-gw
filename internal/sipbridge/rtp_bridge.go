@@ -159,6 +159,8 @@ type RTPBridge struct {
 	seq          uint16
 	ts           uint32
 	closed       bool
+	held         bool
+	resumeMarker bool
 	lastDTMF     uint32
 	hasDTMF      bool
 	rxPackets    uint64
@@ -212,6 +214,122 @@ func (b *RTPBridge) SetRemote(peer *net.UDPAddr, codecPT, dtmfPT byte) {
 	b.mu.Unlock()
 }
 
+func (b *RTPBridge) SetHold(held bool) {
+	b.mu.Lock()
+	if b.held && !held {
+		b.resumeMarker = true
+	}
+	b.held = held
+	b.mu.Unlock()
+}
+
+type queuedRTP struct {
+	pkt    RTPPacket
+	recvAt time.Time
+}
+
+// rtpReorderQueue orders incoming RTP packets per stream before stateful
+// decoding (e.g. G.722) and cross-packet PCM framing. Owned exclusively by recvLoop.
+type rtpReorderQueue struct {
+	initialized bool
+	ssrc        uint32
+	pt          byte
+	nextSeq     uint16
+	maxWait     time.Duration
+	maxWindow   int
+	buf         map[uint16]queuedRTP
+}
+
+func newRTPReorderQueue(maxWait time.Duration, maxWindow int) *rtpReorderQueue {
+	return &rtpReorderQueue{
+		maxWait:   maxWait,
+		maxWindow: maxWindow,
+		buf:       make(map[uint16]queuedRTP),
+	}
+}
+
+func (q *rtpReorderQueue) pending() bool {
+	return len(q.buf) > 0
+}
+
+func (q *rtpReorderQueue) minSeq() (uint16, bool) {
+	if len(q.buf) == 0 {
+		return 0, false
+	}
+	var best uint16
+	var bestDelta int32
+	first := true
+	for seq := range q.buf {
+		delta := int32(int16(seq - q.nextSeq))
+		if first || delta < bestDelta {
+			best = seq
+			bestDelta = delta
+			first = false
+		}
+	}
+	return best, true
+}
+
+func (q *rtpReorderQueue) drainContiguous(out []RTPPacket) []RTPPacket {
+	for {
+		item, ok := q.buf[q.nextSeq]
+		if !ok {
+			return out
+		}
+		delete(q.buf, q.nextSeq)
+		q.nextSeq++
+		out = append(out, item.pkt)
+	}
+}
+
+func (q *rtpReorderQueue) push(pkt RTPPacket, now time.Time) (ready []RTPPacket, reset bool, gap bool) {
+	if !q.initialized || pkt.SSRC != q.ssrc || pkt.PayloadType != q.pt {
+		clear(q.buf)
+		q.initialized = true
+		q.ssrc = pkt.SSRC
+		q.pt = pkt.PayloadType
+		q.nextSeq = pkt.Sequence + 1
+		return []RTPPacket{pkt}, true, false
+	}
+	delta := int16(pkt.Sequence - q.nextSeq)
+	if delta < 0 {
+		return nil, false, false
+	}
+	if delta == 0 {
+		q.nextSeq++
+		ready = q.drainContiguous([]RTPPacket{pkt})
+		return ready, false, false
+	}
+	if _, dup := q.buf[pkt.Sequence]; dup {
+		return nil, false, false
+	}
+	q.buf[pkt.Sequence] = queuedRTP{pkt: pkt, recvAt: now}
+	if len(q.buf) > q.maxWindow || delta >= int16(q.maxWindow) {
+		if minSeq, ok := q.minSeq(); ok {
+			gap = true
+			q.nextSeq = minSeq
+			ready = q.drainContiguous(ready)
+		}
+	}
+	return ready, false, gap
+}
+
+func (q *rtpReorderQueue) flushExpired(now time.Time) (ready []RTPPacket, gap bool) {
+	for len(q.buf) > 0 {
+		minSeq, ok := q.minSeq()
+		if !ok {
+			break
+		}
+		if now.Sub(q.buf[minSeq].recvAt) < q.maxWait {
+			break
+		}
+		gap = true
+		q.nextSeq = minSeq
+		ready = q.drainContiguous(ready)
+	}
+	return ready, gap
+}
+
 func (b *RTPBridge) Start() {
 	if drainer, ok := b.stream.(interface{ DrainPCM() }); ok {
 		drainer.DrainPCM()
@@ -232,14 +350,82 @@ func (b *RTPBridge) Start() {
 func (b *RTPBridge) recvLoop(jb *jitterBuffer) {
 	defer b.wg.Done()
 	buf := make([]byte, 2048)
+	rq := newRTPReorderQueue(30*time.Millisecond, 8)
+	var pendingPCM []byte
+	var pendingFrameBytes int
+	var hasExpectedTS bool
+	var expectedTS uint32
+
+	processOrdered := func(pkt RTPPacket, reset, gap bool) {
+		if reset {
+			if pkt.PayloadType == PayloadG722 {
+				b.g722Dec = NewG722Decoder()
+			}
+			pendingPCM = pendingPCM[:0]
+			pendingFrameBytes = 0
+			hasExpectedTS = false
+		}
+		if gap || pkt.Marker {
+			pendingPCM = pendingPCM[:0]
+		}
+		if hasExpectedTS && pkt.Timestamp != expectedTS {
+			pendingPCM = pendingPCM[:0]
+		}
+
+		var pcm []byte
+		frameBytes := PCMBytesPerFrame
+		var tsSamples uint32
+		switch pkt.PayloadType {
+		case PayloadG722:
+			pcm = b.g722Dec.Decode(pkt.Payload)
+			frameBytes = PCMBytesPerFrameWB
+			tsSamples = uint32(len(pcm) / 4) // RFC 3551: 16 kHz G.722 uses 8 kHz clock
+		case PayloadPCMA, PayloadPCMU:
+			pcm = DecodePCMFrame(pkt.Payload, pkt.PayloadType)
+			tsSamples = uint32(len(pcm) / 2)
+		default:
+			return
+		}
+		expectedTS = pkt.Timestamp + tsSamples
+		hasExpectedTS = true
+
+		if pcmHasVoice(pcm) {
+			b.mu.Lock()
+			b.rxVoice++
+			b.mu.Unlock()
+		}
+		if pendingFrameBytes != frameBytes {
+			pendingPCM = pendingPCM[:0]
+			pendingFrameBytes = frameBytes
+		}
+		pendingPCM = append(pendingPCM, pcm...)
+		for len(pendingPCM) >= frameBytes {
+			jb.push(pendingPCM[:frameBytes])
+			remaining := len(pendingPCM) - frameBytes
+			if remaining > 0 {
+				copy(pendingPCM[:remaining], pendingPCM[frameBytes:])
+			}
+			pendingPCM = pendingPCM[:remaining]
+		}
+	}
+
 	for {
 		if b.ctx.Err() != nil {
 			return
 		}
-		_ = b.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		wait := 200 * time.Millisecond
+		if rq.pending() {
+			wait = 20 * time.Millisecond
+		}
+		_ = b.conn.SetReadDeadline(time.Now().Add(wait))
 		n, addr, err := b.conn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				if expired, gap := rq.flushExpired(time.Now()); len(expired) > 0 {
+					for i, p := range expired {
+						processOrdered(p, false, gap && i == 0)
+					}
+				}
 				continue
 			}
 			return
@@ -248,6 +434,7 @@ func (b *RTPBridge) recvLoop(jb *jitterBuffer) {
 		if err != nil {
 			continue
 		}
+		now := time.Now()
 		// Symmetric RTP: learn the softphone's actual NAT/source endpoint.
 		b.mu.Lock()
 		b.rxPackets++
@@ -276,29 +463,20 @@ func (b *RTPBridge) recvLoop(jb *jitterBuffer) {
 			}
 			continue
 		}
-		var pcm []byte
-		frameBytes := PCMBytesPerFrame
 		switch pkt.PayloadType {
-		case PayloadG722:
-			pcm = b.g722Dec.Decode(pkt.Payload)
-			frameBytes = PCMBytesPerFrameWB
-		case PayloadPCMA, PayloadPCMU:
-			pcm = DecodePCMFrame(pkt.Payload, pkt.PayloadType)
+		case PayloadG722, PayloadPCMA, PayloadPCMU:
 		default:
 			_ = codecPT
 			continue
 		}
-		if pcmHasVoice(pcm) {
-			b.mu.Lock()
-			b.rxVoice++
-			b.mu.Unlock()
-		}
-		if len(pcm) == frameBytes {
-			jb.push(pcm)
-		} else if len(pcm) > 0 {
-			for off := 0; off+frameBytes <= len(pcm); off += frameBytes {
-				jb.push(pcm[off : off+frameBytes])
+		if expired, gap := rq.flushExpired(now); len(expired) > 0 {
+			for i, p := range expired {
+				processOrdered(p, false, gap && i == 0)
 			}
+		}
+		ready, reset, gap := rq.push(pkt, now)
+		for i, p := range ready {
+			processOrdered(p, reset && i == 0, gap && i == 0)
 		}
 	}
 }
@@ -318,10 +496,11 @@ func (b *RTPBridge) playoutLoop(jb *jitterBuffer) {
 				continue
 			}
 			frame, ok := jb.pop()
-			if !ok {
-				b.mu.RLock()
-				isWB := b.codecPT == PayloadG722
-				b.mu.RUnlock()
+			b.mu.RLock()
+			isWB := b.codecPT == PayloadG722
+			held := b.held
+			b.mu.RUnlock()
+			if !ok || held {
 				if isWB {
 					frame = silence16k
 				} else {
@@ -397,8 +576,9 @@ func (b *RTPBridge) dlSendLoop(dlJB *jitterBuffer) {
 			pt := b.codecPT
 			rxCount := b.rxPackets
 			txCount := b.txPackets
+			held := b.held
 			b.mu.RUnlock()
-			if peer == nil {
+			if peer == nil || held {
 				continue
 			}
 			pcm, ok := dlJB.pop()
@@ -438,13 +618,15 @@ func (b *RTPBridge) dlSendLoop(dlJB *jitterBuffer) {
 			seq := b.seq
 			ts := b.ts
 			ssrc := b.ssrc
+			forceMarker := b.resumeMarker
+			b.resumeMarker = false
 			b.seq++
 			// Per RFC 3551, G.722, PCMA, and PCMU all advance RTP timestamp by 160 per 20 ms.
 			b.ts += SamplesPerFrame
 			b.mu.Unlock()
 
 			peerStr := peer.String()
-			marker := peerStr != lastPeer
+			marker := forceMarker || peerStr != lastPeer
 			if marker {
 				if pt == PayloadG722 {
 					b.g722Enc = NewG722Encoder()

@@ -44,7 +44,8 @@ type Line struct {
 	ProxyMode            string    `json:"proxy_mode"` // auto | proxy | direct
 	ProxyID              string    `json:"proxy_id"`
 	SIPUsername          string    `json:"sip_username"`
-	SIPPassword          string    `json:"sip_password"`
+	SIPPassword          string    `json:"sip_password,omitempty"`
+	HasSIPPassword       bool      `json:"has_sip_password"`
 	CreatedAt            time.Time `json:"created_at"`
 	UpdatedAt            time.Time `json:"updated_at"`
 }
@@ -74,15 +75,16 @@ type CountryExit struct {
 }
 
 type Message struct {
-	ID        string    `json:"id"`
-	LineID    string    `json:"line_id"`
-	Direction string    `json:"direction"` // in | out
-	Peer      string    `json:"peer"`
-	Body      string    `json:"body"`
-	Status    string    `json:"status"` // received | sent | failed
-	DedupKey  string    `json:"dedup_key,omitempty"`
-	Read      bool      `json:"read"`
-	CreatedAt time.Time `json:"created_at"`
+	ID         string    `json:"id"`
+	LineID     string    `json:"line_id"`
+	Direction  string    `json:"direction"` // in | out
+	Peer       string    `json:"peer"`
+	Body       string    `json:"body"`
+	Status     string    `json:"status"` // received | sent | failed
+	DedupKey   string    `json:"dedup_key,omitempty"`
+	Read       bool      `json:"read"`
+	Incomplete bool      `json:"incomplete,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 type CallRecord struct {
@@ -198,9 +200,35 @@ func (s *Store) migrate() error {
 			status TEXT NOT NULL,
 			dedup_key TEXT UNIQUE,
 			read INTEGER NOT NULL DEFAULT 0,
+			incomplete INTEGER NOT NULL DEFAULT 0,
 			created_at INTEGER NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_line_created ON messages(line_id, created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS sms_parts (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			line_id TEXT NOT NULL REFERENCES lines(id) ON DELETE CASCADE,
+			sim TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			sender TEXT NOT NULL,
+			sender_key TEXT NOT NULL DEFAULT '',
+			ref_bits INTEGER NOT NULL DEFAULT 0,
+			ref INTEGER NOT NULL,
+			total INTEGER NOT NULL,
+			seq INTEGER NOT NULL,
+			content TEXT NOT NULL,
+			alphabet TEXT NOT NULL DEFAULT '',
+			payload BLOB,
+			lang_lock INTEGER NOT NULL DEFAULT -1,
+			lang_shift INTEGER NOT NULL DEFAULT -1,
+			ambiguous INTEGER NOT NULL DEFAULT 0,
+			at TEXT NOT NULL DEFAULT '',
+			received_at INTEGER NOT NULL,
+			assembled_id TEXT NOT NULL DEFAULT '',
+			UNIQUE(line_id, sim, message_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_sms_parts_received ON sms_parts(received_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_sms_parts_assembled ON sms_parts(line_id, sim, assembled_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_sms_parts_segment ON sms_parts(line_id, sim, sender_key, ref_bits, ref, total, seq)`,
 		`CREATE TABLE IF NOT EXISTS calls (
 			id TEXT PRIMARY KEY,
 			line_id TEXT NOT NULL REFERENCES lines(id) ON DELETE CASCADE,
@@ -232,6 +260,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureColumn("lines", "epdg_skip_cert_verify", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("messages", "incomplete", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	return nil
@@ -320,6 +351,7 @@ func (s *Store) CreateLine(l Line) (Line, error) {
 		return Line{}, err
 	}
 	l.HasPIN = l.PIN != ""
+	l.HasSIPPassword = l.SIPPassword != ""
 	return l, nil
 }
 
@@ -338,6 +370,7 @@ func scanLine(row interface{ Scan(...any) error }) (Line, error) {
 	l.Enabled = enabled != 0
 	l.EPDGSkipCertVerify = skipCert != 0
 	l.HasPIN = l.PIN != ""
+	l.HasSIPPassword = l.SIPPassword != ""
 	l.CreatedAt = time.UnixMilli(createdMs).UTC()
 	l.UpdatedAt = time.UnixMilli(updatedMs).UTC()
 	return l, nil
@@ -417,6 +450,7 @@ func (s *Store) UpdateLine(l Line) (Line, error) {
 		return Line{}, err
 	}
 	l.HasPIN = l.PIN != ""
+	l.HasSIPPassword = l.SIPPassword != ""
 	return l, nil
 }
 
@@ -649,21 +683,22 @@ func (s *Store) SaveMessage(m Message) (Message, bool, error) {
 		dedup = strings.TrimSpace(m.DedupKey)
 	}
 	res, err := s.db.Exec(`INSERT OR IGNORE INTO messages
-		(id, line_id, direction, peer, body, status, dedup_key, read, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?)`,
-		m.ID, m.LineID, m.Direction, m.Peer, m.Body, m.Status, dedup, boolInt(m.Read), m.CreatedAt.UnixMilli(),
+		(id, line_id, direction, peer, body, status, dedup_key, read, incomplete, created_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		m.ID, m.LineID, m.Direction, m.Peer, m.Body, m.Status, dedup, boolInt(m.Read), boolInt(m.Incomplete), m.CreatedAt.UnixMilli(),
 	)
 	if err != nil {
 		return Message{}, false, err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 && dedup != nil {
-		row := s.db.QueryRow(`SELECT id, line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, created_at FROM messages WHERE dedup_key=?`, dedup)
+		row := s.db.QueryRow(`SELECT id, line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at FROM messages WHERE dedup_key=?`, dedup)
 		var existing Message
-		var readInt int
+		var readInt, incInt int
 		var ms int64
-		if err := row.Scan(&existing.ID, &existing.LineID, &existing.Direction, &existing.Peer, &existing.Body, &existing.Status, &existing.DedupKey, &readInt, &ms); err == nil {
+		if err := row.Scan(&existing.ID, &existing.LineID, &existing.Direction, &existing.Peer, &existing.Body, &existing.Status, &existing.DedupKey, &readInt, &incInt, &ms); err == nil {
 			existing.Read = readInt != 0
+			existing.Incomplete = incInt != 0
 			existing.CreatedAt = time.UnixMilli(ms).UTC()
 			return existing, false, nil
 		}
@@ -679,10 +714,10 @@ func (s *Store) ListMessages(lineID string, limit int) ([]Message, error) {
 	var rows *sql.Rows
 	var err error
 	if strings.TrimSpace(lineID) != "" {
-		rows, err = s.db.Query(`SELECT id, line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, created_at
+		rows, err = s.db.Query(`SELECT id, line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at
 			FROM messages WHERE line_id=? ORDER BY created_at DESC, id DESC LIMIT ?`, lineID, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT id, line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, created_at
+		rows, err = s.db.Query(`SELECT id, line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at
 			FROM messages ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
 	}
 	if err != nil {
@@ -692,12 +727,13 @@ func (s *Store) ListMessages(lineID string, limit int) ([]Message, error) {
 	out := make([]Message, 0)
 	for rows.Next() {
 		var m Message
-		var readInt int
+		var readInt, incInt int
 		var ms int64
-		if err := rows.Scan(&m.ID, &m.LineID, &m.Direction, &m.Peer, &m.Body, &m.Status, &m.DedupKey, &readInt, &ms); err != nil {
+		if err := rows.Scan(&m.ID, &m.LineID, &m.Direction, &m.Peer, &m.Body, &m.Status, &m.DedupKey, &readInt, &incInt, &ms); err != nil {
 			return nil, err
 		}
 		m.Read = readInt != 0
+		m.Incomplete = incInt != 0
 		m.CreatedAt = time.UnixMilli(ms).UTC()
 		out = append(out, m)
 	}
@@ -749,7 +785,14 @@ func (s *Store) UpsertCall(c CallRecord) (CallRecord, error) {
 			reason=CASE WHEN excluded.reason!='' THEN excluded.reason ELSE calls.reason END,
 			answered_at=COALESCE(calls.answered_at, excluded.answered_at),
 			ended_at=COALESCE(calls.ended_at, excluded.ended_at),
-			duration_sec=CASE WHEN excluded.duration_sec>0 THEN excluded.duration_sec ELSE calls.duration_sec END`,
+			duration_sec=CASE
+				WHEN excluded.duration_sec>0 THEN excluded.duration_sec
+				WHEN COALESCE(calls.answered_at, excluded.answered_at) IS NOT NULL
+				 AND COALESCE(calls.ended_at, excluded.ended_at) IS NOT NULL
+				 AND COALESCE(calls.ended_at, excluded.ended_at) > COALESCE(calls.answered_at, excluded.answered_at)
+				THEN CAST((COALESCE(calls.ended_at, excluded.ended_at) - COALESCE(calls.answered_at, excluded.answered_at)) / 1000 AS INTEGER)
+				ELSE calls.duration_sec
+			END`,
 		c.ID, c.LineID, c.CallID, c.Direction, c.Peer, c.State, c.Codec, c.Reason,
 		c.StartedAt.UnixMilli(), ansMs, endMs, c.DurationSec,
 	)

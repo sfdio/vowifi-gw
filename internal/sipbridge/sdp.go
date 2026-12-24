@@ -8,19 +8,23 @@ import (
 )
 
 type SDPInfo struct {
-	IP          string
-	Port        int
-	PayloadType byte
-	Codec       string // G722 | PCMU | PCMA
-	DTMFPT      byte
-	HasDTMF     bool
+	IP            string
+	Port          int
+	PayloadType   byte
+	Codec         string // G722 | PCMU | PCMA
+	OfferedCodecs []byte
+	Direction     string // sendrecv | sendonly | recvonly | inactive
+	DTMFPT        byte
+	HasDTMF       bool
 }
 
-// ParseSDP extracts audio connection IP, port, preferred codec (G722 > PCMA > PCMU), and DTMF PT.
+// ParseSDP extracts audio connection IP, port, direction, preferred codec (G722 > PCMA > PCMU), and DTMF PT.
 func ParseSDP(raw []byte) (SDPInfo, error) {
 	var info SDPInfo
 	info.DTMFPT = DefaultDTMFPT
+	info.Direction = "sendrecv"
 	var globalIP, mediaIP string
+	var globalDir, mediaDir string
 	var inAudio bool
 	var offered []byte
 	rtpmap := make(map[byte]string)
@@ -60,6 +64,16 @@ func ParseSDP(raw []byte) (SDPInfo, error) {
 				inAudio = false
 			}
 		case 'a':
+			lowerVal := strings.ToLower(val)
+			switch lowerVal {
+			case "sendrecv", "sendonly", "recvonly", "inactive":
+				if inAudio {
+					mediaDir = lowerVal
+				} else {
+					globalDir = lowerVal
+				}
+				continue
+			}
 			if !inAudio || !strings.HasPrefix(val, "rtpmap:") {
 				continue
 			}
@@ -85,6 +99,11 @@ func ParseSDP(raw []byte) (SDPInfo, error) {
 	if info.IP == "" {
 		info.IP = globalIP
 	}
+	if mediaDir != "" {
+		info.Direction = mediaDir
+	} else if globalDir != "" {
+		info.Direction = globalDir
+	}
 	if info.IP == "" || info.Port <= 0 {
 		return info, fmt.Errorf("sdp: missing audio IP or port")
 	}
@@ -94,11 +113,20 @@ func ParseSDP(raw []byte) (SDPInfo, error) {
 		enc := rtpmap[pt]
 		switch {
 		case pt == PayloadG722 && (enc == "" || strings.HasPrefix(enc, "g722/8000")):
-			hasG722 = true
+			if !hasG722 {
+				hasG722 = true
+				info.OfferedCodecs = append(info.OfferedCodecs, PayloadG722)
+			}
 		case pt == PayloadPCMA:
-			hasPCMA = true
+			if !hasPCMA {
+				hasPCMA = true
+				info.OfferedCodecs = append(info.OfferedCodecs, PayloadPCMA)
+			}
 		case pt == PayloadPCMU:
-			hasPCMU = true
+			if !hasPCMU {
+				hasPCMU = true
+				info.OfferedCodecs = append(info.OfferedCodecs, PayloadPCMU)
+			}
 		}
 	}
 	switch {
@@ -138,11 +166,22 @@ func BuildSDPOffer(ip string, port int, sessionID uint32) []byte {
 	return []byte(s)
 }
 
-// BuildSDPAnswer builds an SDP answering with the chosen codec (G722, PCMA, or PCMU).
+// BuildSDPAnswer builds a sendrecv SDP answer with the chosen codec.
 func BuildSDPAnswer(ip string, port int, sessionID uint32, codecPT byte, dtmfPT byte, includeDTMF bool) []byte {
+	return BuildSDPAnswerWithDir(ip, port, sessionID, sessionID, codecPT, dtmfPT, includeDTMF, "sendrecv")
+}
+
+// BuildSDPAnswerWithDir builds an SDP answer with explicit origin version and media direction.
+func BuildSDPAnswerWithDir(ip string, port int, sessionID, version uint32, codecPT, dtmfPT byte, includeDTMF bool, direction string) []byte {
 	family := "IP4"
 	if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
 		family = "IP6"
+	}
+	switch strings.ToLower(strings.TrimSpace(direction)) {
+	case "sendonly", "recvonly", "inactive":
+		direction = strings.ToLower(strings.TrimSpace(direction))
+	default:
+		direction = "sendrecv"
 	}
 	codecName := "PCMA/8000"
 	switch codecPT {
@@ -159,8 +198,8 @@ func BuildSDPAnswer(ip string, port int, sessionID uint32, codecPT byte, dtmfPT 
 	}
 	s := fmt.Sprintf(
 		"v=0\r\no=vowifi-gw %d %d IN %s %s\r\ns=vowifi-gw\r\nc=IN %s %s\r\nt=0 0\r\n"+
-			"m=audio %d RTP/AVP %s\r\n%sa=ptime:20\r\na=sendrecv\r\n",
-		sessionID, sessionID, family, ip, family, ip, port, payloads, attrs,
+			"m=audio %d RTP/AVP %s\r\n%sa=ptime:20\r\na=%s\r\n",
+		sessionID, version, family, ip, family, ip, port, payloads, attrs, direction,
 	)
 	return []byte(s)
 }

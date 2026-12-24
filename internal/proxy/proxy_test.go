@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -128,5 +129,34 @@ func TestBuildConfigAndLineResolutionPrecedence(t *testing.T) {
 	addr, _, mode, err = m.ResolveForLine(store.Line{MCC: "454", ProxyMode: "auto"})
 	if err != nil || addr != "" || mode != "direct" {
 		t.Fatalf("unmapped resolve failed: addr=%s mode=%s err=%v", addr, mode, err)
+	}
+}
+
+func TestReloadImmediateExitReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "proxy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	bin := filepath.Join(dir, "fake-sing-box")
+	script := "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'fake version'; exit 0; fi\necho 'failed to start' >&2\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(db, dir, bin, nil)
+	defer mgr.Close()
+	if !mgr.Status().Available {
+		t.Fatal("stub failed version probe")
+	}
+	if _, err := db.CreateProxy(store.Proxy{Enabled: true, OutboundJSON: `{"type":"direct"}`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Reload(); err == nil {
+		t.Fatalf("expected Reload error on immediate child exit, got nil (running=%v last_error=%q)", mgr.Status().Running, mgr.Status().LastError)
+	}
+	if mgr.Status().Running {
+		t.Fatal("expected Running=false after immediate child exit")
 	}
 }

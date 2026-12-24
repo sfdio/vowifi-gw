@@ -87,7 +87,7 @@ func TestWebAPIEndToEndAndRedaction(t *testing.T) {
 		t.Fatalf("GET /api/proxies failed or leaked secret: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Create line & check /api/lines hides PIN
+	// 5. Create line & check /api/lines hides PIN and SIP password
 	req = httptest.NewRequest(http.MethodPost, "/api/lines", bytes.NewBufferString(`{"name":"RedPocket","reader_port":"1-9","mcc":"310","mnc":"280","pin":"1234"}`))
 	req.AddCookie(cookie)
 	rec = httptest.NewRecorder()
@@ -95,8 +95,41 @@ func TestWebAPIEndToEndAndRedaction(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create line failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), `"pin":"1234"`) {
-		t.Fatalf("PIN leaked: %s", rec.Body.String())
+	if strings.Contains(rec.Body.String(), `"pin":"1234"`) || strings.Contains(rec.Body.String(), `"sip_password"`) {
+		t.Fatalf("secret leaked in POST /api/lines: %s", rec.Body.String())
+	}
+	var rpLine store.Line
+	if err := json.Unmarshal(rec.Body.Bytes(), &rpLine); err != nil || !rpLine.HasSIPPassword {
+		t.Fatalf("expected has_sip_password=true on created line: %s err=%v", rec.Body.String(), err)
+	}
+	// GET /api/lines and GET /api/sip/status must not leak sip_password
+	req = httptest.NewRequest(http.MethodGet, "/api/lines", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"sip_password"`) {
+		t.Fatalf("GET /api/lines leaked sip_password: %d %s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/sip/status", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"sip_password"`) {
+		t.Fatalf("GET /api/sip/status leaked sip_password: %d %s", rec.Code, rec.Body.String())
+	}
+	// Dedicated secret endpoint requires auth and returns password with no-store
+	req = httptest.NewRequest(http.MethodGet, "/api/lines/"+rpLine.ID+"/sip-secret", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated sip-secret, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/lines/"+rpLine.ID+"/sip-secret", nil)
+	req.AddCookie(cookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"sip_password"`) || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected sip-secret response: %d cc=%q body=%s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
 	}
 
 	// 6. Health check public endpoint

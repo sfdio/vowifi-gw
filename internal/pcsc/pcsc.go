@@ -19,10 +19,11 @@ const (
 )
 
 var (
-	ErrUnavailable    = errors.New("pcsc: service unavailable")
-	ErrReaderNotFound = errors.New("pcsc: reader not found")
-	ErrNoCard         = errors.New("pcsc: no card in reader")
-	ErrCardChanged    = errors.New("pcsc: card ICCID mismatch")
+	ErrUnavailable     = errors.New("pcsc: service unavailable")
+	ErrReaderNotFound  = errors.New("pcsc: reader not found")
+	ErrNoCard          = errors.New("pcsc: no card in reader")
+	ErrCardChanged     = errors.New("pcsc: card ICCID mismatch")
+	ErrICCIDUnreadable = errors.New("pcsc: failed to read card ICCID")
 )
 
 type ReaderInfo struct {
@@ -183,6 +184,12 @@ func (s *Service) ListReaders(ctx context.Context) ([]ReaderInfo, error) {
 // ProbeReader performs a non-destructive read of USIM + ISIM identity files on
 // the selected reader and restores ADF.USIM selection before releasing the lock.
 func (s *Service) ProbeReader(ctx context.Context, sel Selector, pin string) (ReaderInfo, error) {
+	return s.ProbeBoundReader(ctx, sel, "", pin)
+}
+
+// ProbeBoundReader verifies EF.ICCID read-only before sending any PIN or
+// reading USIM/ISIM files when expectedICCID is non-empty.
+func (s *Service) ProbeBoundReader(ctx context.Context, sel Selector, expectedICCID, pin string) (ReaderInfo, error) {
 	if s == nil || s.backend == nil {
 		return ReaderInfo{}, ErrUnavailable
 	}
@@ -211,10 +218,58 @@ func (s *Service) ProbeReader(ctx context.Context, sel Selector, pin string) (Re
 		return info, err
 	}
 	defer func() { _ = card.Close() }()
-	_ = card.BeginTransaction()
+	if err := card.BeginTransaction(); err != nil {
+		info.Error = err.Error()
+		return info, fmt.Errorf("pcsc: begin transaction: %w", err)
+	}
 	defer func() { _ = card.EndTransaction() }()
-	probeCardIdentity(card, pin, &info)
+	info.ICCID = readICCID(card)
+	if expected := strings.TrimSpace(expectedICCID); expected != "" {
+		if info.ICCID == "" {
+			info.Error = ErrICCIDUnreadable.Error()
+			return info, fmt.Errorf("%w: expected %s", ErrICCIDUnreadable, expected)
+		}
+		if !strings.EqualFold(info.ICCID, expected) {
+			info.Error = fmt.Sprintf("%s: got %s expected %s", ErrCardChanged.Error(), info.ICCID, expected)
+			return info, fmt.Errorf("%w: got %s expected %s", ErrCardChanged, info.ICCID, expected)
+		}
+	}
+	probeCardIdentity(card, pin, &info, false)
 	return info, nil
+}
+
+// ReadICCID reads EF.ICCID read-only from the selected reader without sending PIN.
+func (s *Service) ReadICCID(ctx context.Context, sel Selector) (string, error) {
+	if s == nil || s.backend == nil {
+		return "", ErrUnavailable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, err := s.backend.ListReaders(ctx)
+	if err != nil {
+		return "", err
+	}
+	target, ok := MatchReader(raw, sel)
+	if !ok {
+		return "", ErrReaderNotFound
+	}
+	if !target.CardPresent {
+		return "", ErrNoCard
+	}
+	card, err := s.backend.Open(ctx, target.Name)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = card.Close() }()
+	if err := card.BeginTransaction(); err != nil {
+		return "", fmt.Errorf("pcsc: begin transaction: %w", err)
+	}
+	defer func() { _ = card.EndTransaction() }()
+	actual := readICCID(card)
+	if actual == "" {
+		return "", ErrICCIDUnreadable
+	}
+	return actual, nil
 }
 
 // BatchExchange executes core.Host.ExchangeAPDUs JSON requests atomically inside
@@ -257,12 +312,17 @@ func (s *Service) BatchExchange(ctx context.Context, sel Selector, expectedICCID
 		return "", err
 	}
 	defer func() { _ = card.Close() }()
-	_ = card.BeginTransaction()
+	if err := card.BeginTransaction(); err != nil {
+		return "", fmt.Errorf("pcsc: begin transaction: %w", err)
+	}
 	defer func() { _ = card.EndTransaction() }()
 
 	if expected := strings.TrimSpace(expectedICCID); expected != "" {
 		actual := readICCID(card)
-		if actual != "" && !strings.EqualFold(actual, expected) {
+		if actual == "" {
+			return "", fmt.Errorf("%w: expected %s", ErrICCIDUnreadable, expected)
+		}
+		if !strings.EqualFold(actual, expected) {
 			return "", fmt.Errorf("%w: got %s expected %s", ErrCardChanged, actual, expected)
 		}
 	}
@@ -354,8 +414,10 @@ func apduWithLe(apdu []byte, le byte) []byte {
 	return out
 }
 
-func probeCardIdentity(card Card, pin string, info *ReaderInfo) {
-	info.ICCID = readICCID(card)
+func probeCardIdentity(card Card, pin string, info *ReaderInfo, readICCIDFirst bool) {
+	if readICCIDFirst {
+		info.ICCID = readICCID(card)
+	}
 	usimAID, isimAID := findAIDsInDir(card)
 	if usimAID == "" {
 		info.Error = "no USIM application in EF.DIR"

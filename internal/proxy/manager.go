@@ -57,6 +57,7 @@ type Manager struct {
 
 	mu          sync.Mutex
 	cmd         *exec.Cmd
+	exitCh      chan error
 	running     bool
 	lastError   string
 	lastReload  *time.Time
@@ -188,86 +189,121 @@ func (m *Manager) allocatePorts(proxies []store.Proxy) ([]store.Proxy, error) {
 	return proxies, nil
 }
 
-// Reload allocates missing ports, writes singbox_runtime.json, and restarts sing-box.
+// Reload validates config, stops any prior sing-box process via single-waiter
+// handoff, writes singbox_runtime.json, starts sing-box, and waits for its
+// first SOCKS5 port without holding m.mu across child wait or readiness polling.
 func (m *Manager) Reload() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return nil
 	}
 	proxies, err := m.store.ListProxies()
 	if err != nil {
 		m.lastError = err.Error()
+		m.mu.Unlock()
 		return err
 	}
 	proxies, err = m.allocatePorts(proxies)
 	if err != nil {
 		m.lastError = err.Error()
+		m.mu.Unlock()
 		return err
 	}
 	cfg, count, err := BuildConfig(proxies)
 	if err != nil {
 		m.lastError = err.Error()
+		m.mu.Unlock()
 		return err
 	}
-	m.activeCount = count
-	m.stopProcessLocked()
-
 	if count == 0 {
+		m.activeCount = 0
+		oldCmd, oldExit := m.detachProcessLocked()
 		m.lastError = ""
 		now := time.Now().UTC()
 		m.lastReload = &now
+		m.mu.Unlock()
+		stopDetachedProcess(oldCmd, oldExit)
 		return nil
 	}
 	if !m.available {
 		m.lastError = "sing-box binary not found"
+		m.mu.Unlock()
 		return errors.New(m.lastError)
 	}
 	if err := os.MkdirAll(m.dataDir, 0o750); err != nil {
 		m.lastError = err.Error()
+		m.mu.Unlock()
 		return err
 	}
 	cfgPath := filepath.Join(m.dataDir, "singbox_runtime.json")
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		m.lastError = err.Error()
+		m.mu.Unlock()
 		return err
 	}
 	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
 		m.lastError = err.Error()
+		m.mu.Unlock()
 		return err
 	}
+	oldCmd, oldExit := m.detachProcessLocked()
+	m.mu.Unlock()
+
+	stopDetachedProcess(oldCmd, oldExit)
 
 	var stderrBuf bytes.Buffer
 	cmd := exec.Command(m.binPath, "run", "-c", cfgPath)
 	cmd.Stderr = &stderrBuf
 	if err := cmd.Start(); err != nil {
+		m.mu.Lock()
+		m.activeCount = count
 		m.lastError = err.Error()
+		m.mu.Unlock()
 		return err
 	}
-	m.cmd = cmd
-	m.running = true
-	m.lastError = ""
+	exitCh := make(chan error, 1)
 	now := time.Now().UTC()
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil
+	}
+	m.cmd = cmd
+	m.exitCh = exitCh
+	m.running = true
+	m.activeCount = count
+	m.lastError = ""
 	m.lastReload = &now
+	m.mu.Unlock()
 
-	go func(c *exec.Cmd, buf *bytes.Buffer) {
-		err := c.Wait()
+	go func(c *exec.Cmd, buf *bytes.Buffer, ch chan error) {
+		waitErr := c.Wait()
+		msg := strings.TrimSpace(buf.String())
+		if waitErr != nil && msg == "" {
+			msg = waitErr.Error()
+		}
+		var reportErr error
+		if waitErr != nil {
+			reportErr = errors.New(msg)
+		}
 		m.mu.Lock()
-		defer m.mu.Unlock()
 		if m.cmd == c {
 			m.cmd = nil
+			m.exitCh = nil
 			m.running = false
-			if err != nil && !m.closed {
-				msg := strings.TrimSpace(buf.String())
-				if msg == "" {
-					msg = err.Error()
-				}
+			if reportErr != nil && !m.closed {
 				m.lastError = msg
 				m.logger.Warn("sing-box exited", "error", msg)
 			}
 		}
-	}(cmd, &stderrBuf)
+		m.mu.Unlock()
+		ch <- reportErr
+		close(ch)
+	}(cmd, &stderrBuf, exitCh)
 
 	// Wait briefly for the first loopback SOCKS5 port to open or fail fast.
 	var firstPort int
@@ -280,46 +316,81 @@ func (m *Manager) Reload() error {
 	if firstPort > 0 {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
+			select {
+			case exitErr := <-exitCh:
+				if exitErr == nil {
+					exitErr = errors.New("sing-box exited prematurely before opening SOCKS5 port")
+				}
+				m.mu.Lock()
+				m.lastError = exitErr.Error()
+				m.mu.Unlock()
+				return fmt.Errorf("sing-box failed to start: %w", exitErr)
+			default:
+			}
 			conn, dErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", firstPort), 100*time.Millisecond)
 			if dErr == nil {
 				_ = conn.Close()
-				break
+				return nil
 			}
-			if m.cmd == nil {
-				return fmt.Errorf("sing-box failed to start: %s", m.lastError)
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case exitErr := <-exitCh:
+				timer.Stop()
+				if exitErr == nil {
+					exitErr = errors.New("sing-box exited prematurely before opening SOCKS5 port")
+				}
+				m.mu.Lock()
+				m.lastError = exitErr.Error()
+				m.mu.Unlock()
+				return fmt.Errorf("sing-box failed to start: %w", exitErr)
+			case <-timer.C:
 			}
-			time.Sleep(50 * time.Millisecond)
 		}
+		m.mu.Lock()
+		curCmd, curExit := m.detachProcessLocked()
+		m.lastError = fmt.Sprintf("sing-box did not open SOCKS5 port %d within 2s", firstPort)
+		m.mu.Unlock()
+		stopDetachedProcess(curCmd, curExit)
+		return errors.New(m.lastError)
 	}
 	return nil
 }
 
-func (m *Manager) stopProcessLocked() {
-	if m.cmd == nil || m.cmd.Process == nil {
-		m.running = false
+func (m *Manager) detachProcessLocked() (*exec.Cmd, chan error) {
+	cmd := m.cmd
+	ch := m.exitCh
+	m.cmd = nil
+	m.exitCh = nil
+	m.running = false
+	return cmd, ch
+}
+
+func stopDetachedProcess(cmd *exec.Cmd, exitCh chan error) {
+	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	cmd := m.cmd
-	m.cmd = nil
-	m.running = false
 	_ = cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() {
-		_, _ = cmd.Process.Wait()
-		close(done)
-	}()
+	if exitCh == nil {
+		_ = cmd.Process.Kill()
+		return
+	}
 	select {
-	case <-done:
+	case <-exitCh:
 	case <-time.After(2 * time.Second):
 		_ = cmd.Process.Kill()
+		select {
+		case <-exitCh:
+		case <-time.After(time.Second):
+		}
 	}
 }
 
 func (m *Manager) Close() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.closed = true
-	m.stopProcessLocked()
+	cmd, exitCh := m.detachProcessLocked()
+	m.mu.Unlock()
+	stopDetachedProcess(cmd, exitCh)
 	return nil
 }
 

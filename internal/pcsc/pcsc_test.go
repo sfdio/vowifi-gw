@@ -215,3 +215,89 @@ func TestProbeReaderUSIMAndISIM(t *testing.T) {
 		t.Fatalf("expected ADF.USIM restored, got %s", mock.selectedADF)
 	}
 }
+
+func TestBatchExchangeRejectsUnreadableBoundCard(t *testing.T) {
+	c := &fakeCard{}
+	svc := NewWithBackend(&fakeBackend{
+		readers: []RawReader{{Name: "reader", CardPresent: true}},
+		card:    c,
+	})
+	if _, err := svc.BatchExchange(context.Background(), Selector{Name: "reader"}, "89000000000000000001", `{"commands":["0088008100"]}`); !errors.Is(err, ErrICCIDUnreadable) {
+		t.Fatalf("expected ErrICCIDUnreadable, got %v", err)
+	}
+	for _, cmd := range c.cmds {
+		if len(cmd) >= 2 && cmd[1] == 0x88 {
+			t.Fatalf("requested APDU was executed despite unreadable ICCID: %x", cmd)
+		}
+	}
+}
+
+func TestProbeBoundReaderChecksICCIDBeforePIN(t *testing.T) {
+	iccidBytes, _ := hex.DecodeString("98108240332219775677") // 89012804332291776577
+	t.Run("mismatch", func(t *testing.T) {
+		c := &fakeCard{queue: [][]byte{
+			{0x90, 0x00},
+			{0x90, 0x00},
+			append(append([]byte(nil), iccidBytes...), 0x90, 0x00),
+		}}
+		svc := NewWithBackend(&fakeBackend{
+			readers: []RawReader{{Name: "reader", USBPath: "1-9", CardPresent: true}},
+			card:    c,
+		})
+		if _, err := svc.ProbeBoundReader(context.Background(), Selector{USBPath: "1-9"}, "89000000000000000099", "1234"); !errors.Is(err, ErrCardChanged) {
+			t.Fatalf("expected ErrCardChanged, got %v", err)
+		}
+		for _, cmd := range c.cmds {
+			if len(cmd) >= 2 && cmd[1] == 0x20 {
+				t.Fatalf("PIN VERIFY APDU sent on mismatched card: %x", cmd)
+			}
+		}
+	})
+	t.Run("unreadable", func(t *testing.T) {
+		c := &fakeCard{}
+		svc := NewWithBackend(&fakeBackend{
+			readers: []RawReader{{Name: "reader", USBPath: "1-9", CardPresent: true}},
+			card:    c,
+		})
+		if _, err := svc.ProbeBoundReader(context.Background(), Selector{USBPath: "1-9"}, "89000000000000000099", "1234"); !errors.Is(err, ErrICCIDUnreadable) {
+			t.Fatalf("expected ErrICCIDUnreadable, got %v", err)
+		}
+		for _, cmd := range c.cmds {
+			if len(cmd) >= 2 && cmd[1] == 0x20 {
+				t.Fatalf("PIN VERIFY APDU sent on unreadable card: %x", cmd)
+			}
+		}
+	})
+}
+
+type failTxCard struct {
+	cmds [][]byte
+}
+
+func (f *failTxCard) BeginTransaction() error { return errors.New("transaction busy") }
+func (f *failTxCard) EndTransaction() error   { return nil }
+func (f *failTxCard) Close() error            { return nil }
+func (f *failTxCard) Transmit(cmd []byte) ([]byte, error) {
+	f.cmds = append(f.cmds, append([]byte(nil), cmd...))
+	return []byte{0x90, 0x00}, nil
+}
+
+func TestBeginTransactionErrorAborts(t *testing.T) {
+	card := &failTxCard{}
+	svc := NewWithBackend(&fakeBackend{
+		readers: []RawReader{{Name: "reader", USBPath: "1-9", CardPresent: true}},
+		card:    card,
+	})
+	if _, err := svc.ProbeBoundReader(context.Background(), Selector{USBPath: "1-9"}, "89000000000000000001", "1234"); err == nil {
+		t.Fatal("expected ProbeBoundReader to fail when BeginTransaction fails")
+	}
+	if _, err := svc.BatchExchange(context.Background(), Selector{USBPath: "1-9"}, "89000000000000000001", `{"commands":["00A40004023F0000"]}`); err == nil {
+		t.Fatal("expected BatchExchange to fail when BeginTransaction fails")
+	}
+	if _, err := svc.ReadICCID(context.Background(), Selector{USBPath: "1-9"}); err == nil {
+		t.Fatal("expected ReadICCID to fail when BeginTransaction fails")
+	}
+	if len(card.cmds) != 0 {
+		t.Fatalf("expected 0 APDUs transmitted on BeginTransaction error, got %d", len(card.cmds))
+	}
+}
