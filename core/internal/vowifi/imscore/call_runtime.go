@@ -584,17 +584,21 @@ func (c *callRuntime) handleRequest(req *sip.Request, responder SIPResponder) {
 	case "ACK":
 		c.mu.Lock()
 		callID := sipCallIDFromRequest(req)
-		matched := c.state.CallID != "" && c.state.CallID == callID && c.state.State == "connecting"
+		state := c.state.State
+		matched := c.state.CallID != "" && c.state.CallID == callID && state == "connecting"
 		if matched {
 			c.state.State = "active"
+			state = "active"
 			c.state.StartedAt = time.Now().UTC().Format(time.RFC3339)
 			c.state.MediaReady = c.remoteRTP != nil
 		}
-		reinviteACK := !matched && c.state.CallID != "" && c.state.CallID == callID && c.state.State == "active" && c.reinviteAwaitACK
+		reinviteACK := !matched && c.state.CallID != "" && c.state.CallID == callID && state == "active" && c.reinviteAwaitACK
 		c.mu.Unlock()
 		c.emitCallSignaling("incoming_ack", map[string]string{
-			"call_id": callID,
-			"matched": strconv.FormatBool(matched),
+			"call_id":  callID,
+			"matched":  strconv.FormatBool(matched || reinviteACK),
+			"reinvite": strconv.FormatBool(reinviteACK),
+			"state":    state,
 		})
 		if matched {
 			c.startMedia()

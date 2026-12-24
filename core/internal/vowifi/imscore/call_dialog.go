@@ -682,11 +682,43 @@ func (c *callRuntime) applyReoffer(body []byte) ([]byte, error) {
 
 // handleReinvite processes an INVITE inside an existing dialog.
 func (c *callRuntime) handleReinvite(req *sip.Request, responder SIPResponder) {
+	reqCallID := sipCallIDFromRequest(req)
+	reqSeq := requestCSeqNo(req)
+	sdpLen := len(req.Body())
+	offerless := sdpLen == 0
+	emitReinvite := func(status int, extra map[string]string) {
+		c.mu.Lock()
+		direction := c.remoteDirection
+		hold := c.state.Hold
+		codec := c.state.Codec
+		remoteRTP := ""
+		if c.remoteRTP != nil {
+			remoteRTP = c.remoteRTP.String()
+		}
+		c.mu.Unlock()
+		fields := map[string]string{
+			"call_id":    reqCallID,
+			"cseq":       strconv.FormatUint(uint64(reqSeq), 10),
+			"sdp_len":    strconv.Itoa(sdpLen),
+			"offerless":  strconv.FormatBool(offerless),
+			"status":     strconv.Itoa(status),
+			"direction":  direction,
+			"hold":       hold,
+			"codec":      codec,
+			"remote_rtp": remoteRTP,
+		}
+		for k, v := range extra {
+			fields[k] = v
+		}
+		c.emitCallSignaling("incoming_reinvite", fields)
+	}
+
 	c.incomingFinalMu.Lock()
 	defer c.incomingFinalMu.Unlock()
 	c.mu.Lock()
 	if !c.matchesActiveCallLocked(req) || c.localTag == "" {
 		c.mu.Unlock()
+		emitReinvite(481, nil)
 		_ = responder(newIncomingResponse(req, 481, "Call/Transaction Does Not Exist", nil))
 		return
 	}
@@ -701,17 +733,20 @@ func (c *callRuntime) handleReinvite(req *sip.Request, responder SIPResponder) {
 		response.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
 		decision, _, _ := negotiateUASSessionTimer(req)
 		c.decorateDialogResponse(response, decision)
+		emitReinvite(200, map[string]string{"retransmit": "true"})
 		_ = responder(response)
 		return
 	}
 	if c.state.State != "active" || c.reinviteAwaitACK {
 		// Initial ACK or a previous offer/answer is still outstanding.
 		c.mu.Unlock()
+		emitReinvite(491, nil)
 		_ = responder(newIncomingResponse(req, 491, "Request Pending", nil))
 		return
 	}
 	if c.remoteCSeq != 0 && seq <= c.remoteCSeq {
 		c.mu.Unlock()
+		emitReinvite(500, nil)
 		_ = responder(newIncomingResponse(req, 500, "Server Internal Error", nil))
 		return
 	}
@@ -723,6 +758,7 @@ func (c *callRuntime) handleReinvite(req *sip.Request, responder SIPResponder) {
 	if !ok {
 		response := newIncomingResponse(req, 422, "Session Interval Too Small", nil)
 		response.AppendHeader(sip.NewHeader("Min-SE", strconv.Itoa(minSE)))
+		emitReinvite(422, nil)
 		_ = responder(response)
 		return
 	}
@@ -732,12 +768,14 @@ func (c *callRuntime) handleReinvite(req *sip.Request, responder SIPResponder) {
 		answer, err := c.applyReoffer(req.Body())
 		if err != nil {
 			logger.Warn("IMS re-INVITE offer rejected", logger.String("error_class", "invalid_sdp"))
+			emitReinvite(488, map[string]string{"error": err.Error()})
 			_ = responder(newIncomingResponse(req, 488, "Not Acceptable Here", nil))
 			return
 		}
 		sdp = answer
 	} else {
 		if port == 0 {
+			emitReinvite(488, map[string]string{"error": "no local media port"})
 			_ = responder(newIncomingResponse(req, 488, "Not Acceptable Here", nil))
 			return
 		}
@@ -759,9 +797,11 @@ func (c *callRuntime) handleReinvite(req *sip.Request, responder SIPResponder) {
 	}
 	c.mu.Unlock()
 	if err := responder(response); err != nil {
+		emitReinvite(200, map[string]string{"error": err.Error()})
 		logger.Warn("IMS re-INVITE response failed", logger.String("error", err.Error()))
 		return
 	}
+	emitReinvite(200, nil)
 	c.startMedia()
 	c.applySessionTimer(callID, decision)
 }

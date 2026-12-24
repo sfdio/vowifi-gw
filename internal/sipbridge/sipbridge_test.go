@@ -173,12 +173,20 @@ func TestRTPBridgeLoopbackAndDTMF(t *testing.T) {
 	if rx == 0 || tx == 0 || peer == "" {
 		t.Fatalf("expected non-zero RTP bridge stats, got rx=%d tx=%d peer=%q", rx, tx, peer)
 	}
+	drx, drxVoice, dtx, dtxVoice, dpeer := bridge.DetailedStats()
+	if drx != rx || dtx != tx || dpeer != peer || drxVoice == 0 || dtxVoice == 0 {
+		t.Fatalf("unexpected detailed RTP stats: rx=%d(%d) tx=%d(%d) peer=%q", drx, drxVoice, dtx, dtxVoice, dpeer)
+	}
+	if pcmHasVoice(make([]byte, PCMBytesPerFrame)) {
+		t.Fatal("expected silence frame to report pcmHasVoice=false")
+	}
 }
 
 type fakeController struct {
 	user     string
 	pass     string
 	line     string
+	onDial   func(ctx context.Context, lineID, dest string) (PCMStream, <-chan CallEvent, error)
 	onAnswer func(string) (PCMStream, error)
 	onReject func(string) error
 	onHangup func(string) error
@@ -190,7 +198,10 @@ func (f *fakeController) LookupSIPAccount(username string) (string, string, bool
 	}
 	return "", "", false
 }
-func (f *fakeController) Dial(_ context.Context, _, _ string) (PCMStream, <-chan CallEvent, error) {
+func (f *fakeController) Dial(ctx context.Context, lineID, dest string) (PCMStream, <-chan CallEvent, error) {
+	if f.onDial != nil {
+		return f.onDial(ctx, lineID, dest)
+	}
 	ch := make(chan CallEvent, 2)
 	ch <- CallEvent{State: "active"}
 	return &fakePCM{readCh: make(chan []byte)}, ch, nil
@@ -700,5 +711,377 @@ func TestAdvertiseIPRouteAware(t *testing.T) {
 	empty := &Server{cfg: Config{AdvertiseIP: ""}}
 	if got := empty.advertiseIP("127.0.0.1:5060"); got != "127.0.0.1" {
 		t.Fatalf("empty AdvertiseIP for loopback = %q, want 127.0.0.1", got)
+	}
+}
+
+func readSIPMessage(t *testing.T, conn *net.UDPConn, timeout time.Duration) (sip.Message, *net.UDPAddr) {
+	t.Helper()
+	buf := make([]byte, 4096)
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	n, addr, err := conn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read SIP message: %v", err)
+	}
+	parsed, err := sip.ParseMessage(buf[:n])
+	if err != nil {
+		t.Fatalf("parse SIP message: %v\n%s", err, string(buf[:n]))
+	}
+	return parsed, addr
+}
+
+func readSIPResponse(t *testing.T, conn *net.UDPConn, timeout time.Duration, minStatus int) (*sip.Response, *net.UDPAddr) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			t.Fatalf("timed out waiting for SIP response >= %d", minStatus)
+		}
+		msg, addr := readSIPMessage(t, conn, rem)
+		res, ok := msg.(*sip.Response)
+		if !ok {
+			continue
+		}
+		if res.StatusCode >= minStatus {
+			return res, addr
+		}
+	}
+}
+
+func sendAuthInvite(t *testing.T, conn *net.UDPConn, srvPort int, user, pass, dest, callID, fromTag string, sdp []byte) (branch string, srvAddr *net.UDPAddr) {
+	t.Helper()
+	srvAddr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: srvPort}
+	localPort := conn.LocalAddr().(*net.UDPAddr).Port
+	reqURI := fmt.Sprintf("sip:%s@127.0.0.1:%d", dest, srvPort)
+
+	inv1 := fmt.Sprintf(
+		"INVITE %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-inv1-%s;rport\r\n"+
+			"From: <sip:%s@127.0.0.1:%d>;tag=%s\r\nTo: <%s>\r\n"+
+			"Call-ID: %s\r\nCSeq: 1 INVITE\r\nContact: <sip:%s@198.18.0.1:%d;transport=udp>\r\n"+
+			"Max-Forwards: 70\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s",
+		reqURI, localPort, fromTag, user, srvPort, fromTag, reqURI, callID, user, localPort, len(sdp), string(sdp),
+	)
+	if _, err := conn.WriteToUDP([]byte(inv1), srvAddr); err != nil {
+		t.Fatalf("write unauth INVITE: %v", err)
+	}
+	res401, _ := readSIPResponse(t, conn, 2*time.Second, 200)
+	if res401.StatusCode != sip.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauth INVITE, got %d %s", res401.StatusCode, res401.Reason)
+	}
+	ack401 := fmt.Sprintf(
+		"ACK %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-inv1-%s;rport\r\n"+
+			"From: <sip:%s@127.0.0.1:%d>;tag=%s\r\nTo: %s\r\n"+
+			"Call-ID: %s\r\nCSeq: 1 ACK\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+		reqURI, localPort, fromTag, user, srvPort, fromTag, res401.To().Value(), callID,
+	)
+	_, _ = conn.WriteToUDP([]byte(ack401), srvAddr)
+
+	ch := parseDigestParams(res401.GetHeader("WWW-Authenticate").Value())
+	ha1 := md5Hex(user + ":" + digestRealm + ":" + pass)
+	ha2 := md5Hex("INVITE:" + reqURI)
+	respHash := md5Hex(ha1 + ":" + ch["nonce"] + ":00000001:cnonce2:auth:" + ha2)
+
+	branch = "z9hG4bK-inv2-" + fromTag
+	inv2 := fmt.Sprintf(
+		"INVITE %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=%s;rport\r\n"+
+			"From: <sip:%s@127.0.0.1:%d>;tag=%s\r\nTo: <%s>\r\n"+
+			"Call-ID: %s\r\nCSeq: 2 INVITE\r\nContact: <sip:%s@198.18.0.1:%d;transport=udp>\r\n"+
+			"Authorization: Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", uri=\"%s\", qop=auth, nc=00000001, cnonce=\"cnonce2\", response=\"%s\"\r\n"+
+			"Max-Forwards: 70\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s",
+		reqURI, localPort, branch, user, srvPort, fromTag, reqURI, callID, user, localPort,
+		user, digestRealm, ch["nonce"], reqURI, respHash, len(sdp), string(sdp),
+	)
+	if _, err := conn.WriteToUDP([]byte(inv2), srvAddr); err != nil {
+		t.Fatalf("write auth INVITE: %v", err)
+	}
+	return branch, srvAddr
+}
+
+func TestHandleInviteEarly180NoSDP_200RetransmitUntilACK_AndSoftphoneBYENo481(t *testing.T) {
+	evCh := make(chan CallEvent, 4)
+	hangupCalled := make(chan string, 1)
+	ctrl := &fakeController{
+		user: "sim_out",
+		pass: "s3cr3t",
+		line: "line-out",
+		onDial: func(_ context.Context, lineID, dest string) (PCMStream, <-chan CallEvent, error) {
+			if lineID != "line-out" || dest != "+18002428478" {
+				t.Errorf("unexpected dial target: line=%q dest=%q", lineID, dest)
+			}
+			return &fakePCM{readCh: make(chan []byte)}, evCh, nil
+		},
+		onHangup: func(lineID string) error {
+			// Simulate synchronous carrier ended event arriving immediately during Hangup.
+			evCh <- CallEvent{State: "ended"}
+			hangupCalled <- lineID
+			return nil
+		},
+	}
+	srv := startTestSIPServer(t, ctrl, 27500, 27510)
+
+	softConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer softConn.Close()
+	localPort := softConn.LocalAddr().(*net.UDPAddr).Port
+
+	sdp := BuildSDPOffer("198.18.0.1", 29000, 11)
+	callID := "out-call-1"
+	fromTag := "out1"
+	_, srvAddr := sendAuthInvite(t, softConn, srv.ListenPort(), "sim_out", "s3cr3t", "+18002428478", callID, fromTag, sdp)
+
+	r100, _ := readSIPResponse(t, softConn, 2*time.Second, 100)
+	if r100.StatusCode != sip.StatusTrying {
+		t.Fatalf("expected 100 Trying, got %d %s", r100.StatusCode, r100.Reason)
+	}
+
+	// Early event without early media must produce 180 Ringing with NO SDP (never 183).
+	evCh <- CallEvent{State: "early", EarlyMedia: false}
+	r180, _ := readSIPResponse(t, softConn, 2*time.Second, 180)
+	if r180.StatusCode != sip.StatusRinging {
+		t.Fatalf("expected 180 Ringing for EarlyMedia=false, got %d %s", r180.StatusCode, r180.Reason)
+	}
+	if len(r180.Body()) != 0 {
+		t.Fatalf("expected empty body on 180 Ringing, got %d bytes", len(r180.Body()))
+	}
+
+	// Active event sends 200 OK with SDP and Contact ;transport=udp.
+	evCh <- CallEvent{State: "active"}
+	r200, _ := readSIPResponse(t, softConn, 2*time.Second, 200)
+	if r200.StatusCode != sip.StatusOK || len(r200.Body()) == 0 {
+		t.Fatalf("expected 200 OK with SDP, got %d len=%d", r200.StatusCode, len(r200.Body()))
+	}
+	contact := r200.GetHeader("Contact")
+	if contact == nil || !strings.Contains(contact.Value(), ";transport=udp") {
+		t.Fatalf("expected 200 OK Contact with ;transport=udp, got %v", contact)
+	}
+	toHdr := r200.To().Value()
+	if !strings.Contains(toHdr, "tag=") {
+		t.Fatalf("expected To tag on 200 OK, got %q", toHdr)
+	}
+
+	// Before ACK is sent, UDP server must retransmit 200 OK after ~500ms.
+	r200Retry, _ := readSIPResponse(t, softConn, 1500*time.Millisecond, 200)
+	if r200Retry.StatusCode != sip.StatusOK {
+		t.Fatalf("expected retransmitted 200 OK, got %d", r200Retry.StatusCode)
+	}
+
+	// Send ACK for 200 OK.
+	reqURI := fmt.Sprintf("sip:+18002428478@127.0.0.1:%d", srv.ListenPort())
+	ack200 := fmt.Sprintf(
+		"ACK %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-ack200-out1;rport\r\n"+
+			"From: <sip:sim_out@127.0.0.1:%d>;tag=%s\r\nTo: %s\r\n"+
+			"Call-ID: %s\r\nCSeq: 2 ACK\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+		reqURI, localPort, srv.ListenPort(), fromTag, toHdr, callID,
+	)
+	_, _ = softConn.WriteToUDP([]byte(ack200), srvAddr)
+	time.Sleep(50 * time.Millisecond)
+
+	// Softphone sends BYE -> server replies 200 OK and must NOT send a duplicate BYE back.
+	byeMsg := fmt.Sprintf(
+		"BYE %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-bye-out1;rport\r\n"+
+			"From: <sip:sim_out@127.0.0.1:%d>;tag=%s\r\nTo: %s\r\n"+
+			"Call-ID: %s\r\nCSeq: 3 BYE\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+		reqURI, localPort, srv.ListenPort(), fromTag, toHdr, callID,
+	)
+	_, _ = softConn.WriteToUDP([]byte(byeMsg), srvAddr)
+
+	select {
+	case id := <-hangupCalled:
+		if id != "line-out" {
+			t.Fatalf("Hangup lineID=%q, want line-out", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Hangup on outbound BYE")
+	}
+
+	gotBye200 := false
+	deadline := time.Now().Add(250 * time.Millisecond)
+	buf := make([]byte, 4096)
+	for time.Now().Before(deadline) {
+		_ = softConn.SetReadDeadline(deadline)
+		n, _, err := softConn.ReadFromUDP(buf)
+		if err != nil {
+			break
+		}
+		parsed, err := sip.ParseMessage(buf[:n])
+		if err != nil {
+			continue
+		}
+		if req, ok := parsed.(*sip.Request); ok && req.Method == sip.BYE {
+			t.Fatalf("unexpected duplicate BYE sent back to softphone after softphone BYE: %s", req.StartLine())
+		}
+		if res, ok := parsed.(*sip.Response); ok && res.StatusCode == sip.StatusOK && res.CSeq() != nil && res.CSeq().MethodName == sip.BYE {
+			gotBye200 = true
+		}
+	}
+	if !gotBye200 {
+		t.Fatal("expected 200 OK response to softphone BYE")
+	}
+}
+
+func TestHandleInviteCancelWhileRingingSends487AndHangup(t *testing.T) {
+	evCh := make(chan CallEvent, 4)
+	hangupCalled := make(chan string, 1)
+	ctrl := &fakeController{
+		user: "sim_cnl",
+		pass: "s3cr3t",
+		line: "line-cnl",
+		onDial: func(_ context.Context, _, _ string) (PCMStream, <-chan CallEvent, error) {
+			return &fakePCM{readCh: make(chan []byte)}, evCh, nil
+		},
+		onHangup: func(lineID string) error {
+			hangupCalled <- lineID
+			return nil
+		},
+	}
+	srv := startTestSIPServer(t, ctrl, 27600, 27610)
+
+	softConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer softConn.Close()
+	localPort := softConn.LocalAddr().(*net.UDPAddr).Port
+
+	sdp := BuildSDPOffer("127.0.0.1", 29100, 12)
+	callID := "out-cancel-1"
+	fromTag := "cnl1"
+	invBranch, srvAddr := sendAuthInvite(t, softConn, srv.ListenPort(), "sim_cnl", "s3cr3t", "+18002428478", callID, fromTag, sdp)
+
+	_, _ = readSIPResponse(t, softConn, 2*time.Second, 100)
+	evCh <- CallEvent{State: "early", EarlyMedia: false}
+	r180, _ := readSIPResponse(t, softConn, 2*time.Second, 180)
+	if r180.StatusCode != sip.StatusRinging {
+		t.Fatalf("expected 180 Ringing, got %d", r180.StatusCode)
+	}
+
+	reqURI := fmt.Sprintf("sip:+18002428478@127.0.0.1:%d", srv.ListenPort())
+	cancelMsg := fmt.Sprintf(
+		"CANCEL %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=%s;rport\r\n"+
+			"From: <sip:sim_cnl@127.0.0.1:%d>;tag=%s\r\nTo: <%s>\r\n"+
+			"Call-ID: %s\r\nCSeq: 2 CANCEL\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+		reqURI, localPort, invBranch, srv.ListenPort(), fromTag, reqURI, callID,
+	)
+	if _, err := softConn.WriteToUDP([]byte(cancelMsg), srvAddr); err != nil {
+		t.Fatalf("write CANCEL: %v", err)
+	}
+
+	var gotCancel200, gotInvite487 bool
+	deadline := time.Now().Add(2 * time.Second)
+	for !(gotCancel200 && gotInvite487) && time.Now().Before(deadline) {
+		msg, _ := readSIPMessage(t, softConn, time.Until(deadline))
+		res, ok := msg.(*sip.Response)
+		if !ok || res.CSeq() == nil {
+			continue
+		}
+		if res.CSeq().MethodName == sip.CANCEL && res.StatusCode == sip.StatusOK {
+			gotCancel200 = true
+		}
+		if res.CSeq().MethodName == sip.INVITE && res.StatusCode == sip.StatusRequestTerminated {
+			gotInvite487 = true
+		}
+	}
+	if !gotCancel200 || !gotInvite487 {
+		t.Fatalf("expected CANCEL 200 and INVITE 487, got cancel200=%v invite487=%v", gotCancel200, gotInvite487)
+	}
+
+	select {
+	case id := <-hangupCalled:
+		if id != "line-cnl" {
+			t.Fatalf("Hangup lineID=%q, want line-cnl", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Hangup on outbound CANCEL")
+	}
+}
+
+func TestNotifyIncomingCallSoftphoneBYEDoesNotSendDuplicateBYE(t *testing.T) {
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	hangupCalled := make(chan string, 1)
+	ctrl := &fakeController{
+		user: "sim_in_bye",
+		pass: "s3cr3t",
+		line: "line-in-bye",
+		onAnswer: func(string) (PCMStream, error) {
+			return &fakePCM{readCh: make(chan []byte)}, nil
+		},
+		onHangup: func(lineID string) error {
+			// Simulate synchronous carrier teardown closing done during Hangup.
+			closeOnce.Do(func() { close(done) })
+			hangupCalled <- lineID
+			return nil
+		},
+	}
+	srv := startTestSIPServer(t, ctrl, 27700, 27710)
+
+	softConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer softConn.Close()
+	softPort := softConn.LocalAddr().(*net.UDPAddr).Port
+	registerRawSoftphone(t, softConn, srv.ListenPort(), "sim_in_bye", "s3cr3t", fmt.Sprintf("sip:sim_in_bye@198.18.0.1:%d;transport=udp", softPort))
+
+	callID := "carrier-in-bye@att.net"
+	if _, err := srv.NotifyIncomingCall(context.Background(), "line-in-bye", callID, "+15032107299", done); err != nil {
+		t.Fatalf("NotifyIncomingCall: %v", err)
+	}
+	invite, fromAddr := readSIPRequest(t, softConn, 2*time.Second)
+
+	sdp := BuildSDPAnswer("198.18.0.1", 28200, 88, PayloadPCMA, 101, true)
+	r200 := sip.NewResponseFromRequest(invite, sip.StatusOK, "OK", sdp)
+	r200.To().Params.Add("tag", "soft-bye-1")
+	r200.AppendHeader(sip.NewHeader("Contact", fmt.Sprintf("<sip:sim_in_bye@198.18.0.1:%d>", softPort)))
+	r200.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	_, _ = softConn.WriteToUDP([]byte(r200.String()), fromAddr)
+
+	ack, _ := readSIPRequest(t, softConn, 2*time.Second)
+	if ack.Method != sip.ACK {
+		t.Fatalf("expected ACK, got %s", ack.Method)
+	}
+
+	// Softphone hangs up -> server replies 200 OK and must NOT send BYE back.
+	reqURI := fmt.Sprintf("sip:sim_in_bye@127.0.0.1:%d;transport=udp", srv.ListenPort())
+	byeMsg := fmt.Sprintf(
+		"BYE %s SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK-in-bye1;rport\r\n"+
+			"From: %s\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: 2 BYE\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+		reqURI, softPort, r200.To().Value(), r200.From().Value(), callID,
+	)
+	_, _ = softConn.WriteToUDP([]byte(byeMsg), fromAddr)
+
+	select {
+	case id := <-hangupCalled:
+		if id != "line-in-bye" {
+			t.Fatalf("Hangup lineID=%q, want line-in-bye", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Hangup on incoming BYE")
+	}
+
+	gotBye200 := false
+	deadline := time.Now().Add(250 * time.Millisecond)
+	buf := make([]byte, 4096)
+	for time.Now().Before(deadline) {
+		_ = softConn.SetReadDeadline(deadline)
+		n, _, err := softConn.ReadFromUDP(buf)
+		if err != nil {
+			break
+		}
+		parsed, err := sip.ParseMessage(buf[:n])
+		if err != nil {
+			continue
+		}
+		if req, ok := parsed.(*sip.Request); ok && req.Method == sip.BYE {
+			t.Fatalf("unexpected duplicate BYE sent back to softphone after incoming BYE: %s", req.StartLine())
+		}
+		if res, ok := parsed.(*sip.Response); ok && res.StatusCode == sip.StatusOK && res.CSeq() != nil && res.CSeq().MethodName == sip.BYE {
+			gotBye200 = true
+		}
+	}
+	if !gotBye200 {
+		t.Fatal("expected 200 OK response to incoming softphone BYE")
 	}
 }

@@ -2,6 +2,7 @@ package sipbridge
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"sync"
@@ -115,7 +116,9 @@ type RTPBridge struct {
 	lastDTMF  uint32
 	hasDTMF   bool
 	rxPackets uint64
+	rxVoice   uint64
 	txPackets uint64
+	txVoice   uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -204,6 +207,11 @@ func (b *RTPBridge) recvLoop(jb *jitterBuffer) {
 			continue
 		}
 		pcm := DecodePCMFrame(pkt.Payload, pkt.PayloadType)
+		if pcmHasVoice(pcm) {
+			b.mu.Lock()
+			b.rxVoice++
+			b.mu.Unlock()
+		}
 		if len(pcm) == PCMBytesPerFrame {
 			jb.push(pcm)
 		} else if len(pcm) > 0 {
@@ -263,6 +271,7 @@ func (b *RTPBridge) sendLoop() {
 		if peer == nil {
 			continue
 		}
+		voice := pcmHasVoice(pcm)
 		encoded := EncodePCMFrame(pcm, pt)
 		raw := EncodeRTP(RTPPacket{
 			PayloadType: pt,
@@ -274,9 +283,22 @@ func (b *RTPBridge) sendLoop() {
 		if _, err := b.conn.WriteToUDP(raw, peer); err == nil {
 			b.mu.Lock()
 			b.txPackets++
+			if voice {
+				b.txVoice++
+			}
 			b.mu.Unlock()
 		}
 	}
+}
+
+func pcmHasVoice(pcm []byte) bool {
+	for i := 0; i+1 < len(pcm); i += 2 {
+		s := int16(binary.LittleEndian.Uint16(pcm[i : i+2]))
+		if s > 64 || s < -64 {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *RTPBridge) Stats() (rx, tx uint64, peer string) {
@@ -286,6 +308,15 @@ func (b *RTPBridge) Stats() (rx, tx uint64, peer string) {
 		peer = b.peer.String()
 	}
 	return b.rxPackets, b.txPackets, peer
+}
+
+func (b *RTPBridge) DetailedStats() (rx, rxVoice, tx, txVoice uint64, peer string) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.peer != nil {
+		peer = b.peer.String()
+	}
+	return b.rxPackets, b.rxVoice, b.txPackets, b.txVoice, peer
 }
 
 func (b *RTPBridge) Close() {

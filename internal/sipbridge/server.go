@@ -65,7 +65,26 @@ type activeCall struct {
 	rtpPort         int
 	bridge          *RTPBridge
 	cancel          context.CancelFunc
+	ackCh           chan struct{}
+	ackOnce         sync.Once
 	closed          bool
+}
+
+func (ac *activeCall) markAcked() {
+	if ac == nil || ac.ackCh == nil {
+		return
+	}
+	ac.ackOnce.Do(func() {
+		close(ac.ackCh)
+	})
+}
+
+func (s *Server) isCallClosed(callID string) bool {
+	s.mu.RLock()
+	ac, ok := s.calls[callID]
+	closed := !ok || ac.closed
+	s.mu.RUnlock()
+	return closed
 }
 
 type Config struct {
@@ -475,6 +494,17 @@ func (s *Server) sendChallenge(req *sip.Request, tx sip.ServerTransaction) {
 	res.AppendHeader(sip.NewHeader("WWW-Authenticate",
 		fmt.Sprintf(`Digest realm="%s", nonce="%s", algorithm=MD5, qop="auth"`, digestRealm, nonce)))
 	_ = tx.Respond(res)
+	if req.IsInvite() {
+		go func() {
+			for {
+				select {
+				case <-tx.Acks():
+				case <-tx.Done():
+					return
+				}
+			}
+		}()
+	}
 }
 
 func (s *Server) handleOptions(req *sip.Request, tx sip.ServerTransaction) {
@@ -591,8 +621,7 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 
-	peerIP := net.ParseIP(remoteSDP.IP)
-	peerAddr := &net.UDPAddr{IP: peerIP, Port: remoteSDP.Port}
+	peerAddr := resolveInitialRTPPeer(remoteSDP.IP, remoteSDP.Port, req.Source())
 	dtmfPT := DefaultDTMFPT
 	if remoteSDP.HasDTMF {
 		dtmfPT = remoteSDP.DTMFPT
@@ -601,7 +630,14 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 		_ = s.controller.SendDTMF(s.ctx, lineID, digit)
 	})
 
+	transportLower := strings.ToLower(strings.TrimSpace(req.Transport()))
+	if transportLower == "" {
+		transportLower = "udp"
+	}
 	advIP := s.advertiseIP(req.Source())
+	listenPort := s.ListenPort()
+	contactVal := fmt.Sprintf("<sip:%s@%s:%d;transport=%s>", dest, advIP, listenPort, transportLower)
+	ackCh := make(chan struct{})
 	s.mu.Lock()
 	s.seqID++
 	sessID := s.seqID
@@ -617,8 +653,9 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 		cseq:       initialCSeq,
 		bridge:     bridge,
 		cancel:     callCancel,
+		ackCh:      ackCh,
 		remoteAddr: req.Source(),
-		transport:  strings.ToLower(req.Transport()),
+		transport:  transportLower,
 	}
 	if from := req.From(); from != nil {
 		ac.remoteDialogURI = from.Address.String()
@@ -637,27 +674,115 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	s.calls[callID] = ac
 	s.mu.Unlock()
 
+	s.emitLog("info", lineID, fmt.Sprintf("SIP outbound INVITE -> %s from %s (%s, adv=%s, codec=%s, sdp=%s:%d, initial_peer=%s)",
+		dest, req.Source(), strings.ToUpper(transportLower), advIP, remoteSDP.Codec, remoteSDP.IP, remoteSDP.Port, peerAddr.String()))
+
+	tx.OnCancel(func(_ *sip.Request) {
+		s.emitLog("info", lineID, "SIP softphone cancelled outbound INVITE")
+		go func() {
+			s.cleanupCall(callID)
+			_ = s.controller.Hangup(s.ctx, lineID)
+		}()
+	})
+
 	sdpAnswer := BuildSDPAnswer(advIP, rtpPort, sessID, remoteSDP.PayloadType, dtmfPT, remoteSDP.HasDTMF)
 
 	earlySent := false
 	ringSent := false
 	answered := false
+	acked := false
+	var (
+		ok200              *sip.Response
+		retransmitTimer    *time.Timer
+		retransmitCh       <-chan time.Time
+		retransmitInterval = 500 * time.Millisecond
+		retransmitDeadline time.Time
+	)
+	stopRetransmit := func() {
+		if retransmitTimer != nil {
+			retransmitTimer.Stop()
+			retransmitTimer = nil
+		}
+		retransmitCh = nil
+	}
+	defer stopRetransmit()
+	defer s.cleanupCall(callID)
 
-	go func() {
-		defer s.cleanupCall(callID)
-		for {
+	var txAcks <-chan *sip.Request = tx.Acks()
+	var waitAckCh <-chan struct{} = ackCh
+
+	send180 := func() {
+		if ringSent || earlySent || answered {
+			return
+		}
+		ringSent = true
+		res := sip.NewResponseFromRequest(req, sip.StatusRinging, "Ringing", nil)
+		if to := res.To(); to != nil {
+			to.Params.Add("tag", ac.localTag)
+		}
+		res.AppendHeader(sip.NewHeader("Contact", contactVal))
+		_ = tx.Respond(res)
+		s.emitLog("info", lineID, "SIP outbound 180 Ringing sent")
+	}
+
+	for {
+		select {
+		case <-callCtx.Done():
+			return
+		case <-waitAckCh:
+			if !acked {
+				acked = true
+				stopRetransmit()
+				s.emitLog("info", lineID, "SIP outbound ACK received")
+			}
+			waitAckCh = nil
+			txAcks = nil
+		case <-txAcks:
+			if !acked {
+				acked = true
+				stopRetransmit()
+				s.emitLog("info", lineID, "SIP outbound ACK received")
+			}
+			waitAckCh = nil
+			txAcks = nil
+		case <-retransmitCh:
+			if !answered || acked || ok200 == nil {
+				retransmitCh = nil
+				continue
+			}
 			select {
-			case <-callCtx.Done():
-				return
-			case ev, ok := <-events:
-				if !ok {
+			case <-tx.Done():
+				retransmitCh = nil
+				continue
+			default:
+			}
+			if !time.Now().Before(retransmitDeadline) {
+				retransmitCh = nil
+				s.emitLog("warn", lineID, "SIP outbound 200 OK ACK not received within 32s")
+				continue
+			}
+			_ = tx.Respond(ok200)
+			retransmitInterval *= 2
+			if retransmitInterval > 4*time.Second {
+				retransmitInterval = 4 * time.Second
+			}
+			retransmitTimer.Reset(retransmitInterval)
+		case ev, ok := <-events:
+			if !ok {
+				stopRetransmit()
+				if callCtx.Err() == nil && !s.isCallClosed(callID) {
 					if !answered {
 						_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusTemporarilyUnavailable, "Call ended", nil))
+					} else {
+						s.emitLog("info", lineID, "carrier ended outbound call -> sending SIP BYE")
+						s.sendBye(ac)
 					}
-					return
 				}
-				switch ev.State {
-				case "early":
+				return
+			}
+			switch ev.State {
+			case "early":
+				if ev.EarlyMedia {
 					if !earlySent && !answered {
 						earlySent = true
 						res := sip.NewResponseFromRequest(req, sip.StatusSessionInProgress, "Session Progress", sdpAnswer)
@@ -665,34 +790,45 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 						if to := res.To(); to != nil {
 							to.Params.Add("tag", ac.localTag)
 						}
+						res.AppendHeader(sip.NewHeader("Contact", contactVal))
 						_ = tx.Respond(res)
 						bridge.Start()
+						s.emitLog("info", lineID, "SIP outbound 183 Session Progress sent (early media)")
 					}
-				case "ringing":
-					if !ringSent && !answered {
-						ringSent = true
-						res := sip.NewResponseFromRequest(req, sip.StatusRinging, "Ringing", nil)
-						if to := res.To(); to != nil {
-							to.Params.Add("tag", ac.localTag)
-						}
-						_ = tx.Respond(res)
+				} else {
+					send180()
+				}
+			case "ringing":
+				send180()
+			case "active":
+				if !answered {
+					answered = true
+					ok200 = sip.NewResponseFromRequest(req, sip.StatusOK, "OK", sdpAnswer)
+					ok200.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+					if to := ok200.To(); to != nil {
+						to.Params.Add("tag", ac.localTag)
 					}
-				case "active":
-					if !answered {
-						answered = true
-						res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", sdpAnswer)
-						res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
-						if to := res.To(); to != nil {
-							to.Params.Add("tag", ac.localTag)
-						}
-						res.AppendHeader(sip.NewHeader("Contact", fmt.Sprintf("<sip:%s@%s:%d>", dest, advIP, s.ListenPort())))
-						_ = tx.Respond(res)
-						if !earlySent {
-							earlySent = true
-							bridge.Start()
-						}
+					ok200.AppendHeader(sip.NewHeader("Contact", contactVal))
+					ok200.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS"))
+					if err := tx.Respond(ok200); err != nil {
+						s.emitLog("warn", lineID, "SIP outbound 200 OK send failed: "+err.Error())
+					} else {
+						s.emitLog("info", lineID, "SIP outbound 200 OK sent")
 					}
-				case "failed", "ended":
+					if !earlySent {
+						earlySent = true
+						bridge.Start()
+					}
+					if transportLower == "udp" && !acked {
+						retransmitInterval = 500 * time.Millisecond
+						retransmitDeadline = time.Now().Add(32 * time.Second)
+						retransmitTimer = time.NewTimer(retransmitInterval)
+						retransmitCh = retransmitTimer.C
+					}
+				}
+			case "failed", "ended":
+				stopRetransmit()
+				if callCtx.Err() == nil && !s.isCallClosed(callID) {
 					if !answered {
 						reason := ev.Reason
 						if reason == "" {
@@ -700,26 +836,39 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 						}
 						_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusTemporarilyUnavailable, reason, nil))
 					} else {
+						s.emitLog("info", lineID, "carrier ended outbound call -> sending SIP BYE")
 						s.sendBye(ac)
 					}
-					return
 				}
+				return
 			}
 		}
-	}()
+	}
 }
 
-func (s *Server) handleAck(_ *sip.Request, _ sip.ServerTransaction) {}
-
-func (s *Server) handleCancel(req *sip.Request, tx sip.ServerTransaction) {
-	_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil))
+func (s *Server) handleAck(req *sip.Request, _ sip.ServerTransaction) {
 	if h := req.CallID(); h != nil {
 		s.mu.RLock()
 		ac := s.calls[h.Value()]
 		s.mu.RUnlock()
 		if ac != nil {
-			_ = s.controller.Hangup(s.ctx, ac.lineID)
-			s.cleanupCall(ac.callID)
+			ac.markAcked()
+		}
+	}
+}
+
+func (s *Server) handleCancel(req *sip.Request, tx sip.ServerTransaction) {
+	_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil))
+	if h := req.CallID(); h != nil {
+		callID := h.Value()
+		s.mu.RLock()
+		ac := s.calls[callID]
+		s.mu.RUnlock()
+		if ac != nil {
+			lineID, dir := ac.lineID, ac.direction
+			s.emitLog("info", lineID, fmt.Sprintf("SIP softphone sent CANCEL (%s)", dir))
+			s.cleanupCall(callID)
+			_ = s.controller.Hangup(s.ctx, lineID)
 		}
 	}
 }
@@ -727,12 +876,15 @@ func (s *Server) handleCancel(req *sip.Request, tx sip.ServerTransaction) {
 func (s *Server) handleBye(req *sip.Request, tx sip.ServerTransaction) {
 	_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil))
 	if h := req.CallID(); h != nil {
+		callID := h.Value()
 		s.mu.RLock()
-		ac := s.calls[h.Value()]
+		ac := s.calls[callID]
 		s.mu.RUnlock()
 		if ac != nil {
-			_ = s.controller.Hangup(s.ctx, ac.lineID)
-			s.cleanupCall(ac.callID)
+			lineID, dir := ac.lineID, ac.direction
+			s.emitLog("info", lineID, fmt.Sprintf("SIP softphone sent BYE (%s)", dir))
+			s.cleanupCall(callID)
+			_ = s.controller.Hangup(s.ctx, lineID)
 		}
 	}
 }
@@ -908,6 +1060,9 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 				}
 				return
 			case <-done:
+				if invCtx.Err() != nil || s.isCallClosed(callID) {
+					return
+				}
 				if answered {
 					s.emitLog("info", lineID, "carrier ended incoming call -> sending SIP BYE")
 					s.sendBye(ac)
@@ -1057,7 +1212,7 @@ func (s *Server) sendBye(ac *activeCall) {
 		return
 	}
 	s.mu.Lock()
-	if ac.remoteURI.Host == "" {
+	if ac.closed || ac.remoteURI.Host == "" {
 		s.mu.Unlock()
 		return
 	}
@@ -1134,8 +1289,8 @@ func (s *Server) cleanupCall(callID string) {
 	}
 	if bridge != nil {
 		bridge.Close()
-		rx, tx, peer := bridge.Stats()
-		s.emitLog("info", lineID, fmt.Sprintf("SIP RTP bridge closed (%s): rx=%d tx=%d peer=%s", direction, rx, tx, peer))
+		rx, rxVoice, tx, txVoice, peer := bridge.DetailedStats()
+		s.emitLog("info", lineID, fmt.Sprintf("SIP RTP bridge closed (%s): rx=%d(voice=%d) tx=%d(voice=%d) peer=%s", direction, rx, rxVoice, tx, txVoice, peer))
 	} else if rtpConn != nil {
 		_ = rtpConn.Close()
 		if s.pool != nil {

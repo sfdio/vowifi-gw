@@ -100,9 +100,10 @@ type lineRuntime struct {
 	line           store.Line
 	proxyAddr      string
 	status         LineStatus
-	lastCallID     string
-	lastCallState  string
-	callEvents     chan sipbridge.CallEvent
+	lastCallID         string
+	lastCallState      string
+	lastCallEarlyMedia bool
+	callEvents         chan sipbridge.CallEvent
 	incomingDone   chan struct{}
 	incomingCallID string
 	stopped        bool
@@ -811,21 +812,24 @@ func (rt *lineRuntime) OnEvent(eventJSON string) {
 	rt.status.UpdatedAt = time.Now().UTC()
 
 	call := raw.Call
-	stateChanged := call.CallID != rt.lastCallID || call.State != rt.lastCallState
+	prevCallState := rt.lastCallState
+	earlyChanged := call.State == "early" && call.EarlyMedia != rt.lastCallEarlyMedia
+	stateChanged := call.CallID != rt.lastCallID || call.State != rt.lastCallState || earlyChanged
 	if stateChanged {
 		rt.lastCallID = call.CallID
 		rt.lastCallState = call.State
+		rt.lastCallEarlyMedia = call.EarlyMedia
 		if rt.callEvents != nil {
 			evCh = rt.callEvents
 			switch strings.ToLower(call.State) {
 			case "early":
 				callEvent = &sipbridge.CallEvent{State: "early", EarlyMedia: call.EarlyMedia}
-			case "outgoing":
-				callEvent = &sipbridge.CallEvent{State: "ringing"}
 			case "active":
 				callEvent = &sipbridge.CallEvent{State: "active"}
 			case "ended", "idle":
-				callEvent = &sipbridge.CallEvent{State: "ended", Reason: call.LastError}
+				if prevCallState != "" && prevCallState != "idle" && prevCallState != "ended" && prevCallState != "failed" {
+					callEvent = &sipbridge.CallEvent{State: "ended", Reason: call.LastError}
+				}
 			case "failed":
 				callEvent = &sipbridge.CallEvent{State: "failed", Reason: call.LastError}
 			}
