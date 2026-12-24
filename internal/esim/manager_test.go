@@ -780,3 +780,96 @@ wait:
 		t.Fatalf("expected only Other 00 00 to enter Open while name-only lpac is active; seen=%v", seen)
 	}
 }
+
+type splitSerialUSBBackend struct {
+	opens     chan string
+	pathReady atomic.Bool
+}
+
+func (b *splitSerialUSBBackend) Available() bool { return true }
+func (b *splitSerialUSBBackend) ListReaders(context.Context) ([]pcsc.RawReader, error) {
+	usb, sn := "", "StableSerial"
+	if b.pathReady.Load() {
+		usb, sn = "1-9", ""
+	}
+	return []pcsc.RawReader{
+		{USBPath: usb, SerialNo: sn, Name: "Mock 00 00", CardPresent: true},
+		{USBPath: "1-12", Name: "Other 00 00", CardPresent: true},
+	}, nil
+}
+func (b *splitSerialUSBBackend) Open(_ context.Context, name string) (pcsc.Card, error) {
+	b.opens <- name
+	return nil, pcsc.ErrNoCard
+}
+
+func TestLPACSerialToUSBDisjointSplitKeepsSameSlotMutualExclusion(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "lpac")
+	script := `#!/bin/sh
+case "$1 $2" in
+ "version ") echo '{"type":"lpa","payload":{"code":0,"data":"2.3.0"}}' ;;
+ "driver apdu") echo '{"type":"lpa","payload":{"code":0,"data":[{"name":"Mock 00 00","env":"0"}]}}' ;;
+ "chip info")
+     touch "$SPLITTMP/entered"
+     while [ ! -f "$SPLITTMP/release" ]; do sleep .01; done
+     echo '{"type":"lpa","payload":{"code":0,"data":{"eidValue":"89049032000000000000000000000001"}}}' ;;
+ *) exit 1 ;;
+esac
+`
+	t.Setenv("SPLITTMP", dir)
+	if err := os.WriteFile(f, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b := &splitSerialUSBBackend{opens: make(chan string, 2)}
+	svc := pcsc.NewWithBackend(b)
+	m := NewManager(svc, nil, nil, f, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := m.runLPAC(ctx, Target{ReaderName: "Mock 00 00"}, "", true, 5*time.Second, "chip", "info")
+		done <- err
+	}()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "entered")); err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("mock lpac failed to start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	b.pathReady.Store(true)
+	svc.InvalidateCache()
+	readsDone := make(chan struct{}, 2)
+	for _, port := range []string{"1-12", "1-9"} {
+		go func() {
+			_, _ = svc.ReadICCID(ctx, pcsc.Selector{USBPath: port})
+			readsDone <- struct{}{}
+		}()
+	}
+	seen := map[string]bool{}
+	timer := time.NewTimer(400 * time.Millisecond)
+	defer timer.Stop()
+wait:
+	for len(seen) < 2 {
+		select {
+		case n := <-b.opens:
+			seen[n] = true
+		case <-timer.C:
+			break wait
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		<-readsDone
+	}
+	if seen["Mock 00 00"] || !seen["Other 00 00"] {
+		t.Fatalf("expected only Other 00 00 to enter Open during serial->USB split; seen=%v", seen)
+	}
+}

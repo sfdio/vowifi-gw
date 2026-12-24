@@ -1207,3 +1207,157 @@ func TestOpenV2RejectsLegacyV2WithoutPersistedAt(t *testing.T) {
 		t.Fatalf("rejected legacy v2 database was mutated: before=%+v after=%+v err=%v", before, after, err)
 	}
 }
+
+func TestMigrationCanonicalizesAssignedSMSPartSIMAndRejoinsV2(t *testing.T) {
+	const card = "89000000000000000001"
+	h := iccidSHA256Hex(card)
+	at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name, sim         string
+		confirm, isolated bool
+	}{
+		{"standard", h, false, false},
+		{"raw", card, false, false},
+		{"upper", strings.ToUpper(h), false, false},
+		{"padded", " " + h + " ", false, false},
+		{"lineConfirmed", "", true, false},
+		{"lineUnconfirmed", "", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			p := filepath.Join(t.TempDir(), "v1.db")
+			seedBasicV1DB(t, p)
+			st, err := Open(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := SMSPart{LineID: "L1", SIM: tc.sim, Sender: "123", MessageID: "a", Seq: 1, Total: 2, Ref: 17, RefBits: 8, Content: "hello "}
+			if first, err := st.SaveSMSPart(ctx, a, at.Add(-time.Second), nil, ConcatTimeout(time.Hour)); err != nil || !first.Inserted || len(first.Messages) != 0 {
+				t.Fatalf("seed part failed: %+v err=%v", first, err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			opts := MigrateOptions{Now: func() time.Time { return at }}
+			if tc.confirm {
+				opts.ConfirmedHistoryLines = []string{"L1"}
+			}
+			res, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v2, err := OpenV2(res.WorkDBPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var owner, storedSIM, rawLegacySIM string
+			if err := v2.db.QueryRow(`SELECT card_iccid, sim FROM sms_parts WHERE message_id='a'`).Scan(&owner, &storedSIM); err != nil {
+				_ = v2.Close()
+				t.Fatal(err)
+			}
+			if err := v2.db.QueryRow(`SELECT sim FROM legacy_sms_parts_v1 WHERE message_id='a'`).Scan(&rawLegacySIM); err != nil {
+				_ = v2.Close()
+				t.Fatal(err)
+			}
+			wantRaw := tc.sim
+			if wantRaw == "" {
+				wantRaw = "L1"
+			}
+			if rawLegacySIM != wantRaw {
+				_ = v2.Close()
+				t.Fatalf("legacy_sms_parts_v1.sim altered: got %q want %q", rawLegacySIM, wantRaw)
+			}
+			if tc.isolated {
+				if owner != "unassigned:L1" || storedSIM != wantRaw {
+					_ = v2.Close()
+					t.Fatalf("unconfirmed part not preserved verbatim in quarantine: owner=%q sim=%q", owner, storedSIM)
+				}
+				_ = v2.Close()
+				return
+			}
+			if owner != card || storedSIM != h {
+				_ = v2.Close()
+				t.Fatalf("expected canonical assigned part: owner=%q sim=%q want=%q", owner, storedSIM, h)
+			}
+			second := a
+			second.LineID = ""
+			second.CardICCID = card
+			second.SIM = h
+			second.MessageID = "b"
+			second.Seq = 2
+			second.Content = "world"
+			b, err := v2.SaveSMSPart(ctx, second, at.Add(time.Second), nil, ConcatTimeout(time.Hour))
+			if err != nil {
+				_ = v2.Close()
+				t.Fatal(err)
+			}
+			var openParts int
+			_ = v2.db.QueryRow(`SELECT COUNT(*) FROM sms_parts WHERE card_iccid=? AND assembled_id=''`, card).Scan(&openParts)
+			swept, err := v2.SweepSMSParts(ctx, card, "", at.Add(2*time.Hour), time.Hour, nil)
+			_ = v2.Close()
+			if err != nil || len(b.Messages) != 1 || b.Messages[0].Body != "hello world" || openParts != 0 || len(swept.Messages) != 0 {
+				t.Fatalf("assigned v1 part failed to rejoin v2: msgs=%+v open=%d swept=%d err=%v", b.Messages, openParts, len(swept.Messages), err)
+			}
+			drill, err := RollbackDrill(ctx, res.WorkDBPath, res.BackupPath, t.TempDir(), res.MigratedAt)
+			if err != nil || len(drill.Delta.NewMessages) != 1 || drill.Delta.NewMessages[0]["body"] != "hello world" {
+				t.Fatalf("cross-upgrade message missing from rollback delta: delta=%+v err=%v", drill.Delta.NewMessages, err)
+			}
+		})
+	}
+
+	// Colliding legacy rows with different raw SIM spellings must deduplicate or conflict-archive cleanly.
+	for _, tc := range []struct {
+		name, c1, c2 string
+		wantMerged   int
+		wantArchived int
+	}{
+		{"dedup_raw_vs_upper", "hello", "hello", 2, 0},
+		{"conflict_raw_vs_upper", "hello", "other", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			p := filepath.Join(t.TempDir(), "coll.db")
+			seedBasicV1DB(t, p)
+			db, err := sql.Open("sqlite", p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = db.Exec(`UPDATE lines SET iccid=?, imei='', user_agent=''`, card)
+			if err == nil {
+				_, err = db.Exec(`INSERT INTO sms_parts(line_id,sim,message_id,sender,ref,total,seq,content,received_at) VALUES ('L1',?,'dup','123',1,2,1,?,1), ('L2',?,'dup','123',1,2,1,?,1)`,
+					card, tc.c1, strings.ToUpper(h), tc.c2)
+			}
+			_ = db.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pf, err := PreflightV1ToV2(ctx, p, PreflightOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(pf.SMSPartCollisions) != 1 || pf.SMSPartCollisions[0].DedupMergedRows != tc.wantMerged || pf.SMSPartCollisions[0].ConflictArchived != tc.wantArchived {
+				t.Fatalf("unexpected preflight collision summary: %+v", pf.SMSPartCollisions)
+			}
+			res, err := DryRunMigrateOnCopy(ctx, p, t.TempDir(), MigrateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v2, err := OpenV2(res.WorkDBPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v2.Close()
+			var mainSIMs int
+			if err := v2.db.QueryRow(`SELECT COUNT(*) FROM sms_parts WHERE card_iccid=? AND sim=? AND message_id='dup'`, card, h).Scan(&mainSIMs); err != nil || mainSIMs != 1 {
+				t.Fatalf("expected 1 canonical row in sms_parts, got %d err=%v", mainSIMs, err)
+			}
+			if tc.wantArchived == 1 {
+				var archSIM string
+				if err := v2.db.QueryRow(`SELECT sim FROM migration_conflict_sms_parts WHERE card_iccid=? AND message_id='dup'`, card).Scan(&archSIM); err != nil || archSIM != h {
+					t.Fatalf("expected canonical sim in migration_conflict_sms_parts, got %q err=%v", archSIM, err)
+				}
+			}
+		})
+	}
+}

@@ -271,6 +271,15 @@ func setsOverlap(a, b map[string]struct{}) bool {
 	return false
 }
 
+func (l *slotLease) hasUSBSlot() bool {
+	for k := range l.strongKeys {
+		if strings.HasPrefix(k, "usb:") {
+			return true
+		}
+	}
+	return false
+}
+
 func leasesConflict(a, b *slotLease) bool {
 	if a.global || b.global {
 		return true
@@ -278,10 +287,13 @@ func leasesConflict(a, b *slotLease) bool {
 	if setsOverlap(a.strongKeys, b.strongKeys) {
 		return true
 	}
-	if len(a.strongKeys) == 0 || len(b.strongKeys) == 0 {
-		return setsOverlap(a.weakNames, b.weakNames)
+	if !setsOverlap(a.weakNames, b.weakNames) {
+		return false
 	}
-	return false
+	// A serial on one side and a USB path on the other cannot prove
+	// that the same PC/SC name refers to two different slots. Serialize
+	// this pair until release. Distinct known USB slots can still run.
+	return !a.hasUSBSlot() || !b.hasUSBSlot()
 }
 
 func (s *Service) hasOverlapLocked(want *slotLease, ignore *slotLease) bool {
@@ -831,12 +843,40 @@ func mergeSlotIdentity(prev slotIdentity, next RawReader) (slotIdentity, bool) {
 	return merged, true
 }
 
-func leaseSpecForSlot(id slotIdentity, cur RawReader) *slotLease {
+func sharedSerialsInSnapshot(norm []RawReader) map[string]bool {
+	portsBySerial := make(map[string]map[string]struct{})
+	for _, r := range norm {
+		if r.IdentityAmbiguous {
+			continue
+		}
+		port := strings.ToLower(strings.TrimSpace(r.USBPath))
+		sn := strings.ToLower(strings.TrimSpace(r.SerialNo))
+		if port == "" || sn == "" {
+			continue
+		}
+		if portsBySerial[sn] == nil {
+			portsBySerial[sn] = make(map[string]struct{})
+		}
+		portsBySerial[sn][port] = struct{}{}
+	}
+	var shared map[string]bool
+	for sn, ports := range portsBySerial {
+		if len(ports) >= 2 {
+			if shared == nil {
+				shared = make(map[string]bool)
+			}
+			shared[sn] = true
+		}
+	}
+	return shared
+}
+
+func leaseSpecForSlot(id slotIdentity, cur RawReader, serialShared bool) *slotLease {
 	var strong []string
 	if id.usbPath != "" {
 		strong = append(strong, fmt.Sprintf("usb:%s#%d", id.usbPath, id.slotNo))
 	}
-	if id.serialNo != "" {
+	if id.serialNo != "" && !(serialShared && id.usbPath != "") {
 		strong = append(strong, fmt.Sprintf("serial:%s#%d", strings.ToLower(id.serialNo), id.slotNo))
 	}
 	return makeSlotLeaseSpec(strong, []string{cur.Name, id.name})
@@ -848,8 +888,17 @@ func leaseSpecForSlot(id slotIdentity, cur RawReader) *slotLease {
 // across re-enumerations. Any contradiction with a previously confirmed identity
 // fails explicitly with ErrReaderChanged.
 func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawReader, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return RawReader{}, nil, err
+	}
 	raw, err := s.backend.ListReaders(ctx)
 	if err != nil {
+		return RawReader{}, nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return RawReader{}, nil, err
 	}
 	target, err := MatchReaderStrict(raw, sel)
@@ -863,7 +912,8 @@ func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawRea
 	if !confirmed.hasStrong && confirmed.name == "" {
 		return RawReader{}, nil, fmt.Errorf("%w: target reader has no stable identity", ErrAmbiguousReader)
 	}
-	want := leaseSpecForSlot(confirmed, target)
+	shared := sharedSerialsInSnapshot(normalizeReaders(raw))
+	want := leaseSpecForSlot(confirmed, target, shared[strings.ToLower(confirmed.serialNo)])
 	var lease *slotLease
 
 	const maxRounds = 8
@@ -880,6 +930,10 @@ func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawRea
 			s.releaseSlotLease(lease)
 			return RawReader{}, nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			s.releaseSlotLease(lease)
+			return RawReader{}, nil, err
+		}
 		curTarget, err := MatchReaderStrict(curRaw, sel)
 		if err != nil {
 			s.releaseSlotLease(lease)
@@ -891,10 +945,15 @@ func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawRea
 			return RawReader{}, nil, fmt.Errorf("%w: %s -> %s", ErrReaderChanged, confirmed.describe(), readerLockKey(curTarget))
 		}
 		confirmed = nextConfirmed
-		needed := leaseSpecForSlot(confirmed, curTarget)
+		curShared := sharedSerialsInSnapshot(normalizeReaders(curRaw))
+		needed := leaseSpecForSlot(confirmed, curTarget, curShared[strings.ToLower(confirmed.serialNo)])
 		status, nextSpec := s.ensureLeaseCovers(lease, needed)
 		switch status {
 		case leaseAlreadyCovered:
+			if err := ctx.Err(); err != nil {
+				s.releaseSlotLease(lease)
+				return RawReader{}, nil, err
+			}
 			return curTarget, func() { s.releaseSlotLease(lease) }, nil
 		case leaseExpandedInPlace:
 			want = nextSpec

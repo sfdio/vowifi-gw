@@ -692,4 +692,189 @@ func TestStrongAndWeakLeaseConflictRules(t *testing.T) {
 	if leasesConflict(weakA, weakOther) {
 		t.Fatal("weak leases with different names must not conflict")
 	}
+	serialA := makeSlotLeaseSpec([]string{"serial:stableserial#0"}, []string{"Same 00 00"})
+	if !leasesConflict(serialA, strongA) || !leasesConflict(strongA, serialA) {
+		t.Fatal("serial-only and USB-only leases sharing a name must conflict")
+	}
+}
+
+func TestSlotIdentityTransitionMatrix(t *testing.T) {
+	forms := []string{"N", "S", "U", "US"}
+	makeReader := func(form string) RawReader {
+		r := RawReader{Name: "Mock 00 00", CardPresent: true}
+		if form == "U" || form == "US" {
+			r.USBPath = "1-9"
+		}
+		if form == "S" || form == "US" {
+			r.SerialNo = "StableSerial"
+		}
+		return r
+	}
+	for _, from := range forms {
+		for _, to := range forms {
+			t.Run(from+"_to_"+to, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					cur := makeReader(from)
+					var same, other atomic.Int32
+					errStop := errors.New("mock Open reached")
+					b := &matrixTestBackend{
+						list: func() []RawReader {
+							return []RawReader{cur, {Name: "Other 00 00", USBPath: "1-12", Index: 1, CardPresent: true}}
+						},
+						open: func(name string) error {
+							if name == "Mock 00 00" {
+								same.Add(1)
+							} else {
+								other.Add(1)
+							}
+							return errStop
+						},
+					}
+					s := NewWithBackend(b)
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					entered := make(chan struct{})
+					release := make(chan struct{})
+					done := make(chan error, 1)
+					go func() {
+						done <- s.WithTargetLock(ctx, Selector{Name: "Mock 00 00"}, func(RawReader) error {
+							close(entered)
+							<-release
+							return nil
+						})
+					}()
+					synctest.Wait()
+					<-entered
+					cur = makeReader(to)
+					s.InvalidateCache()
+					readDone := make(chan error, 2)
+					for _, name := range []string{"Mock 00 00", "Other 00 00"} {
+						go func() {
+							_, e := s.ReadICCID(ctx, Selector{Name: name})
+							readDone <- e
+						}()
+					}
+					synctest.Wait()
+					gotSame, gotOther := same.Load(), other.Load()
+					close(release)
+					synctest.Wait()
+					if len(done) != 1 || len(readDone) != 2 {
+						cancel()
+						t.Fatal("request still waiting after lease release")
+					}
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+					for i := 0; i < 2; i++ {
+						if err := <-readDone; !errors.Is(err, errStop) && !errors.Is(err, ErrReaderChanged) && !errors.Is(err, ErrAmbiguousReader) {
+							t.Fatalf("unexpected error: %v", err)
+						}
+					}
+					if gotSame != 0 || gotOther != 1 {
+						t.Fatalf("%s->%s beforeRelease same=%d other=%d (want 0, 1)", from, to, gotSame, gotOther)
+					}
+				})
+			})
+		}
+	}
+}
+
+type matrixTestBackend struct {
+	list func() []RawReader
+	open func(string) error
+}
+
+func (b *matrixTestBackend) Available() bool                                  { return true }
+func (b *matrixTestBackend) ListReaders(context.Context) ([]RawReader, error) { return b.list(), nil }
+func (b *matrixTestBackend) Open(_ context.Context, name string) (Card, error) {
+	return nil, b.open(name)
+}
+
+func TestAcquireLockedTargetCancelDuringRefreshSkipsOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls, opens atomic.Int32
+	errStop := errors.New("mock Open reached")
+	b := &matrixTestBackend{
+		list: func() []RawReader {
+			if calls.Add(1) == 2 {
+				cancel()
+			}
+			return []RawReader{{Name: "Mock 00 00", USBPath: "1-9", SerialNo: "StableSerial", CardPresent: true}}
+		},
+		open: func(string) error {
+			opens.Add(1)
+			return errStop
+		},
+	}
+	s := NewWithBackend(b)
+	if _, err := s.ReadICCID(ctx, Selector{USBPath: "1-9"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if opens.Load() != 0 {
+		t.Fatalf("expected 0 Open calls after refresh cancel, got %d", opens.Load())
+	}
+	// Subsequent valid request on the same slot must still proceed (lease released).
+	if _, err := s.ReadICCID(context.Background(), Selector{USBPath: "1-9"}); !errors.Is(err, errStop) || opens.Load() != 1 {
+		t.Fatalf("subsequent request blocked or failed: opens=%d err=%v", opens.Load(), err)
+	}
+}
+
+func TestSharedSerialAcrossDistinctUSBPortsRunsInParallel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var otherOpens atomic.Int32
+		errStop := errors.New("mock Open reached")
+		b := &matrixTestBackend{
+			list: func() []RawReader {
+				return []RawReader{
+					{Name: "Mock 00 00", USBPath: "1-9", SerialNo: "00000000", CardPresent: true},
+					{Name: "Other 01 00", USBPath: "1-12", SerialNo: "00000000", CardPresent: true, Index: 1},
+				}
+			},
+			open: func(name string) error {
+				if name == "Other 01 00" {
+					otherOpens.Add(1)
+				}
+				return errStop
+			},
+		}
+		s := NewWithBackend(b)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- s.WithTargetLock(context.Background(), Selector{USBPath: "1-9"}, func(RawReader) error {
+				close(entered)
+				<-release
+				return nil
+			})
+		}()
+		synctest.Wait()
+		<-entered
+		read := make(chan error, 1)
+		go func() {
+			_, err := s.ReadICCID(context.Background(), Selector{USBPath: "1-12"})
+			read <- err
+		}()
+		synctest.Wait()
+		before := otherOpens.Load()
+		close(release)
+		synctest.Wait()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-read; !errors.Is(err, errStop) {
+			t.Fatal(err)
+		}
+		if before != 1 {
+			t.Fatalf("expected distinct USB ports sharing a serial to run in parallel, got before=%d", before)
+		}
+	})
+	// Snapshot with only one USB-pathed device must remain conservative.
+	if shared := sharedSerialsInSnapshot(normalizeReaders([]RawReader{
+		{Name: "Mock 00 00", USBPath: "1-9", SerialNo: "00000000"},
+		{Name: "Other 01 00", SerialNo: "00000000"},
+	})); shared["00000000"] {
+		t.Fatal("serial must not be treated as shared unless >=2 distinct USB ports are online")
+	}
 }

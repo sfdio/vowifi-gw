@@ -747,6 +747,18 @@ type v1Message struct {
 	CreatedAt  int64
 }
 
+// canonicalMigratedPartSIM maps legacy sms_parts.sim to canonical lowercase
+// SHA-256(card_iccid) whenever ownership is assigned to a real card so
+// migrated parts rejoin post-upgrade v2 SaveSMSPart and SweepSMSParts.
+// Unassigned isolated buckets retain the raw legacy sim value untouched.
+func canonicalMigratedPartSIM(owner, rawSIM string) string {
+	owner = strings.TrimSpace(owner)
+	if owner == "" || strings.HasPrefix(owner, "unassigned:") {
+		return rawSIM
+	}
+	return strings.ToLower(iccidSHA256Hex(owner))
+}
+
 func iccidSHA256Hex(iccid string) string {
 	sum := sha256.Sum256([]byte(iccid))
 	return hex.EncodeToString(sum[:])
@@ -1488,7 +1500,8 @@ func PreflightV1ToV2(ctx context.Context, dbPath string, opts PreflightOptions) 
 	// SMS part collision preview using planned historical owners.
 	partGroups := make(map[string][]v1SMSPart)
 	for _, p := range parts {
-		pk := plan.partOwner[p.ID] + "\x00" + p.SIM + "\x00" + p.MessageID
+		targetSIM := canonicalMigratedPartSIM(plan.partOwner[p.ID], p.SIM)
+		pk := plan.partOwner[p.ID] + "\x00" + targetSIM + "\x00" + p.MessageID
 		partGroups[pk] = append(partGroups[pk], p)
 	}
 	for pk, grp := range partGroups {
@@ -1930,14 +1943,15 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 	seenParts := make(map[string]*seenCall)
 	for _, p := range parts {
 		cardKey := plan.partOwner[p.ID]
-		key := cardKey + "\x00" + p.SIM + "\x00" + p.MessageID
+		targetSIM := canonicalMigratedPartSIM(cardKey, p.SIM)
+		key := cardKey + "\x00" + targetSIM + "\x00" + p.MessageID
 		sig := smsPartBusinessSig(p)
 		oldRowID := fmt.Sprintf("%d", p.ID)
 		if first, exists := seenParts[key]; !exists {
 			r, err := tx.ExecContext(ctx, `INSERT INTO sms_parts
 				(card_iccid, sim, message_id, legacy_line_id, legacy_part_id, sender, sender_key, ref_bits, ref, total, seq, content, alphabet, payload, lang_lock, lang_shift, ambiguous, at, received_at, assembled_id)
 				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				cardKey, p.SIM, p.MessageID, p.LineID, p.ID, p.Sender, p.SenderKey, p.RefBits, p.Ref, p.Total, p.Seq,
+				cardKey, targetSIM, p.MessageID, p.LineID, p.ID, p.Sender, p.SenderKey, p.RefBits, p.Ref, p.Total, p.Seq,
 				p.Content, p.Alphabet, p.Payload, p.LangLock, p.LangShift, p.Ambiguous, p.At, p.ReceivedAt, p.AssembledID,
 			)
 			if err != nil {
@@ -1967,7 +1981,7 @@ func MigrateV1ToV2(ctx context.Context, dbPath string, opts MigrateOptions) (Mig
 			r, err := tx.ExecContext(ctx, `INSERT INTO migration_conflict_sms_parts
 				(card_iccid, sim, message_id, legacy_line_id, legacy_part_id, sender, sender_key, ref_bits, ref, total, seq, content, alphabet, payload, lang_lock, lang_shift, ambiguous, at, received_at, assembled_id, conflict_with)
 				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				cardKey, p.SIM, p.MessageID, p.LineID, p.ID, p.Sender, p.SenderKey, p.RefBits, p.Ref, p.Total, p.Seq,
+				cardKey, targetSIM, p.MessageID, p.LineID, p.ID, p.Sender, p.SenderKey, p.RefBits, p.Ref, p.Total, p.Seq,
 				p.Content, p.Alphabet, p.Payload, p.LangLock, p.LangShift, p.Ambiguous, p.At, p.ReceivedAt, p.AssembledID, first.targetID,
 			)
 			if err != nil {
@@ -2289,7 +2303,8 @@ func reconcileMigrationTx(
 					return fmt.Errorf("reconcile: sms_part provenance references unknown legacy row %s", legID)
 				}
 				payloadMatch := bytes.Equal(payload, orig.Payload) && (payload == nil) == (orig.Payload == nil)
-				if card != plan.partOwner[orig.ID] || sim != orig.SIM || mid != orig.MessageID ||
+				wantSIM := canonicalMigratedPartSIM(plan.partOwner[orig.ID], orig.SIM)
+				if card != plan.partOwner[orig.ID] || sim != wantSIM || mid != orig.MessageID ||
 					sender != orig.Sender || senderKey != orig.SenderKey ||
 					refBits != orig.RefBits || refNum != orig.Ref || total != orig.Total || seq != orig.Seq ||
 					content != orig.Content || alphabet != orig.Alphabet || !payloadMatch ||
