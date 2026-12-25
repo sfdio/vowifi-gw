@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -872,4 +873,71 @@ wait:
 	if seen["Mock 00 00"] || !seen["Other 00 00"] {
 		t.Fatalf("expected only Other 00 00 to enter Open during serial->USB split; seen=%v", seen)
 	}
+}
+
+type repeatedSerialReenumBackend struct {
+	n atomic.Int32
+}
+
+func (b *repeatedSerialReenumBackend) Available() bool { return true }
+func (b *repeatedSerialReenumBackend) ListReaders(context.Context) ([]pcsc.RawReader, error) {
+	zero := pcsc.RawReader{Name: "Twin 00 00", SerialNo: "00000000", CardPresent: true, SlotKnown: true}
+	one := pcsc.RawReader{Name: "Twin 01 00", SerialNo: "00000000", Index: 1, CardPresent: true, SlotKnown: true}
+	if b.n.Add(1) == 1 {
+		zero.USBPath = "1-9"
+		one.USBPath = "1-12"
+	} else {
+		one.USBPath = "1-9"
+	}
+	return []pcsc.RawReader{zero, one}, nil
+}
+func (b *repeatedSerialReenumBackend) Open(context.Context, string) (pcsc.Card, error) {
+	return nil, errors.New("unexpected PC/SC Open")
+}
+
+func TestLPACRepeatedSerialNameReassignmentRefusesWrongChip(t *testing.T) {
+	runCase := func(t *testing.T, port string) {
+		t.Helper()
+		dir := t.TempDir()
+		f := filepath.Join(dir, "lpac")
+		marker := filepath.Join(dir, "selected")
+		t.Setenv("LPAC_REENUM_OUT", marker)
+		script := `#!/bin/sh
+case "$1 $2" in
+  "version ") echo '{"type":"lpa","payload":{"code":0,"data":"2.3.0"}}' ;;
+  "driver apdu") echo '{"type":"lpa","payload":{"code":0,"data":[{"name":"Twin 00 00","env":"0"},{"name":"Twin 01 00","env":"1"}]}}' ;;
+  "chip info")
+    case "$LPAC_APDU_PCSC_DRV_IFID/$LPAC_APDU_PCSC_DRV_NAME" in
+      "0/Twin 00 00") echo B > "$LPAC_REENUM_OUT" ;;
+      "1/Twin 01 00") echo A > "$LPAC_REENUM_OUT" ;;
+      *) exit 2 ;;
+    esac
+    echo '{"type":"lpa","payload":{"code":0,"data":{"eidValue":"89049032000000000000000000000001"}}}' ;;
+  *) exit 1 ;;
+esac
+`
+		if err := os.WriteFile(f, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		m := NewManager(pcsc.NewWithBackend(&repeatedSerialReenumBackend{}), nil, nil, f, nil)
+		_, _, _, err := m.runLPAC(context.Background(), Target{ReaderName: "Twin 00 00", ReaderPort: port}, "", true, 3*time.Second, "chip", "info")
+		raw, rErr := os.ReadFile(marker)
+		who := strings.TrimSpace(string(raw))
+		if errors.Is(rErr, os.ErrNotExist) {
+			who = "none"
+		} else if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if port != "" {
+			if err != nil || who != "A" {
+				t.Fatalf("expected explicit USB port to target chip A, got who=%s err=%v", who, err)
+			}
+			return
+		}
+		if who != "none" || !errors.Is(err, pcsc.ErrAmbiguousReader) {
+			t.Fatalf("expected ErrAmbiguousReader without targeting chip B, got who=%s err=%v", who, err)
+		}
+	}
+	t.Run("by_name_refused", func(t *testing.T) { runCase(t, "") })
+	t.Run("by_port_targets_A", func(t *testing.T) { runCase(t, "1-9") })
 }

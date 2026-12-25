@@ -124,9 +124,12 @@ type CacheInvalidator interface {
 }
 
 type slotLease struct {
-	strongKeys map[string]struct{}
-	weakNames  map[string]struct{}
-	global     bool
+	// Two independently confirmed USB slots may share this serial. Preserve
+	// the alias so a later, less complete snapshot still conflicts with us.
+	sharedAliases map[string]struct{}
+	strongKeys    map[string]struct{}
+	weakNames     map[string]struct{}
+	global        bool
 }
 
 type leaseExpandResult int
@@ -188,8 +191,9 @@ func (s *Service) ensureSlotCondLocked() *sync.Cond {
 
 func makeSlotLeaseSpec(strong []string, weakNames []string) *slotLease {
 	spec := &slotLease{
-		strongKeys: make(map[string]struct{}),
-		weakNames:  make(map[string]struct{}),
+		sharedAliases: make(map[string]struct{}),
+		strongKeys:    make(map[string]struct{}),
+		weakNames:     make(map[string]struct{}),
 	}
 	for _, k := range strong {
 		nk := strings.ToLower(strings.TrimSpace(k))
@@ -217,9 +221,13 @@ func makeSlotLeaseSpec(strong []string, weakNames []string) *slotLease {
 
 func cloneSlotLease(src *slotLease) *slotLease {
 	cp := &slotLease{
-		strongKeys: make(map[string]struct{}, len(src.strongKeys)),
-		weakNames:  make(map[string]struct{}, len(src.weakNames)),
-		global:     src.global,
+		sharedAliases: make(map[string]struct{}, len(src.sharedAliases)),
+		strongKeys:    make(map[string]struct{}, len(src.strongKeys)),
+		weakNames:     make(map[string]struct{}, len(src.weakNames)),
+		global:        src.global,
+	}
+	for k := range src.sharedAliases {
+		cp.sharedAliases[k] = struct{}{}
 	}
 	for k := range src.strongKeys {
 		cp.strongKeys[k] = struct{}{}
@@ -233,6 +241,9 @@ func cloneSlotLease(src *slotLease) *slotLease {
 func unionSlotLease(a, b *slotLease) *slotLease {
 	out := cloneSlotLease(a)
 	out.global = a.global || b.global
+	for k := range b.sharedAliases {
+		out.sharedAliases[k] = struct{}{}
+	}
 	for k := range b.strongKeys {
 		out.strongKeys[k] = struct{}{}
 	}
@@ -248,6 +259,11 @@ func (l *slotLease) covers(want *slotLease) bool {
 	}
 	if want.global {
 		return false
+	}
+	for k := range want.sharedAliases {
+		if _, ok := l.sharedAliases[k]; !ok {
+			return false
+		}
 	}
 	for k := range want.strongKeys {
 		if _, ok := l.strongKeys[k]; !ok {
@@ -284,7 +300,11 @@ func leasesConflict(a, b *slotLease) bool {
 	if a.global || b.global {
 		return true
 	}
-	if setsOverlap(a.strongKeys, b.strongKeys) {
+	// Only alias vs alias can run in parallel, and any matching USB
+	// slot still conflicts through strongKeys. Never drop a serial entirely.
+	if setsOverlap(a.strongKeys, b.strongKeys) ||
+		setsOverlap(a.sharedAliases, b.strongKeys) ||
+		setsOverlap(b.sharedAliases, a.strongKeys) {
 		return true
 	}
 	if !setsOverlap(a.weakNames, b.weakNames) {
@@ -347,6 +367,7 @@ func (s *Service) ensureLeaseCovers(lease *slotLease, needed *slotLease) (leaseE
 	}
 	merged := unionSlotLease(lease, needed)
 	if !s.hasOverlapLocked(merged, lease) {
+		lease.sharedAliases = merged.sharedAliases
 		lease.strongKeys = merged.strongKeys
 		lease.weakNames = merged.weakNames
 		lease.global = merged.global
@@ -871,15 +892,44 @@ func sharedSerialsInSnapshot(norm []RawReader) map[string]bool {
 	return shared
 }
 
+// A repeated serial cannot prove continuity if either observation
+// lacks a port. Count even the devices whose path was unreadable.
+func repeatedSlotSerial(norm []RawReader, id slotIdentity) bool {
+	if id.serialNo == "" {
+		return false
+	}
+	seen := false
+	for _, r := range norm {
+		if r.SlotNo != id.slotNo || !strings.EqualFold(strings.TrimSpace(r.SerialNo), id.serialNo) {
+			continue
+		}
+		if seen {
+			return true
+		}
+		seen = true
+	}
+	return false
+}
+
 func leaseSpecForSlot(id slotIdentity, cur RawReader, serialShared bool) *slotLease {
 	var strong []string
 	if id.usbPath != "" {
 		strong = append(strong, fmt.Sprintf("usb:%s#%d", id.usbPath, id.slotNo))
 	}
-	if id.serialNo != "" && !(serialShared && id.usbPath != "") {
-		strong = append(strong, fmt.Sprintf("serial:%s#%d", strings.ToLower(id.serialNo), id.slotNo))
+	alias := ""
+	if id.serialNo != "" {
+		key := fmt.Sprintf("serial:%s#%d", strings.ToLower(id.serialNo), id.slotNo)
+		if serialShared && id.usbPath != "" && strings.TrimSpace(cur.USBPath) != "" && strings.TrimSpace(cur.SerialNo) != "" {
+			alias = key
+		} else {
+			strong = append(strong, key)
+		}
 	}
-	return makeSlotLeaseSpec(strong, []string{cur.Name, id.name})
+	lease := makeSlotLeaseSpec(strong, []string{cur.Name, id.name})
+	if alias != "" {
+		lease.sharedAliases[alias] = struct{}{}
+	}
+	return lease
 }
 
 // acquireLockedTarget locates sel, acquires a deadlock-free multi-key lease
@@ -912,7 +962,9 @@ func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawRea
 	if !confirmed.hasStrong && confirmed.name == "" {
 		return RawReader{}, nil, fmt.Errorf("%w: target reader has no stable identity", ErrAmbiguousReader)
 	}
-	shared := sharedSerialsInSnapshot(normalizeReaders(raw))
+	norm := normalizeReaders(raw)
+	repeated := repeatedSlotSerial(norm, confirmed)
+	shared := sharedSerialsInSnapshot(norm)
 	want := leaseSpecForSlot(confirmed, target, shared[strings.ToLower(confirmed.serialNo)])
 	var lease *slotLease
 
@@ -944,8 +996,14 @@ func (s *Service) acquireLockedTarget(ctx context.Context, sel Selector) (RawRea
 			s.releaseSlotLease(lease)
 			return RawReader{}, nil, fmt.Errorf("%w: %s -> %s", ErrReaderChanged, confirmed.describe(), readerLockKey(curTarget))
 		}
+		curNorm := normalizeReaders(curRaw)
+		repeated = repeated || repeatedSlotSerial(curNorm, nextConfirmed)
+		if repeated && (confirmed.usbPath == "" || strings.TrimSpace(curTarget.USBPath) == "") {
+			s.releaseSlotLease(lease)
+			return RawReader{}, nil, fmt.Errorf("%w: repeated serial without matching USB evidence", ErrAmbiguousReader)
+		}
 		confirmed = nextConfirmed
-		curShared := sharedSerialsInSnapshot(normalizeReaders(curRaw))
+		curShared := sharedSerialsInSnapshot(curNorm)
 		needed := leaseSpecForSlot(confirmed, curTarget, curShared[strings.ToLower(confirmed.serialNo)])
 		status, nextSpec := s.ensureLeaseCovers(lease, needed)
 		switch status {

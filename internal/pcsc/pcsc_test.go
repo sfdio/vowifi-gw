@@ -878,3 +878,253 @@ func TestSharedSerialAcrossDistinctUSBPortsRunsInParallel(t *testing.T) {
 		t.Fatal("serial must not be treated as shared unless >=2 distinct USB ports are online")
 	}
 }
+
+func TestSharedSerialLeasePreservedAfterRediscovery(t *testing.T) {
+	const (
+		nm0 = "Twin 00 00"
+		nm1 = "Twin 01 00"
+		sn  = "00000000"
+	)
+	synctest.Test(t, func(t *testing.T) {
+		var later atomic.Bool
+		var opens atomic.Int32
+		errStop := errors.New("mock Open reached")
+		b := &matrixTestBackend{
+			list: func() []RawReader {
+				if !later.Load() {
+					return []RawReader{
+						{Name: nm0, USBPath: "1-12", SerialNo: sn, CardPresent: true, SlotKnown: true},
+						{Name: nm1, USBPath: "1-9", SerialNo: sn, CardPresent: true, SlotKnown: true},
+					}
+				}
+				return []RawReader{
+					{Name: nm0, SerialNo: sn, CardPresent: true, SlotKnown: true},
+				}
+			},
+			open: func(name string) error {
+				if name == nm0 {
+					opens.Add(1)
+				}
+				return errStop
+			},
+		}
+		s := NewWithBackend(b)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- s.WithTargetLock(ctx, Selector{USBPath: "1-9"}, func(r RawReader) error {
+				if r.Name != nm1 {
+					return errors.New("expected A")
+				}
+				close(entered)
+				<-release
+				return nil
+			})
+		}()
+		synctest.Wait()
+		<-entered
+		later.Store(true)
+		s.InvalidateCache()
+		read := make(chan error, 1)
+		go func() {
+			_, e := s.ReadICCID(ctx, Selector{Name: nm0})
+			read <- e
+		}()
+		synctest.Wait()
+		before := opens.Load()
+		close(release)
+		synctest.Wait()
+		if len(done) != 1 || len(read) != 1 {
+			cancel()
+			t.Fatal("request stalled after lease release")
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-read; !errors.Is(err, errStop) {
+			t.Fatalf("expected mock Open after release, got %v", err)
+		}
+		if before != 0 || opens.Load() != 1 {
+			t.Fatalf("expected before=0 after=1, got before=%d after=%d", before, opens.Load())
+		}
+	})
+}
+
+func TestRepeatedSerialNameReassignmentRejectsWrongDevice(t *testing.T) {
+	const (
+		nm0 = "Twin 00 00"
+		nm1 = "Twin 01 00"
+		sn  = "00000000"
+	)
+	errStop := errors.New("mock Open reached")
+	runCase := func(t *testing.T, byPort bool) {
+		t.Helper()
+		var n atomic.Int32
+		opened := "none"
+		b := &matrixTestBackend{
+			list: func() []RawReader {
+				if n.Add(1) == 1 {
+					return []RawReader{
+						{Name: nm0, USBPath: "1-9", SerialNo: sn, CardPresent: true, SlotKnown: true},
+						{Name: nm1, USBPath: "1-12", SerialNo: sn, CardPresent: true, SlotKnown: true},
+					}
+				}
+				return []RawReader{
+					{Name: nm0, SerialNo: sn, CardPresent: true, SlotKnown: true},
+					{Name: nm1, USBPath: "1-9", SerialNo: sn, CardPresent: true, SlotKnown: true},
+				}
+			},
+			open: func(name string) error {
+				if name == nm0 {
+					opened = "B"
+				} else if name == nm1 {
+					opened = "A"
+				}
+				return errStop
+			},
+		}
+		s := NewWithBackend(b)
+		sel := Selector{Name: nm0}
+		if byPort {
+			sel.USBPath = "1-9"
+		}
+		_, err := s.ReadICCID(context.Background(), sel)
+		if byPort {
+			if opened != "A" || !errors.Is(err, errStop) {
+				t.Fatalf("expected explicit port to follow A, got opened=%s err=%v", opened, err)
+			}
+			return
+		}
+		if opened != "none" || !errors.Is(err, ErrAmbiguousReader) {
+			t.Fatalf("expected ErrAmbiguousReader with no Open on reassigned name, got opened=%s err=%v", opened, err)
+		}
+	}
+	t.Run("by_name_rejected", func(t *testing.T) { runCase(t, false) })
+	t.Run("by_port_follows_A", func(t *testing.T) { runCase(t, true) })
+	t.Run("target_lock_refused_before_callback", func(t *testing.T) {
+		var n atomic.Int32
+		called := false
+		b := &matrixTestBackend{
+			list: func() []RawReader {
+				if n.Add(1) == 1 {
+					return []RawReader{
+						{Name: nm0, USBPath: "1-9", SerialNo: sn, CardPresent: true, SlotKnown: true},
+						{Name: nm1, USBPath: "1-12", SerialNo: sn, CardPresent: true, SlotKnown: true},
+					}
+				}
+				return []RawReader{
+					{Name: nm0, SerialNo: sn, CardPresent: true, SlotKnown: true},
+					{Name: nm1, USBPath: "1-9", SerialNo: sn, CardPresent: true, SlotKnown: true},
+				}
+			},
+			open: func(string) error { return errStop },
+		}
+		s := NewWithBackend(b)
+		err := s.WithTargetLock(context.Background(), Selector{Name: nm0}, func(RawReader) error {
+			called = true
+			return nil
+		})
+		if called || !errors.Is(err, ErrAmbiguousReader) {
+			t.Fatalf("expected callback skipped with ErrAmbiguousReader, got called=%t err=%v", called, err)
+		}
+	})
+}
+
+func TestSharedSerialTransitionMatrix(t *testing.T) {
+	const (
+		nm0 = "Twin 00 00"
+		nm1 = "Twin 01 00"
+		sn  = "00000000"
+	)
+	forms := []string{"N", "S", "U", "US"}
+	makeReader := func(form string) RawReader {
+		r := RawReader{Name: nm0, CardPresent: true, SlotKnown: true}
+		if form == "S" || form == "US" {
+			r.SerialNo = sn
+		}
+		if form == "U" || form == "US" {
+			r.USBPath = "1-9"
+		}
+		return r
+	}
+	errStop := errors.New("mock Open reached")
+	for _, from := range forms {
+		for _, to := range forms {
+			t.Run(from+"_to_"+to, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var same, other atomic.Int32
+					cur := makeReader(from)
+					b := &matrixTestBackend{
+						list: func() []RawReader {
+							return []RawReader{cur, {Name: nm1, USBPath: "1-12", SerialNo: sn, CardPresent: true, SlotKnown: true}}
+						},
+						open: func(name string) error {
+							if name == nm0 {
+								same.Add(1)
+							} else {
+								other.Add(1)
+							}
+							return errStop
+						},
+					}
+					s := NewWithBackend(b)
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					entered := make(chan struct{})
+					release := make(chan struct{})
+					done := make(chan error, 1)
+					go func() {
+						done <- s.WithTargetLock(ctx, Selector{Name: nm0}, func(RawReader) error {
+							close(entered)
+							<-release
+							return nil
+						})
+					}()
+					synctest.Wait()
+					select {
+					case err := <-done:
+						if errors.Is(err, ErrAmbiguousReader) || errors.Is(err, ErrReaderChanged) {
+							return
+						}
+						t.Fatalf("unexpected early refusal: %v", err)
+					case <-entered:
+					default:
+						cancel()
+						t.Fatal("first request stalled")
+					}
+					cur = makeReader(to)
+					s.InvalidateCache()
+					read := make(chan error, 2)
+					for _, name := range []string{nm0, nm1} {
+						go func() {
+							_, e := s.ReadICCID(ctx, Selector{Name: name})
+							read <- e
+						}()
+					}
+					synctest.Wait()
+					gotSame, gotOther := same.Load(), other.Load()
+					close(release)
+					synctest.Wait()
+					if len(done) != 1 || len(read) != 2 {
+						cancel()
+						t.Fatal("request stalled after release")
+					}
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+					for range 2 {
+						if err := <-read; !errors.Is(err, errStop) && !errors.Is(err, ErrAmbiguousReader) && !errors.Is(err, ErrReaderChanged) {
+							t.Fatalf("unexpected error: %v", err)
+						}
+					}
+					if gotSame != 0 || (from == "US" && to == "US" && gotOther != 1) {
+						t.Fatalf("shared %s->%s beforeRelease same=%d other=%d", from, to, gotSame, gotOther)
+					}
+				})
+			})
+		}
+	}
+}
