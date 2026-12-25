@@ -692,6 +692,39 @@ func (s *V2Store) UpsertSimCard(c SimCard) (SimCard, error) {
 	return s.GetSimCard(c.ICCID)
 }
 
+// LinkCardEID updates the cached EID on an existing sim_cards row only; it
+// never inserts stub card records for disabled profiles.
+func (s *V2Store) LinkCardEID(iccid, eid string) error {
+	iccid = strings.TrimSpace(iccid)
+	eid = strings.TrimSpace(eid)
+	if iccid == "" || eid == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`UPDATE sim_cards SET eid = ?, updated_at = ? WHERE iccid = ? AND (eid = '' OR eid != ?)`,
+		eid, time.Now().UTC().UnixMilli(), iccid, eid,
+	)
+	return err
+}
+
+// LookupEIDByICCID finds the most recent cached EID for an ICCID from
+// esim_profiles (preferring enabled profiles), returning "" if absent.
+func (s *V2Store) LookupEIDByICCID(iccid string) (string, error) {
+	iccid = strings.TrimSpace(iccid)
+	if iccid == "" {
+		return "", nil
+	}
+	var eid string
+	err := s.db.QueryRow(
+		`SELECT eid FROM esim_profiles WHERE iccid = ? AND eid != '' ORDER BY CASE WHEN state = 'enabled' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`,
+		iccid,
+	).Scan(&eid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return eid, err
+}
+
 // SimCardPolicyPatch distinguishes omitted fields (nil) from explicit clears.
 type SimCardPolicyPatch struct {
 	Name                 *string

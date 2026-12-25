@@ -256,6 +256,8 @@ type readerRuntime struct {
 	opGen      uint64
 	proxyAddr  string
 	engine     VoWiFiEngine
+	stopOnce   sync.Once
+	stopErr    error
 
 	mu                 sync.RWMutex
 	stopped            bool
@@ -458,9 +460,9 @@ func (s *readerSlot) acquireHWBarrier(ctx context.Context, timeout time.Duration
 					s.stateMu.Unlock()
 					close(ch)
 					if shouldReprobe {
-						go func() {
+						s.mgr.spawnBG(func() {
 							_ = s.mgr.ProbeSlot(context.Background(), s.id)
-						}()
+						})
 					}
 				})
 			}
@@ -581,6 +583,28 @@ func (m *ReaderManager) isClosed() bool {
 	c := m.closed
 	m.mu.RUnlock()
 	return c
+}
+
+func (m *ReaderManager) spawnBG(fn func()) bool {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return false
+	}
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.bgWG.Done()
+		fn()
+	}()
+	return true
+}
+
+func (rt *readerRuntime) stopEngineOnce() error {
+	rt.stopOnce.Do(func() {
+		rt.stopErr = rt.engine.Stop()
+	})
+	return rt.stopErr
 }
 
 func (m *ReaderManager) publishSnapshot(s *readerSlot) {
@@ -958,7 +982,7 @@ func (m *ReaderManager) stopRuntimeWithBarrier(ctx context.Context, s *readerSlo
 	done := make(chan error, 1)
 	go func() {
 		defer release()
-		done <- rt.engine.Stop()
+		done <- rt.stopEngineOnce()
 	}()
 	timer := time.NewTimer(m.teardownTimeout)
 	defer timer.Stop()
@@ -1137,6 +1161,12 @@ func (m *ReaderManager) ProbeSlot(ctx context.Context, readerID string) error {
 		s.setStateIfOpGen(opGen, StateError, err.Error())
 		return err
 	}
+	if strings.TrimSpace(card.EID) == "" {
+		if eid, lErr := m.store.LookupEIDByICCID(card.ICCID); lErr == nil && eid != "" {
+			_ = m.store.LinkCardEID(card.ICCID, eid)
+			card.EID = eid
+		}
+	}
 
 	s.stateMu.Lock()
 	if s.opGen != opGen {
@@ -1217,6 +1247,11 @@ func (m *ReaderManager) persistEUICCOverview(readerID string, ov esim.Overview) 
 			})
 		}
 		_ = m.store.ReplaceESIMProfiles(ov.Chip.EID, profs)
+		for _, p := range ov.Profiles {
+			if strings.TrimSpace(p.ICCID) != "" {
+				_ = m.store.LinkCardEID(p.ICCID, ov.Chip.EID)
+			}
+		}
 	}
 }
 
@@ -1377,11 +1412,13 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 	s.stateMu.Unlock()
 
 	if startErr != nil {
+		// Prevent a racing ManualStop from calling Stop() on an engine whose Start() failed.
+		rt.stopOnce.Do(func() {})
 		m.publishSnapshot(s)
 		return startErr
 	}
 	if !valid {
-		_ = rt.engine.Stop()
+		_ = rt.stopEngineOnce()
 		m.publishSnapshot(s)
 		return context.Canceled
 	}
@@ -1423,6 +1460,10 @@ func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard R
 	if err := s.checkGuardLocked(guard); err != nil {
 		s.stateMu.Unlock()
 		return StopResult{}, err
+	}
+	if s.lease == LeaseESIM {
+		s.stateMu.Unlock()
+		return StopResult{}, ErrSlotBusyESIM
 	}
 	targetICCID := s.verifiedICCID
 	targetPolicyVer := s.verifiedPolicyVersion
@@ -1557,6 +1598,8 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 	if guard.ExpectedPolicyVersion != nil {
 		expectedVer = *guard.ExpectedPolicyVersion
 	}
+	entryOpGen := s.opGen
+	entryManualHold := s.manualHold
 	sel := s.selector
 	s.stateMu.Unlock()
 
@@ -1577,11 +1620,37 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 	}
 
 	s.stateMu.Lock()
-	if s.verifiedICCID != iccid {
+	if s.state == StateTeardownPending && s.hwDone != nil {
+		s.stateMu.Unlock()
+		return ErrTeardownPending
+	}
+	if s.lease == LeaseESIM || s.state == StateESIMBusy {
+		s.stateMu.Unlock()
+		return ErrSlotBusyESIM
+	}
+	if s.lease == LeaseCall {
+		s.stateMu.Unlock()
+		return ErrCallInProgress
+	}
+	if s.lease != LeaseNone {
+		s.stateMu.Unlock()
+		return ErrSlotBusy
+	}
+	if s.state == StateNeedsReview {
+		s.stateMu.Unlock()
+		return ErrCardNeedsReview
+	}
+	if s.state == StateDuplicateICCIDConflict {
+		s.stateMu.Unlock()
+		return ErrDuplicateICCID
+	}
+	if s.opGen != entryOpGen || s.verifiedICCID != iccid || (s.manualHold && !entryManualHold) {
 		s.stateMu.Unlock()
 		return ErrTargetConflict
 	}
-	s.verifiedPolicyVersion = newVer
+	if newVer > s.verifiedPolicyVersion {
+		s.verifiedPolicyVersion = newVer
+	}
 	s.manualHold = false
 	s.opGen++
 	opGen := s.opGen
@@ -1605,6 +1674,53 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 		}
 	}
 	return m.startVerifiedCard(opCtx, s, opGen, card, sel)
+}
+
+func (m *ReaderManager) stopSlotWithoutPersist(ctx context.Context, s *readerSlot, nextState ReaderState, setManualHold bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.stateMu.Lock()
+	if s.lease == LeaseESIM {
+		s.stateMu.Unlock()
+		return ErrSlotBusyESIM
+	}
+	s.opGen++
+	oldCancel := s.opCancel
+	s.opCancel = nil
+	rt := s.runtime
+	s.runtime = nil
+	s.lease = LeaseNone
+	s.leaseSessionID = ""
+	s.pendingReconnect = false
+	s.waitingReason = ""
+	s.manualHold = setManualHold
+	if s.state != StateTeardownPending {
+		s.state = nextState
+		if nextState == StateNeedsReview {
+			s.lastError = ErrCardNeedsReview.Error()
+		}
+	}
+	s.updatedAt = m.now()
+	if rt != nil {
+		rt.markStopping()
+	}
+	s.stateMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if rt != nil {
+		m.terminateRuntimeSessions(rt, "policy stop")
+	}
+	stopErr := m.stopRuntimeWithBarrier(ctx, s, rt)
+	if rt == nil {
+		if wErr := s.waitHWIdle(ctx, m.teardownTimeout); wErr != nil && stopErr == nil {
+			stopErr = wErr
+		}
+	}
+	m.publishSnapshot(s)
+	return stopErr
 }
 
 // UpdateCardPolicy applies a CAS-checked policy patch. If the card is currently
@@ -1636,12 +1752,12 @@ func (m *ReaderManager) UpdateCardPolicy(ctx context.Context, iccid string, expe
 	lease := s.lease
 	if updated.NeedsReview {
 		s.stateMu.Unlock()
-		_ = m.ProbeSlot(ctx, s.id)
+		_ = m.stopSlotWithoutPersist(ctx, s, StateNeedsReview, false)
 		return updated, nil
 	}
 	if !updated.AutoStart && (state == StateStarting || state == StateRegistering || state == StateReady || state == StateWaitingProxy) {
 		s.stateMu.Unlock()
-		_, _ = m.ManualStop(ctx, s.id, ReaderTargetGuard{ExpectedICCID: updated.ICCID})
+		_ = m.stopSlotWithoutPersist(ctx, s, StateStandby, true)
 		return updated, nil
 	}
 	if connChanged && lease == LeaseCall {
@@ -2254,17 +2370,21 @@ func (rt *readerRuntime) OnEvent(eventJSON string) {
 		notifier := rt.mgr.notifier
 		rt.mgr.mu.RUnlock()
 		if notifier != nil && len(extIDs) > 0 {
-			go func(h *CallSessionHandle, keys []string, done <-chan struct{}) {
-				_, _, err := notifier.NotifyIncomingSession(context.Background(), keys, h.SessionID, h.IMSCallID, h.Peer, done)
+			hCopy := notifyIncoming
+			doneCh := incomingDone
+			rt.mgr.spawnBG(func() {
+				_, _, err := notifier.NotifyIncomingSession(context.Background(), extIDs, hCopy.SessionID, hCopy.IMSCallID, hCopy.Peer, doneCh)
 				if err != nil {
-					rt.mgr.logger.Warn("incoming SIP delivery failed", "reader_id", h.ReaderID, "iccid", h.ICCID, "error", err)
+					rt.mgr.logger.Warn("incoming SIP delivery failed", "reader_id", hCopy.ReaderID, "iccid", hCopy.ICCID, "error", err)
 				}
-			}(notifyIncoming, extIDs, incomingDone)
+			})
 		}
 	}
 	if triggerPendingReconnect {
 		if card, err := rt.mgr.store.GetSimCard(rt.cardICCID); err == nil && card.AutoStart && !card.NeedsReview {
-			go rt.mgr.triggerCardStartAsync(context.Background(), rt.slot, card)
+			rt.mgr.spawnBG(func() {
+				rt.mgr.triggerCardStartAsync(context.Background(), rt.slot, card)
+			})
 		}
 	}
 	rt.mgr.publishSnapshot(rt.slot)

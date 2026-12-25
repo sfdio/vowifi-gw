@@ -234,7 +234,9 @@ func (m *ReaderManager) dialOnSlot(s *readerSlot, extID, sipCallID, destination 
 		sub.close()
 		if triggerReconnect {
 			if card, gErr := m.store.GetSimCard(handle.ICCID); gErr == nil && card.AutoStart && !card.NeedsReview {
-				go m.triggerCardStartAsync(context.Background(), s, card)
+				m.spawnBG(func() {
+					m.triggerCardStartAsync(context.Background(), s, card)
+				})
 			}
 		}
 		return sipbridge.DialResult{}, err
@@ -347,7 +349,9 @@ func (m *ReaderManager) releaseSessionIfStillCurrent(h *CallSessionHandle) {
 	}
 	if triggerReconnect {
 		if card, err := m.store.GetSimCard(h.ICCID); err == nil && card.AutoStart && !card.NeedsReview {
-			go m.triggerCardStartAsync(context.Background(), s, card)
+			m.spawnBG(func() {
+				m.triggerCardStartAsync(context.Background(), s, card)
+			})
 		}
 	}
 }
@@ -516,19 +520,35 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 	}
 	m.publishSnapshot(s)
 	cleanup := func() {
-		releaseHW()
 		s.stateMu.Lock()
 		if s.lease == LeaseESIM {
 			s.lease = LeaseNone
 		}
 		if s.state == StateESIMBusy {
-			s.state = StateStandby
+			if s.present {
+				s.state = StateStandby
+			} else {
+				s.state = StateEmpty
+			}
 		}
 		s.updatedAt = m.now()
 		s.stateMu.Unlock()
+		releaseHW()
 		m.publishSnapshot(s)
 	}
 	return s, vt, cleanup, nil
+}
+
+func (m *ReaderManager) reprobeAfterESIM(s *readerSlot) {
+	if m.isClosed() {
+		return
+	}
+	s.stateMu.Lock()
+	present := s.present && s.state != StateDisconnected
+	s.stateMu.Unlock()
+	if present {
+		_ = m.ProbeSlot(context.Background(), s.id)
+	}
 }
 
 func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string) (esim.Overview, error) {
@@ -545,7 +565,7 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 		s.updatedAt = m.now()
 		s.stateMu.Unlock()
 	}
-	_ = m.ProbeSlot(context.Background(), s.id)
+	m.reprobeAfterESIM(s)
 	return ov, opErr
 }
 
@@ -561,7 +581,7 @@ func (m *ReaderManager) ESIMDownload(ctx context.Context, readerID string, guard
 		s.verifiedEID = res.EID
 		s.stateMu.Unlock()
 	}
-	_ = m.ProbeSlot(context.Background(), s.id)
+	m.reprobeAfterESIM(s)
 	return res, opErr
 }
 
@@ -575,7 +595,7 @@ func (m *ReaderManager) ESIMEnableProfile(ctx context.Context, readerID string, 
 	}
 	res, opErr := m.esim.VerifiedEnableProfile(ctx, vt, profileID, refresh)
 	cleanup()
-	_ = m.ProbeSlot(context.Background(), s.id)
+	m.reprobeAfterESIM(s)
 	return res, opErr
 }
 
@@ -589,7 +609,7 @@ func (m *ReaderManager) ESIMDisableProfile(ctx context.Context, readerID string,
 	}
 	res, opErr := m.esim.VerifiedDisableProfile(ctx, vt, profileID, refresh)
 	cleanup()
-	_ = m.ProbeSlot(context.Background(), s.id)
+	m.reprobeAfterESIM(s)
 	return res, opErr
 }
 
@@ -603,7 +623,7 @@ func (m *ReaderManager) ESIMDeleteProfile(ctx context.Context, readerID string, 
 	}
 	res, opErr := m.esim.VerifiedDeleteProfile(ctx, vt, profileID, proxyID, autoProcessNotification)
 	cleanup()
-	_ = m.ProbeSlot(context.Background(), s.id)
+	m.reprobeAfterESIM(s)
 	return res, opErr
 }
 
@@ -617,7 +637,7 @@ func (m *ReaderManager) ESIMSetNickname(ctx context.Context, readerID string, gu
 	}
 	res, opErr := m.esim.VerifiedSetNickname(ctx, vt, profileID, nickname)
 	cleanup()
-	_ = m.ProbeSlot(context.Background(), s.id)
+	m.reprobeAfterESIM(s)
 	return res, opErr
 }
 
@@ -628,7 +648,7 @@ func (m *ReaderManager) ESIMProcessNotifications(ctx context.Context, readerID s
 	}
 	res, opErr := m.esim.VerifiedProcessNotifications(ctx, vt, seq, all, remove, proxyID)
 	cleanup()
-	_ = m.ProbeSlot(context.Background(), s.id)
+	m.reprobeAfterESIM(s)
 	return res, opErr
 }
 
@@ -639,6 +659,6 @@ func (m *ReaderManager) ESIMRemoveNotifications(ctx context.Context, readerID st
 	}
 	res, opErr := m.esim.VerifiedRemoveNotifications(ctx, vt, seq, all)
 	cleanup()
-	_ = m.ProbeSlot(context.Background(), s.id)
+	m.reprobeAfterESIM(s)
 	return res, opErr
 }

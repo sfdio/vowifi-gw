@@ -886,3 +886,256 @@ func TestEffectiveConfigPrecedence(t *testing.T) {
 	}
 	_ = json.Marshal
 }
+
+func TestManualStopRefusedDuringESIMAndESIMOverviewRetainsEID(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enableCalls atomic.Int32
+	fakeESIM := &rmFakeESIM{
+		enable: func(context.Context, esim.VerifiedTarget, string, bool) (esim.ActionResult, error) {
+			enableCalls.Add(1)
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-release
+			return esim.ActionResult{OK: true, EID: "89049032000000000000000000000001"}, nil
+		},
+		overview: func(context.Context, pcsc.Selector, string) (esim.Overview, error) {
+			return esim.Overview{
+				Chip:          esim.ChipInfo{EID: "89049032000000000000000000000001"},
+				ProfileListOK: true,
+				Profiles: []esim.Profile{
+					{ICCID: rmCardA, State: "enabled"},
+					{ICCID: rmCardB, State: "disabled"},
+				},
+			}, nil
+		},
+	}
+	v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{ESIM: fakeESIM})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct"})
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardA, mcc: "310", mnc: "280"}})
+	if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+		t.Fatal(err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := rm.ESIMEnableProfile(context.Background(), rid, ReaderTargetGuard{}, "", rmCardA, true)
+		done <- err
+	}()
+	<-entered
+
+	if _, err := rm.ManualStop(context.Background(), rid, ReaderTargetGuard{}); !errors.Is(err, ErrSlotBusyESIM) {
+		t.Fatalf("expected ErrSlotBusyESIM during active eSIM op, got %v", err)
+	}
+	if s, _ := rm.Snapshot(rid); s.Lease != LeaseESIM {
+		t.Fatalf("expected LeaseESIM preserved after refused ManualStop, got %+v", s)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := rm.ESIMOverview(context.Background(), rid, ReaderTargetGuard{}, ""); err != nil {
+		t.Fatal(err)
+	}
+	// EID must survive post-ESIMOverview ProbeSlot.
+	if s, _ := rm.Snapshot(rid); s.EID != "89049032000000000000000000000001" {
+		t.Fatalf("expected EID retained after post-ESIMOverview ProbeSlot, got %+v", s)
+	}
+	// LinkCardEID must NOT insert stub sim_cards rows for disabled profiles.
+	if _, err := v2.GetSimCard(rmCardB); err == nil {
+		t.Fatalf("expected disabled profile %s not to create stub sim_cards row", rmCardB)
+	}
+	// Cached EID mismatch must fail immediately with ErrTargetConflict without invoking eSIM.
+	before := enableCalls.Load()
+	if _, err := rm.ESIMEnableProfile(context.Background(), rid, ReaderTargetGuard{ExpectedEID: "89049032000000000000000000000099"}, "", rmCardA, true); !errors.Is(err, ErrTargetConflict) {
+		t.Fatalf("expected ErrTargetConflict on cached EID mismatch, got %v", err)
+	}
+	if enableCalls.Load() != before {
+		t.Fatalf("expected eSIM enable not invoked on cached EID mismatch")
+	}
+}
+
+func TestManualStartTOCTOUDoesNotClobberESIMOrManualStop(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fakeESIM := &rmFakeESIM{
+		enable: func(context.Context, esim.VerifiedTarget, string, bool) (esim.ActionResult, error) {
+			close(entered)
+			<-release
+			return esim.ActionResult{OK: true, EID: "89049032000000000000000000000001"}, nil
+		},
+	}
+	v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{ESIM: fakeESIM})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct"})
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardA, mcc: "310", mnc: "280"}})
+	if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+		t.Fatal(err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := rm.ESIMEnableProfile(context.Background(), rid, ReaderTargetGuard{}, "", rmCardA, true)
+		done <- err
+	}()
+	<-entered
+
+	if err := rm.ManualStart(context.Background(), rid, ReaderTargetGuard{}); !errors.Is(err, ErrSlotBusyESIM) {
+		t.Fatalf("expected ErrSlotBusyESIM on ManualStart during eSIM op, got %v", err)
+	}
+	if s, _ := rm.Snapshot(rid); s.Lease != LeaseESIM {
+		t.Fatalf("expected LeaseESIM untouched, got %+v", s)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	// Racing ManualStart + ManualStop must never regress policy_version or leave manualHold inconsistent.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = rm.ManualStart(context.Background(), rid, ReaderTargetGuard{})
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = rm.ManualStop(context.Background(), rid, ReaderTargetGuard{})
+	}()
+	wg.Wait()
+	card, err := v2.GetSimCard(rmCardA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := rm.Snapshot(rid)
+	if !card.AutoStart && (s.State == StateReady || s.State == StateRegistering || s.State == StateStarting) {
+		t.Fatalf("slot running despite auto_start=false: card=%+v snap=%+v", card, s)
+	}
+	if s.PolicyVersion > 0 && s.PolicyVersion != card.PolicyVersion {
+		t.Fatalf("slot PolicyVersion %d diverged from DB %d", s.PolicyVersion, card.PolicyVersion)
+	}
+}
+
+func TestUpdateCardPolicyNoDoubleBumpAndNeedsReviewStopsCall(t *testing.T) {
+	v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct"})
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardA, mcc: "310", mnc: "280"}})
+	if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+		t.Fatal(err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+	if err := rm.ManualStart(context.Background(), rid, ReaderTargetGuard{}); err != nil {
+		t.Fatal(err)
+	}
+	cardBefore, _ := v2.GetSimCard(rmCardA)
+	falseVal := false
+	updated, err := rm.UpdateCardPolicy(context.Background(), rmCardA, cardBefore.PolicyVersion, store.SimCardPolicyPatch{AutoStart: &falseVal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cardAfter, _ := v2.GetSimCard(rmCardA)
+	if updated.PolicyVersion != cardBefore.PolicyVersion+1 || cardAfter.PolicyVersion != updated.PolicyVersion {
+		t.Fatalf("expected single policy_version bump from %d, returned=%d db=%d", cardBefore.PolicyVersion, updated.PolicyVersion, cardAfter.PolicyVersion)
+	}
+	if s, _ := rm.Snapshot(rid); s.State != StateStandby {
+		t.Fatalf("expected standby after UpdateCardPolicy(auto_start=false), got %+v", s)
+	}
+
+	// Start again, place call, then mark needs_review=true -> call ends and slot enters needs_review.
+	if err := rm.ManualStart(context.Background(), rid, ReaderTargetGuard{}); err != nil {
+		t.Fatal(err)
+	}
+	ext, err := v2.GetReaderDefaultSIPExtension(rid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialRes, err := rm.DialSession(context.Background(), ext.ID, "sip-nr", "+1800999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cardCur, _ := v2.GetSimCard(rmCardA)
+	trueVal := true
+	if _, err := rm.UpdateCardPolicy(context.Background(), rmCardA, cardCur.PolicyVersion, store.SimCardPolicyPatch{AutoStart: &falseVal, NeedsReview: &trueVal}); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := rm.Snapshot(rid); s.State != StateNeedsReview || s.Lease != LeaseNone {
+		t.Fatalf("expected needs_review with LeaseNone, got %+v", s)
+	}
+	if err := rm.HangupSession(dialRes.SessionID); !errors.Is(err, ErrSessionEnded) {
+		t.Fatalf("expected active call session ended on needs_review, got %v", err)
+	}
+}
+
+func TestStartRollbackCallsEngineStopAtMostOnce(t *testing.T) {
+	startEntered := make(chan struct{})
+	releaseStart := make(chan struct{})
+	var stopCount atomic.Int32
+	v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+		EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+			return &rmFakeEngine{
+				host: h,
+				startHook: func(string) error {
+					close(startEntered)
+					<-releaseStart
+					return nil
+				},
+				stopHook: func() error {
+					stopCount.Add(1)
+					return nil
+				},
+			}
+		},
+	})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct"})
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardA, mcc: "310", mnc: "280"}})
+	if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+		t.Fatal(err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- rm.ManualStart(context.Background(), rid, ReaderTargetGuard{})
+	}()
+	<-startEntered
+
+	stopDone := make(chan error, 1)
+	go func() {
+		_, err := rm.ManualStop(context.Background(), rid, ReaderTargetGuard{})
+		stopDone <- err
+	}()
+	// Wait until ManualStop flips state to standby and cancels start context.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if s, _ := rm.Snapshot(rid); s.State == StateStandby {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseStart)
+
+	if err := <-startDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected ManualStart canceled on rollback, got %v", err)
+	}
+	if err := <-stopDone; err != nil {
+		t.Fatalf("expected ManualStop success, got %v", err)
+	}
+	if err := rm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := stopCount.Load(); got != 1 {
+		t.Fatalf("expected engine.Stop called strictly once, got %d", got)
+	}
+	if card, err := v2.GetSimCard(rmCardA); err != nil || card.AutoStart {
+		t.Fatalf("expected auto_start=false persisted, card=%+v err=%v", card, err)
+	}
+}
