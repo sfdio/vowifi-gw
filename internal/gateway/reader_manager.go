@@ -1,0 +1,2271 @@
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	mobilecore "github.com/sfdio/vowifi-gw/core"
+	"github.com/sfdio/vowifi-gw/internal/esim"
+	"github.com/sfdio/vowifi-gw/internal/pcsc"
+	"github.com/sfdio/vowifi-gw/internal/sipbridge"
+	"github.com/sfdio/vowifi-gw/internal/store"
+	"go.yaml.in/yaml/v3"
+)
+
+var (
+	ErrTargetConflict     = errors.New("gateway: target identity or slot version conflict")
+	ErrPreconditionFailed = errors.New("gateway: slot version precondition failed")
+	ErrCallInProgress     = errors.New("gateway: call in progress on reader slot")
+	ErrSlotBusyESIM       = errors.New("gateway: eSIM operation in progress on reader slot")
+	ErrSlotBusy           = errors.New("gateway: reader slot is busy")
+	ErrTeardownPending    = errors.New("gateway: hardware teardown still pending on reader slot")
+	ErrCardNeedsReview    = errors.New("gateway: card has unresolved migration conflicts")
+	ErrDuplicateICCID     = errors.New("gateway: ICCID already active on another reader slot")
+	ErrReaderNotFound     = errors.New("gateway: reader slot not found")
+	ErrNoActiveCard       = errors.New("gateway: no active SIM card in reader slot")
+	ErrSessionEnded       = errors.New("gateway: call session has already ended")
+)
+
+type ReaderState string
+
+const (
+	StateDisconnected           ReaderState = "disconnected"
+	StateEmpty                  ReaderState = "empty"
+	StateProbing                ReaderState = "probing"
+	StateEUICCNoProfile         ReaderState = "euicc_no_profile"
+	StateCardIdentityUnknown    ReaderState = "card_identity_unknown"
+	StateStandby                ReaderState = "standby"
+	StateStarting               ReaderState = "starting"
+	StateRegistering            ReaderState = "registering"
+	StateReady                  ReaderState = "ready"
+	StateESIMBusy               ReaderState = "esim_busy"
+	StateWaitingProxy           ReaderState = "waiting_proxy"
+	StateNeedsReview            ReaderState = "needs_review"
+	StateDuplicateICCIDConflict ReaderState = "duplicate_iccid_conflict"
+	StateTeardownPending        ReaderState = "teardown_pending"
+	StateError                  ReaderState = "error"
+)
+
+type SlotLeaseKind string
+
+const (
+	LeaseNone     SlotLeaseKind = "none"
+	LeaseCall     SlotLeaseKind = "call"
+	LeaseESIM     SlotLeaseKind = "esim"
+	LeaseReconfig SlotLeaseKind = "reconfig"
+)
+
+type VoWiFiEngine interface {
+	sipbridge.PCMStream
+	Start(configJSON string) error
+	Stop() error
+	Command(cmdJSON string) (string, error)
+}
+
+type EngineFactory func(host mobilecore.Host) VoWiFiEngine
+
+type CardProxyResolver interface {
+	ResolveForCard(card store.SimCard) (addr, proxyName, resolvedMode, reason string, err error)
+}
+
+type ESIMExecutor interface {
+	VerifiedOverview(ctx context.Context, sel pcsc.Selector, isdrAID string) (esim.Overview, error)
+	VerifiedDownload(ctx context.Context, vt esim.VerifiedTarget, req esim.DownloadRequest) (esim.ActionResult, error)
+	VerifiedEnableProfile(ctx context.Context, vt esim.VerifiedTarget, id string, refresh bool) (esim.ActionResult, error)
+	VerifiedDisableProfile(ctx context.Context, vt esim.VerifiedTarget, id string, refresh bool) (esim.ActionResult, error)
+	VerifiedDeleteProfile(ctx context.Context, vt esim.VerifiedTarget, id, proxyID string, autoProcessNotification bool) (esim.ActionResult, error)
+	VerifiedSetNickname(ctx context.Context, vt esim.VerifiedTarget, id, nickname string) (esim.ActionResult, error)
+	VerifiedProcessNotifications(ctx context.Context, vt esim.VerifiedTarget, seq *uint64, all, remove bool, proxyID string) (esim.ActionResult, error)
+	VerifiedRemoveNotifications(ctx context.Context, vt esim.VerifiedTarget, seq *uint64, all bool) (esim.ActionResult, error)
+}
+
+type IncomingSessionNotifier interface {
+	NotifyIncomingSession(ctx context.Context, accountKeys []string, sessionID, callID, caller string, done <-chan struct{}) (matchedAccountKey string, sent bool, err error)
+}
+
+type ReaderManagerOptions struct {
+	TeardownTimeout time.Duration
+	ProbeTimeout    time.Duration
+	EngineFactory   EngineFactory
+	ESIM            ESIMExecutor
+	Proxies         CardProxyResolver
+	Notifier        IncomingSessionNotifier
+	Logger          *slog.Logger
+	Now             func() time.Time
+}
+
+type ReaderTargetGuard struct {
+	ExpectedSlotVersion   string
+	ExpectedICCID         string
+	ExpectedEID           string
+	ExpectedProfileID     string
+	ExpectedPolicyVersion *int64
+	UseIfMatch            bool
+}
+
+type EffectiveConfig struct {
+	IMEI            string `json:"imei"`
+	IMEISource      string `json:"imei_source"`
+	UserAgent       string `json:"user_agent"`
+	UserAgentSource string `json:"user_agent_source"`
+	APN             string `json:"apn"`
+	APNSource       string `json:"apn_source"`
+}
+
+type StopResult struct {
+	SlotVersion   string `json:"slot_version"`
+	TargetICCID   string `json:"target_iccid,omitempty"`
+	Persisted     bool   `json:"persisted"`
+	PolicyVersion int64  `json:"policy_version,omitempty"`
+}
+
+type ReaderSnapshot struct {
+	ReaderID          string        `json:"reader_id"`
+	ReaderKey         string        `json:"reader_key"`
+	USBPath           string        `json:"usb_path"`
+	SerialNo          string        `json:"serial_no,omitempty"`
+	SlotNo            int           `json:"slot_no"`
+	ReaderName        string        `json:"reader_name"`
+	DisplayName       string        `json:"display_name"`
+	IdentityAmbiguous bool          `json:"identity_ambiguous,omitempty"`
+	SlotVersion       string        `json:"slot_version"`
+	OpGen             uint64        `json:"op_gen"`
+	State             ReaderState   `json:"state"`
+	Lease             SlotLeaseKind `json:"lease"`
+	CardPresent       bool          `json:"card_present"`
+	ICCID             string        `json:"iccid,omitempty"`
+	EID               string        `json:"eid,omitempty"`
+	PolicyVersion     int64         `json:"policy_version,omitempty"`
+	AutoStart         bool          `json:"auto_start"`
+	NeedsReview       bool          `json:"needs_review,omitempty"`
+	PendingReconnect  bool          `json:"pending_reconnect,omitempty"`
+	WaitingReason     string        `json:"waiting_reason,omitempty"`
+	ProxyResolved     string        `json:"proxy_resolved,omitempty"`
+	ProxyName         string        `json:"proxy_name,omitempty"`
+	LastError         string        `json:"last_error,omitempty"`
+	Registered        bool          `json:"registered"`
+	MessagingReady    bool          `json:"messaging_ready"`
+	CallReady         bool          `json:"call_ready"`
+	Carrier           string        `json:"carrier,omitempty"`
+	EPDG              string        `json:"epdg,omitempty"`
+	MSISDN            string        `json:"msisdn,omitempty"`
+	MCC               string        `json:"mcc,omitempty"`
+	MNC               string        `json:"mnc,omitempty"`
+	Call              CallStatus    `json:"call"`
+	UpdatedAt         time.Time     `json:"updated_at"`
+}
+
+// CallSessionHandle freezes the target runtime and card identity when a call is
+// established so late SIP BYE/CANCEL/DTMF/callbacks never affect a newer call.
+type CallSessionHandle struct {
+	SessionID   string
+	ExtensionID string
+	ReaderID    string
+	RuntimeGen  int64
+	OpGen       uint64
+	ICCID       string
+	SIPCallID   string
+	IMSCallID   string
+	Direction   string
+	Peer        string
+	Runtime     *readerRuntime
+}
+
+type ReaderEvent struct {
+	Type        string `json:"type"`
+	ReaderID    string `json:"reader_id,omitempty"`
+	CardICCID   string `json:"card_iccid,omitempty"`
+	SlotVersion string `json:"slot_version,omitempty"`
+	Payload     any    `json:"payload,omitempty"`
+}
+
+type ReaderManager struct {
+	store           *store.V2Store
+	pcsc            *pcsc.Service
+	proxies         CardProxyResolver
+	esim            ESIMExecutor
+	engineFactory   EngineFactory
+	logger          *slog.Logger
+	now             func() time.Time
+	bootNonce       string
+	teardownTimeout time.Duration
+	probeTimeout    time.Duration
+
+	mu              sync.RWMutex
+	notifier        IncomingSessionNotifier
+	slots           map[string]*readerSlot // readerID -> slot
+	slotByKey       map[string]string      // readerKey -> readerID
+	activeCardOwner map[string]string      // iccid -> readerID
+	sessions        map[string]*CallSessionHandle
+	subs            map[chan ReaderEvent]struct{}
+	genSeq          atomic.Int64
+	closed          bool
+	stopSweep       chan struct{}
+	closeOnce       sync.Once
+	bgWG            sync.WaitGroup
+}
+
+type readerSlot struct {
+	mgr      *ReaderManager
+	id       string
+	stateMu  sync.Mutex
+	reader   store.Reader
+	selector pcsc.Selector
+	present  bool
+
+	opGen                 uint64
+	opCancel              context.CancelFunc
+	hwDone                chan struct{}
+	deferredProbe         bool
+	manualHold            bool
+	lease                 SlotLeaseKind
+	leaseSessionID        string
+	state                 ReaderState
+	verifiedICCID         string
+	verifiedPolicyVersion int64
+	verifiedEID           string
+	proxyAddr             string
+	proxyResolved         string
+	proxyName             string
+	waitingReason         string
+	lastError             string
+	pendingReconnect      bool
+	runtime               *readerRuntime
+	updatedAt             time.Time
+}
+
+type readerRuntime struct {
+	mgr        *ReaderManager
+	slot       *readerSlot
+	readerID   string
+	cardICCID  string
+	reader     store.Reader
+	card       store.SimCard
+	selector   pcsc.Selector
+	generation int64
+	opGen      uint64
+	proxyAddr  string
+	engine     VoWiFiEngine
+
+	mu                 sync.RWMutex
+	stopped            bool
+	registered         bool
+	messagingReady     bool
+	callReady          bool
+	carrier            string
+	epdg               string
+	msisdn             string
+	mcc                string
+	mnc                string
+	lastError          string
+	call               CallStatus
+	lastCallID         string
+	lastCallState      string
+	lastCallDir        string
+	lastCallPeer       string
+	lastCallCodec      string
+	lastCallEarlyMedia bool
+	callSub            *callEventSub
+	activeSessionID    string
+	incomingDone       chan struct{}
+	incomingCallID     string
+	incomingSessionID  string
+	dialPending        bool
+}
+
+func newBootNonce() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func NewReaderManager(st *store.V2Store, pcscSvc *pcsc.Service, opts ReaderManagerOptions) *ReaderManager {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	factory := opts.EngineFactory
+	if factory == nil {
+		factory = func(host mobilecore.Host) VoWiFiEngine {
+			return mobilecore.NewEngine(host)
+		}
+	}
+	td := opts.TeardownTimeout
+	if td <= 0 {
+		td = 15 * time.Second
+	}
+	pt := opts.ProbeTimeout
+	if pt <= 0 {
+		pt = 8 * time.Second
+	}
+	m := &ReaderManager{
+		store:           st,
+		pcsc:            pcscSvc,
+		proxies:         opts.Proxies,
+		esim:            opts.ESIM,
+		engineFactory:   factory,
+		logger:          logger,
+		now:             nowFn,
+		bootNonce:       newBootNonce(),
+		teardownTimeout: td,
+		probeTimeout:    pt,
+		notifier:        opts.Notifier,
+		slots:           make(map[string]*readerSlot),
+		slotByKey:       make(map[string]string),
+		activeCardOwner: make(map[string]string),
+		sessions:        make(map[string]*CallSessionHandle),
+		subs:            make(map[chan ReaderEvent]struct{}),
+		stopSweep:       make(chan struct{}),
+	}
+	if st != nil {
+		m.bgWG.Add(1)
+		go m.sweepLoop()
+	}
+	return m
+}
+
+func (m *ReaderManager) BootNonce() string {
+	return m.bootNonce
+}
+
+func (m *ReaderManager) SetIncomingSessionNotifier(n IncomingSessionNotifier) {
+	m.mu.Lock()
+	m.notifier = n
+	m.mu.Unlock()
+}
+
+func (m *ReaderManager) Subscribe() (<-chan ReaderEvent, func()) {
+	ch := make(chan ReaderEvent, 32)
+	m.mu.Lock()
+	m.subs[ch] = struct{}{}
+	m.mu.Unlock()
+	return ch, func() {
+		m.mu.Lock()
+		if _, ok := m.subs[ch]; ok {
+			delete(m.subs, ch)
+			close(ch)
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *ReaderManager) publish(ev ReaderEvent) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for ch := range m.subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (m *ReaderManager) sweepLoop() {
+	defer m.bgWG.Done()
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopSweep:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			msgs, err := m.store.SweepAllSMSParts(ctx, m.now(), concatSMSTimeout)
+			cancel()
+			if err != nil {
+				continue
+			}
+			for _, msg := range msgs {
+				m.publish(ReaderEvent{Type: "sms", CardICCID: msg.LineID, Payload: msg})
+			}
+		}
+	}
+}
+
+func (s *readerSlot) slotVersionLocked() string {
+	return fmt.Sprintf("%s:%d", s.mgr.bootNonce, s.opGen)
+}
+
+func (s *readerSlot) checkGuardLocked(guard ReaderTargetGuard) error {
+	if expVer := strings.TrimSpace(guard.ExpectedSlotVersion); expVer != "" && expVer != s.slotVersionLocked() {
+		if guard.UseIfMatch {
+			return fmt.Errorf("%w: expected %s current %s", ErrPreconditionFailed, expVer, s.slotVersionLocked())
+		}
+		return fmt.Errorf("%w: expected slot_version %s current %s", ErrTargetConflict, expVer, s.slotVersionLocked())
+	}
+	if expICCID := strings.TrimSpace(guard.ExpectedICCID); expICCID != "" && !strings.EqualFold(expICCID, strings.TrimSpace(s.verifiedICCID)) {
+		return fmt.Errorf("%w: expected iccid %s current %s", ErrTargetConflict, expICCID, s.verifiedICCID)
+	}
+	if expEID := strings.TrimSpace(guard.ExpectedEID); expEID != "" && !strings.EqualFold(expEID, strings.TrimSpace(s.verifiedEID)) {
+		return fmt.Errorf("%w: expected eid %s current %s", ErrTargetConflict, expEID, s.verifiedEID)
+	}
+	return nil
+}
+
+func (s *readerSlot) isHWBusyLocked() bool {
+	return s.hwDone != nil
+}
+
+func (s *readerSlot) acquireHWBarrier(ctx context.Context, timeout time.Duration) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = s.mgr.teardownTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		s.stateMu.Lock()
+		waitCh := s.hwDone
+		if waitCh == nil {
+			ch := make(chan struct{})
+			s.hwDone = ch
+			s.stateMu.Unlock()
+			var once sync.Once
+			release := func() {
+				once.Do(func() {
+					var shouldReprobe bool
+					s.stateMu.Lock()
+					if s.hwDone == ch {
+						s.hwDone = nil
+					}
+					if s.state == StateTeardownPending {
+						if s.present {
+							s.state = StateStandby
+						} else {
+							s.state = StateEmpty
+						}
+						s.updatedAt = s.mgr.now()
+					}
+					if s.deferredProbe && s.present && s.lease == LeaseNone && !s.mgr.isClosed() {
+						s.deferredProbe = false
+						shouldReprobe = true
+					}
+					s.stateMu.Unlock()
+					close(ch)
+					if shouldReprobe {
+						go func() {
+							_ = s.mgr.ProbeSlot(context.Background(), s.id)
+						}()
+					}
+				})
+			}
+			return release, nil
+		}
+		s.stateMu.Unlock()
+
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			s.markTeardownPending()
+			return nil, ErrTeardownPending
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-waitCh:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+			s.markTeardownPending()
+			return nil, ErrTeardownPending
+		}
+	}
+}
+
+func (s *readerSlot) markTeardownPending() {
+	s.stateMu.Lock()
+	if s.hwDone != nil {
+		s.state = StateTeardownPending
+		s.lastError = ErrTeardownPending.Error()
+		s.updatedAt = s.mgr.now()
+	}
+	s.stateMu.Unlock()
+	s.mgr.publishSnapshot(s)
+}
+
+func (s *readerSlot) waitHWIdle(ctx context.Context, timeout time.Duration) error {
+	release, err := s.acquireHWBarrier(ctx, timeout)
+	if err != nil {
+		return err
+	}
+	release()
+	return nil
+}
+
+func (s *readerSlot) snapshotLocked() ReaderSnapshot {
+	snap := ReaderSnapshot{
+		ReaderID:          s.id,
+		ReaderKey:         s.reader.ReaderKey,
+		USBPath:           s.reader.USBPath,
+		SerialNo:          s.reader.SerialNo,
+		SlotNo:            s.reader.SlotNo,
+		ReaderName:        s.reader.ReaderName,
+		DisplayName:       s.reader.DisplayName,
+		IdentityAmbiguous: s.reader.IdentityAmbiguous,
+		SlotVersion:       s.slotVersionLocked(),
+		OpGen:             s.opGen,
+		State:             s.state,
+		Lease:             s.lease,
+		CardPresent:       s.present,
+		ICCID:             s.verifiedICCID,
+		EID:               s.verifiedEID,
+		PolicyVersion:     s.verifiedPolicyVersion,
+		NeedsReview:       s.state == StateNeedsReview,
+		PendingReconnect:  s.pendingReconnect,
+		WaitingReason:     s.waitingReason,
+		ProxyResolved:     s.proxyResolved,
+		ProxyName:         s.proxyName,
+		LastError:         s.lastError,
+		UpdatedAt:         s.updatedAt,
+	}
+	if s.runtime != nil {
+		rt := s.runtime
+		rt.mu.RLock()
+		snap.Registered = rt.registered
+		snap.MessagingReady = rt.messagingReady
+		snap.CallReady = rt.callReady
+		snap.Carrier = rt.carrier
+		snap.EPDG = rt.epdg
+		snap.MSISDN = rt.msisdn
+		snap.MCC = rt.mcc
+		snap.MNC = rt.mnc
+		if rt.lastError != "" {
+			snap.LastError = rt.lastError
+		}
+		snap.Call = rt.call
+		rt.mu.RUnlock()
+	}
+	return snap
+}
+
+func (s *readerSlot) snapshot() ReaderSnapshot {
+	s.stateMu.Lock()
+	snap := s.snapshotLocked()
+	s.stateMu.Unlock()
+	if snap.ICCID != "" && s.mgr.store != nil {
+		if card, err := s.mgr.store.GetSimCard(snap.ICCID); err == nil {
+			snap.AutoStart = card.AutoStart
+			snap.NeedsReview = card.NeedsReview
+			snap.PolicyVersion = card.PolicyVersion
+			if snap.MCC == "" {
+				snap.MCC = card.MCC
+			}
+			if snap.MNC == "" {
+				snap.MNC = card.MNC
+			}
+			if snap.MSISDN == "" {
+				snap.MSISDN = card.MSISDN
+			}
+		}
+	}
+	return snap
+}
+
+func (m *ReaderManager) isClosed() bool {
+	m.mu.RLock()
+	c := m.closed
+	m.mu.RUnlock()
+	return c
+}
+
+func (m *ReaderManager) publishSnapshot(s *readerSlot) {
+	if s == nil {
+		return
+	}
+	snap := s.snapshot()
+	m.publish(ReaderEvent{
+		Type:        "reader_status",
+		ReaderID:    snap.ReaderID,
+		CardICCID:   snap.ICCID,
+		SlotVersion: snap.SlotVersion,
+		Payload:     snap,
+	})
+}
+
+func (m *ReaderManager) getSlot(readerID string) (*readerSlot, error) {
+	m.mu.RLock()
+	s, ok := m.slots[strings.TrimSpace(readerID)]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, ErrReaderNotFound
+	}
+	return s, nil
+}
+
+func (m *ReaderManager) Snapshots() []ReaderSnapshot {
+	m.mu.RLock()
+	slots := make([]*readerSlot, 0, len(m.slots))
+	for _, s := range m.slots {
+		slots = append(slots, s)
+	}
+	m.mu.RUnlock()
+	out := make([]ReaderSnapshot, 0, len(slots))
+	for _, s := range slots {
+		out = append(out, s.snapshot())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ReaderKey < out[j].ReaderKey })
+	return out
+}
+
+func (m *ReaderManager) Snapshot(readerID string) (ReaderSnapshot, error) {
+	s, err := m.getSlot(readerID)
+	if err != nil {
+		return ReaderSnapshot{}, err
+	}
+	return s.snapshot(), nil
+}
+
+func selectorForRaw(r pcsc.RawReader) pcsc.Selector {
+	sel := pcsc.Selector{
+		USBPath:  strings.TrimSpace(r.USBPath),
+		SerialNo: strings.TrimSpace(r.SerialNo),
+		Name:     strings.TrimSpace(r.Name),
+	}
+	if sel.USBPath != "" || sel.SerialNo != "" {
+		slot := r.SlotNo
+		sel.SlotNo = &slot
+	}
+	return sel
+}
+
+func (m *ReaderManager) claimCardOwnership(readerID, iccid string) bool {
+	iccid = strings.TrimSpace(iccid)
+	if iccid == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if owner, exists := m.activeCardOwner[iccid]; exists && owner != readerID {
+		return false
+	}
+	m.activeCardOwner[iccid] = readerID
+	return true
+}
+
+func (m *ReaderManager) releaseCardOwnership(readerID, iccid string) {
+	iccid = strings.TrimSpace(iccid)
+	if iccid == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.activeCardOwner[iccid] == readerID {
+		delete(m.activeCardOwner, iccid)
+	}
+	m.mu.Unlock()
+}
+
+func (m *ReaderManager) releaseAllOwnedBy(readerID string) []string {
+	var released []string
+	m.mu.Lock()
+	for iccid, owner := range m.activeCardOwner {
+		if owner == readerID {
+			delete(m.activeCardOwner, iccid)
+			released = append(released, iccid)
+		}
+	}
+	m.mu.Unlock()
+	return released
+}
+
+func (m *ReaderManager) notifyConflictedCardWaiters(releasedICCIDs []string) {
+	if len(releasedICCIDs) == 0 {
+		return
+	}
+	wanted := make(map[string]bool, len(releasedICCIDs))
+	for _, id := range releasedICCIDs {
+		wanted[id] = true
+	}
+	m.mu.RLock()
+	var waiters []string
+	for _, s := range m.slots {
+		s.stateMu.Lock()
+		if s.state == StateDuplicateICCIDConflict && wanted[s.verifiedICCID] && s.present {
+			waiters = append(waiters, s.id)
+		}
+		s.stateMu.Unlock()
+	}
+	m.mu.RUnlock()
+	for _, id := range waiters {
+		_ = m.ProbeSlot(context.Background(), id)
+	}
+}
+
+func (m *ReaderManager) upsertSlotForRaw(raw pcsc.RawReader) (*readerSlot, bool, error) {
+	if raw.IdentityAmbiguous || strings.TrimSpace(raw.ReaderKey) == "" {
+		return nil, false, pcsc.ErrAmbiguousReader
+	}
+	now := m.now()
+	dbReader, err := m.store.UpsertObservedReader(store.Reader{
+		ReaderKey:         raw.ReaderKey,
+		USBPath:           strings.TrimSpace(raw.USBPath),
+		SerialNo:          strings.TrimSpace(raw.SerialNo),
+		SlotNo:            raw.SlotNo,
+		ReaderName:        strings.TrimSpace(raw.Name),
+		IdentityAmbiguous: raw.IdentityAmbiguous,
+		LastSeenAt:        &now,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := m.store.EnsureReaderDefaultSIPExtension(dbReader.ID); err != nil {
+		m.logger.Warn("ensure default reader SIP extension failed", "reader_id", dbReader.ID, "error", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.slots[dbReader.ID]; ok {
+		oldKey := existing.reader.ReaderKey
+		existing.stateMu.Lock()
+		existing.reader = dbReader
+		existing.selector = selectorForRaw(raw)
+		existing.updatedAt = now
+		existing.stateMu.Unlock()
+		if oldKey != "" && oldKey != dbReader.ReaderKey {
+			delete(m.slotByKey, oldKey)
+		}
+		m.slotByKey[dbReader.ReaderKey] = dbReader.ID
+		return existing, false, nil
+	}
+	s := &readerSlot{
+		mgr:       m,
+		id:        dbReader.ID,
+		reader:    dbReader,
+		selector:  selectorForRaw(raw),
+		present:   raw.CardPresent,
+		lease:     LeaseNone,
+		state:     StateEmpty,
+		updatedAt: now,
+	}
+	if raw.CardPresent {
+		s.state = StateProbing
+	}
+	m.slots[dbReader.ID] = s
+	m.slotByKey[dbReader.ReaderKey] = dbReader.ID
+	return s, true, nil
+}
+
+// SyncSnapshot reconciles a full PC/SC snapshot (merging serial->USB in-place,
+// probing inserted/swapped cards, and disconnecting removed readers).
+func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) error {
+	seen := make(map[string]bool, len(raw))
+	var toProbe []string
+	var firstErr error
+	for _, r := range raw {
+		if r.ReaderKey == "" && !r.IdentityAmbiguous {
+			if k, amb := store.BuildReaderKey(r.USBPath, r.SerialNo, r.SlotNo); !amb {
+				r.ReaderKey = k
+			} else {
+				r.IdentityAmbiguous = true
+			}
+		}
+		s, isNew, err := m.upsertSlotForRaw(r)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		seen[s.id] = true
+		s.stateMu.Lock()
+		prevPresent := s.present
+		s.present = r.CardPresent
+		teardown := s.state == StateTeardownPending
+		if teardown && r.CardPresent {
+			s.deferredProbe = true
+		}
+		s.stateMu.Unlock()
+
+		if !r.CardPresent {
+			m.handleCardRemoved(ctx, s)
+			continue
+		}
+		if (isNew || !prevPresent) && !teardown {
+			toProbe = append(toProbe, s.id)
+		}
+	}
+
+	m.mu.RLock()
+	var removed []*readerSlot
+	for id, s := range m.slots {
+		if !seen[id] {
+			removed = append(removed, s)
+		}
+	}
+	m.mu.RUnlock()
+	for _, s := range removed {
+		m.handleReaderRemoved(ctx, s)
+	}
+	for _, id := range toProbe {
+		if err := m.ProbeSlot(ctx, id); err != nil && firstErr == nil && !errors.Is(err, context.Canceled) {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// HandleWatchEvent processes one incremental PC/SC hotplug or card-swap event.
+func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent) error {
+	r := ev.Reader
+	if r.ReaderKey == "" && !r.IdentityAmbiguous {
+		if k, amb := store.BuildReaderKey(r.USBPath, r.SerialNo, r.SlotNo); !amb {
+			r.ReaderKey = k
+		} else {
+			r.IdentityAmbiguous = true
+		}
+	}
+	switch ev.Type {
+	case pcsc.WatchReaderAdded:
+		s, _, err := m.upsertSlotForRaw(r)
+		if err != nil {
+			return err
+		}
+		if r.CardPresent {
+			return m.ProbeSlot(ctx, s.id)
+		}
+		return nil
+	case pcsc.WatchReaderRemoved:
+		m.mu.RLock()
+		id := m.slotByKey[r.ReaderKey]
+		s := m.slots[id]
+		m.mu.RUnlock()
+		if s != nil {
+			m.handleReaderRemoved(ctx, s)
+		}
+		return nil
+	case pcsc.WatchCardInserted, pcsc.WatchCardSwapped:
+		s, _, err := m.upsertSlotForRaw(r)
+		if err != nil {
+			return err
+		}
+		if ev.Type == pcsc.WatchCardSwapped {
+			s.stateMu.Lock()
+			esimBusy := s.lease == LeaseESIM
+			s.stateMu.Unlock()
+			if esimBusy {
+				return ErrSlotBusyESIM
+			}
+			// Physical swap ends the previous card's runtime and call lease
+			// before probing the new card (late BYEs stay bound to old session).
+			rt, cancel := s.invalidateAndDetachLocked(false, StateProbing)
+			if cancel != nil {
+				cancel()
+			}
+			_ = m.stopRuntimeWithBarrier(ctx, s, rt)
+			released := m.releaseAllOwnedBy(s.id)
+			m.notifyConflictedCardWaiters(released)
+		} else {
+			s.stateMu.Lock()
+			s.present = true
+			s.manualHold = false
+			s.stateMu.Unlock()
+		}
+		return m.ProbeSlot(ctx, s.id)
+	case pcsc.WatchCardRemoved:
+		s, _, err := m.upsertSlotForRaw(r)
+		if err != nil {
+			return err
+		}
+		m.handleCardRemoved(ctx, s)
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (m *ReaderManager) handleReaderRemoved(ctx context.Context, s *readerSlot) {
+	rt, cancel := s.invalidateAndDetachLocked(false, StateDisconnected)
+	if cancel != nil {
+		cancel()
+	}
+	_ = m.stopRuntimeWithBarrier(ctx, s, rt)
+	released := m.releaseAllOwnedBy(s.id)
+	m.notifyConflictedCardWaiters(released)
+	m.publishSnapshot(s)
+}
+
+func (m *ReaderManager) handleCardRemoved(ctx context.Context, s *readerSlot) {
+	rt, cancel := s.invalidateAndDetachLocked(false, StateEmpty)
+	if cancel != nil {
+		cancel()
+	}
+	_ = m.stopRuntimeWithBarrier(ctx, s, rt)
+	released := m.releaseAllOwnedBy(s.id)
+	m.notifyConflictedCardWaiters(released)
+	m.publishSnapshot(s)
+}
+
+func (s *readerSlot) invalidateAndDetachLocked(keepCardIdentity bool, nextState ReaderState) (*readerRuntime, context.CancelFunc) {
+	s.stateMu.Lock()
+	s.opGen++
+	cancel := s.opCancel
+	s.opCancel = nil
+	rt := s.runtime
+	s.runtime = nil
+	s.lease = LeaseNone
+	s.leaseSessionID = ""
+	s.pendingReconnect = false
+	s.proxyAddr = ""
+	s.proxyResolved = ""
+	s.proxyName = ""
+	s.waitingReason = ""
+	if !keepCardIdentity {
+		s.verifiedICCID = ""
+		s.verifiedPolicyVersion = 0
+		s.verifiedEID = ""
+		s.present = nextState != StateDisconnected && nextState != StateEmpty
+		s.manualHold = false
+	}
+	if s.state != StateTeardownPending {
+		s.state = nextState
+	}
+	if rt != nil {
+		rt.markStopping()
+	}
+	s.updatedAt = s.mgr.now()
+	s.stateMu.Unlock()
+	if rt != nil {
+		s.mgr.terminateRuntimeSessions(rt, "card or reader state changed")
+	}
+	return rt, cancel
+}
+
+func (m *ReaderManager) stopRuntimeWithBarrier(ctx context.Context, s *readerSlot, rt *readerRuntime) error {
+	if rt == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	release, err := s.acquireHWBarrier(ctx, m.teardownTimeout)
+	if err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer release()
+		done <- rt.engine.Stop()
+	}()
+	timer := time.NewTimer(m.teardownTimeout)
+	defer timer.Stop()
+	select {
+	case stopErr := <-done:
+		return stopErr
+	case <-ctx.Done():
+		// Keep hwDone open until engine.Stop() returns, marking slot pending if still running.
+		select {
+		case stopErr := <-done:
+			return stopErr
+		default:
+			s.markTeardownPending()
+			return ErrTeardownPending
+		}
+	case <-timer.C:
+		s.markTeardownPending()
+		return ErrTeardownPending
+	}
+}
+
+func (m *ReaderManager) Rescan(ctx context.Context, readerID string) error {
+	s, err := m.getSlot(readerID)
+	if err != nil {
+		return err
+	}
+	if m.pcsc != nil {
+		m.pcsc.InvalidateCache()
+	}
+	return m.ProbeSlot(ctx, s.id)
+}
+
+// ProbeSlot invalidates any prior operation on the slot, acquires the hwDone
+// barrier, identifies EF.ICCID read-only (never sending PIN before identity is
+// verified), distinguishes blank eUICC from card_identity_unknown, enforces
+// duplicate ICCID arbitration, and starts VoWiFi only if auto_start=true and
+// Strategy A resolves cleanly.
+func (m *ReaderManager) ProbeSlot(ctx context.Context, readerID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s, err := m.getSlot(readerID)
+	if err != nil {
+		return err
+	}
+	s.stateMu.Lock()
+	if s.state == StateTeardownPending && s.hwDone != nil {
+		s.deferredProbe = true
+		s.stateMu.Unlock()
+		return ErrTeardownPending
+	}
+	if s.lease == LeaseESIM {
+		s.stateMu.Unlock()
+		return ErrSlotBusyESIM
+	}
+	if s.lease == LeaseCall {
+		s.stateMu.Unlock()
+		return ErrCallInProgress
+	}
+	s.opGen++
+	opGen := s.opGen
+	oldCancel := s.opCancel
+	opCtx, opCancel := context.WithCancel(ctx)
+	s.opCancel = opCancel
+	rt := s.runtime
+	s.runtime = nil
+	s.lease = LeaseNone
+	s.leaseSessionID = ""
+	s.state = StateProbing
+	s.lastError = ""
+	s.waitingReason = ""
+	s.verifiedICCID = ""
+	s.verifiedPolicyVersion = 0
+	s.verifiedEID = ""
+	sel := s.selector
+	s.updatedAt = m.now()
+	if rt != nil {
+		rt.markStopping()
+	}
+	s.stateMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if rt != nil {
+		m.terminateRuntimeSessions(rt, "re-probing slot")
+		if err := m.stopRuntimeWithBarrier(opCtx, s, rt); err != nil {
+			return err
+		}
+	}
+	releasedOld := m.releaseAllOwnedBy(s.id)
+	m.notifyConflictedCardWaiters(releasedOld)
+
+	if opCtx.Err() != nil {
+		return opCtx.Err()
+	}
+	if m.pcsc == nil || !m.pcsc.Available() {
+		s.setStateIfOpGen(opGen, StateCardIdentityUnknown, pcsc.ErrUnavailable.Error())
+		return pcsc.ErrUnavailable
+	}
+
+	releaseHW, err := s.acquireHWBarrier(opCtx, m.teardownTimeout)
+	if err != nil {
+		return err
+	}
+	pCtx, pCancel := context.WithTimeout(opCtx, m.probeTimeout)
+	iccid, readErr := m.pcsc.ReadICCID(pCtx, sel)
+	pCancel()
+	if opCtx.Err() != nil {
+		releaseHW()
+		return opCtx.Err()
+	}
+
+	if errors.Is(readErr, pcsc.ErrNoCard) {
+		releaseHW()
+		s.stateMu.Lock()
+		if s.opGen == opGen {
+			s.present = false
+			s.state = StateEmpty
+			s.updatedAt = m.now()
+		}
+		s.stateMu.Unlock()
+		m.publishSnapshot(s)
+		return nil
+	}
+
+	if readErr != nil || strings.TrimSpace(iccid) == "" {
+		// Never classify unreadable ICCID as blank without verified ISD-R profile list.
+		if m.esim != nil {
+			ovCtx, ovCancel := context.WithTimeout(opCtx, m.probeTimeout)
+			ov, ovErr := m.esim.VerifiedOverview(ovCtx, sel, "")
+			ovCancel()
+			releaseHW()
+			if opCtx.Err() != nil {
+				return opCtx.Err()
+			}
+			if ovErr == nil {
+				m.persistEUICCOverview(s.id, ov)
+				s.stateMu.Lock()
+				if s.opGen == opGen {
+					s.verifiedEID = ov.Chip.EID
+					if ov.BlankConfirmed {
+						s.state = StateEUICCNoProfile
+						s.lastError = ""
+					} else {
+						s.state = StateCardIdentityUnknown
+						s.lastError = "EF.ICCID unreadable while profile list is unavailable or has enabled profile(s)"
+					}
+					s.updatedAt = m.now()
+				}
+				s.stateMu.Unlock()
+				m.publishSnapshot(s)
+				return nil
+			}
+		} else {
+			releaseHW()
+		}
+		errMsg := "EF.ICCID unreadable"
+		if readErr != nil {
+			errMsg = readErr.Error()
+		}
+		s.setStateIfOpGen(opGen, StateCardIdentityUnknown, errMsg)
+		return nil
+	}
+	releaseHW()
+
+	iccid = strings.TrimSpace(iccid)
+	now := m.now()
+	card, err := m.store.UpsertSimCard(store.SimCard{
+		ICCID:        iccid,
+		LastReaderID: s.id,
+		LastSeenAt:   &now,
+		AutoStart:    false, // new unknown cards always default to standby
+	})
+	if err != nil {
+		s.setStateIfOpGen(opGen, StateError, err.Error())
+		return err
+	}
+
+	s.stateMu.Lock()
+	if s.opGen != opGen {
+		s.stateMu.Unlock()
+		return context.Canceled
+	}
+	s.verifiedICCID = card.ICCID
+	s.verifiedPolicyVersion = card.PolicyVersion
+	s.verifiedEID = card.EID
+	s.reader.LastICCID = card.ICCID
+	s.updatedAt = m.now()
+	s.stateMu.Unlock()
+
+	if !m.claimCardOwnership(s.id, card.ICCID) {
+		s.setStateIfOpGen(opGen, StateDuplicateICCIDConflict, ErrDuplicateICCID.Error())
+		return nil
+	}
+	if card.NeedsReview {
+		s.setStateIfOpGen(opGen, StateNeedsReview, ErrCardNeedsReview.Error())
+		return nil
+	}
+	if !card.AutoStart || s.isManualHold() {
+		s.setStateIfOpGen(opGen, StateStandby, "")
+		return nil
+	}
+	return m.startVerifiedCard(opCtx, s, opGen, card, sel)
+}
+
+func (s *readerSlot) isManualHold() bool {
+	s.stateMu.Lock()
+	h := s.manualHold
+	s.stateMu.Unlock()
+	return h
+}
+
+func (s *readerSlot) setStateIfOpGen(opGen uint64, st ReaderState, errMsg string) {
+	s.stateMu.Lock()
+	if s.opGen == opGen && s.state != StateTeardownPending {
+		s.state = st
+		s.lastError = errMsg
+		if st != StateWaitingProxy {
+			s.waitingReason = ""
+		}
+		s.updatedAt = s.mgr.now()
+	}
+	s.stateMu.Unlock()
+	s.mgr.publishSnapshot(s)
+}
+
+func (m *ReaderManager) persistEUICCOverview(readerID string, ov esim.Overview) {
+	if m.store == nil || strings.TrimSpace(ov.Chip.EID) == "" {
+		return
+	}
+	now := m.now()
+	_, _ = m.store.UpsertEUICC(store.EUICC{
+		EID:             ov.Chip.EID,
+		LastReaderID:    readerID,
+		DefaultSMDP:     ov.Chip.DefaultSMDP,
+		RootSMDS:        ov.Chip.RootSMDS,
+		ProfileVersion:  ov.Chip.ProfileVersion,
+		FirmwareVersion: ov.Chip.FirmwareVersion,
+		FreeNVMem:       ov.Chip.FreeNonVolatile,
+		FreeVolMem:      ov.Chip.FreeVolatile,
+		LastSyncedAt:    &now,
+	})
+	if ov.ProfileListOK {
+		profs := make([]store.ESIMProfile, 0, len(ov.Profiles))
+		for _, p := range ov.Profiles {
+			profs = append(profs, store.ESIMProfile{
+				EID:          ov.Chip.EID,
+				ICCID:        p.ICCID,
+				ISDPAID:      p.ISDPAID,
+				State:        p.State,
+				Nickname:     p.Nickname,
+				Provider:     p.ServiceProvider,
+				ProfileName:  p.ProfileName,
+				ProfileClass: p.ProfileClass,
+			})
+		}
+		_ = m.store.ReplaceESIMProfiles(ov.Chip.EID, profs)
+	}
+}
+
+func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, opGen uint64, card store.SimCard, sel pcsc.Selector) error {
+	if m.proxies == nil {
+		s.setWaitingProxy(opGen, "", "", "proxy resolver unavailable")
+		return nil
+	}
+	proxyAddr, proxyName, resolvedMode, reason, pErr := m.proxies.ResolveForCard(card)
+	if pErr != nil {
+		s.setWaitingProxy(opGen, proxyName, resolvedMode, reason)
+		return nil
+	}
+
+	releaseHW, err := s.acquireHWBarrier(opCtx, m.teardownTimeout)
+	if err != nil {
+		return err
+	}
+	defer releaseHW()
+
+	if opCtx.Err() != nil {
+		return opCtx.Err()
+	}
+	pCtx, pCancel := context.WithTimeout(opCtx, m.probeTimeout)
+	probed, probeErr := m.pcsc.ProbeBoundReader(pCtx, sel, card.ICCID, card.PIN)
+	pCancel()
+	if opCtx.Err() != nil {
+		return opCtx.Err()
+	}
+	if probeErr != nil {
+		s.setStateIfOpGen(opGen, StateError, probeErr.Error())
+		return probeErr
+	}
+
+	now := m.now()
+	card, err = m.store.UpsertSimCard(store.SimCard{
+		ICCID:        card.ICCID,
+		IMSI:         probed.IMSI,
+		MCC:          probed.MCC,
+		MNC:          probed.MNC,
+		MSISDN:       probed.MSISDN,
+		SMSC:         probed.SMSC,
+		SPN:          probed.SPN,
+		GID1:         probed.GID1,
+		GID2:         probed.GID2,
+		LastReaderID: s.id,
+		LastSeenAt:   &now,
+	})
+	if err != nil {
+		s.setStateIfOpGen(opGen, StateError, err.Error())
+		return err
+	}
+	if card.NeedsReview {
+		s.setStateIfOpGen(opGen, StateNeedsReview, ErrCardNeedsReview.Error())
+		return nil
+	}
+	if !card.AutoStart {
+		s.setStateIfOpGen(opGen, StateStandby, "")
+		return nil
+	}
+
+	// Re-check Strategy A if MCC/MNC updated from probe.
+	proxyAddr, proxyName, resolvedMode, reason, pErr = m.proxies.ResolveForCard(card)
+	if pErr != nil {
+		s.setWaitingProxy(opGen, proxyName, resolvedMode, reason)
+		return nil
+	}
+
+	// Pre-Start check under stateMu before launching Engine.Start without locks.
+	s.stateMu.Lock()
+	if s.opGen != opGen || s.verifiedPolicyVersion != card.PolicyVersion || s.manualHold {
+		s.stateMu.Unlock()
+		return context.Canceled
+	}
+	readerCopy := s.reader
+	s.state = StateStarting
+	s.proxyAddr = proxyAddr
+	s.proxyName = proxyName
+	s.proxyResolved = resolvedMode
+	s.waitingReason = ""
+	s.lastError = ""
+	s.updatedAt = m.now()
+	gen := m.genSeq.Add(1)
+	rt := &readerRuntime{
+		mgr:        m,
+		slot:       s,
+		readerID:   s.id,
+		cardICCID:  card.ICCID,
+		reader:     readerCopy,
+		card:       card,
+		selector:   sel,
+		generation: gen,
+		opGen:      opGen,
+		proxyAddr:  proxyAddr,
+		mcc:        card.MCC,
+		mnc:        card.MNC,
+		msisdn:     card.MSISDN,
+	}
+	rt.engine = m.engineFactory(rt)
+	s.runtime = rt
+	s.stateMu.Unlock()
+	m.publishSnapshot(s)
+
+	overridesYAML := BuildISIMAutoOverrides(
+		card.CarrierOverridesYAML,
+		card.MCC, card.MNC,
+		probed.HasISIM, probed.ISIMIMPI, probed.ISIMIMPU,
+	)
+	cfg := map[string]any{
+		"generation":             gen,
+		"imsi":                   card.IMSI,
+		"mcc":                    card.MCC,
+		"mnc":                    card.MNC,
+		"iccid":                  card.ICCID,
+		"msisdn":                 card.MSISDN,
+		"smsc":                   card.SMSC,
+		"private_identity":       probed.ISIMIMPI,
+		"public_identity":        probed.ISIMIMPU,
+		"home_domain":            probed.ISIMDomain,
+		"gid1":                   probed.GID1,
+		"gid2":                   probed.GID2,
+		"spn":                    probed.SPN,
+		"apn":                    card.APNOverride,
+		"imei":                   readerCopy.DefaultIMEI,
+		"card_imei":              card.IMEI,
+		"user_agent":             readerCopy.DefaultUserAgent,
+		"card_user_agent":        card.UserAgent,
+		"epdg":                   card.EPDGOverride,
+		"proxy":                  proxyAddr,
+		"carrier_overrides_yaml": overridesYAML,
+	}
+	if card.EPDGSkipCertVerify {
+		cfg["validate_remote_certificate"] = false
+	}
+	rawCfg, _ := json.Marshal(cfg)
+	startErr := rt.engine.Start(string(rawCfg))
+
+	// Post-Start re-verification: if opGen/policyVersion changed or ManualStop ran
+	// during Engine.Start(), stop immediately before releasing hwDone.
+	latestCard, gErr := m.store.GetSimCard(card.ICCID)
+	stillWanted := gErr == nil && latestCard.AutoStart && !latestCard.NeedsReview && latestCard.PolicyVersion == card.PolicyVersion
+	s.stateMu.Lock()
+	valid := startErr == nil && s.opGen == opGen && s.runtime == rt && !s.manualHold && opCtx.Err() == nil && stillWanted
+	if !valid {
+		if s.runtime == rt {
+			s.runtime = nil
+		}
+		rt.markStopping()
+		if startErr != nil && s.opGen == opGen {
+			s.state = StateError
+			s.lastError = startErr.Error()
+			s.updatedAt = m.now()
+		}
+	} else if s.state == StateStarting {
+		s.state = StateRegistering
+		s.updatedAt = m.now()
+	}
+	s.stateMu.Unlock()
+
+	if startErr != nil {
+		m.publishSnapshot(s)
+		return startErr
+	}
+	if !valid {
+		_ = rt.engine.Stop()
+		m.publishSnapshot(s)
+		return context.Canceled
+	}
+	m.publishSnapshot(s)
+	return nil
+}
+
+func (s *readerSlot) setWaitingProxy(opGen uint64, proxyName, resolvedMode, reason string) {
+	s.stateMu.Lock()
+	if s.opGen == opGen && s.state != StateTeardownPending {
+		s.state = StateWaitingProxy
+		s.proxyName = proxyName
+		s.proxyResolved = resolvedMode
+		s.waitingReason = reason
+		s.lastError = ""
+		s.proxyAddr = ""
+		s.updatedAt = s.mgr.now()
+	}
+	s.stateMu.Unlock()
+	s.mgr.publishSnapshot(s)
+}
+
+// ManualStop persists auto_start=false independently of whether runtime exists,
+// cancels any in-flight start/probe immediately, stops any runtime behind hwDone,
+// and never swallows DB write errors.
+func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard ReaderTargetGuard) (StopResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s, err := m.getSlot(readerID)
+	if err != nil {
+		return StopResult{}, err
+	}
+	s.stateMu.Lock()
+	if s.state == StateTeardownPending && s.hwDone != nil {
+		s.stateMu.Unlock()
+		return StopResult{}, ErrTeardownPending
+	}
+	if err := s.checkGuardLocked(guard); err != nil {
+		s.stateMu.Unlock()
+		return StopResult{}, err
+	}
+	targetICCID := s.verifiedICCID
+	targetPolicyVer := s.verifiedPolicyVersion
+	s.opGen++
+	ver := s.slotVersionLocked()
+	cancel := s.opCancel
+	s.opCancel = nil
+	rt := s.runtime
+	s.runtime = nil
+	s.lease = LeaseNone
+	s.leaseSessionID = ""
+	s.pendingReconnect = false
+	s.manualHold = true
+	s.waitingReason = ""
+	if s.state != StateTeardownPending {
+		s.state = StateStandby
+	}
+	s.updatedAt = m.now()
+	if rt != nil {
+		rt.markStopping()
+	}
+	s.stateMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if rt != nil {
+		m.terminateRuntimeSessions(rt, "manual stop")
+	}
+
+	var persistErr error
+	var newPolicyVer int64
+	persisted := false
+	if targetICCID != "" && !strings.HasPrefix(targetICCID, "unassigned:") {
+		expectedVer := targetPolicyVer
+		if guard.ExpectedPolicyVersion != nil {
+			expectedVer = *guard.ExpectedPolicyVersion
+		}
+		if expectedVer <= 0 {
+			if cur, gErr := m.store.GetSimCard(targetICCID); gErr == nil {
+				expectedVer = cur.PolicyVersion
+			} else {
+				persistErr = gErr
+			}
+		}
+		if persistErr == nil {
+			nv, sErr := m.store.SetCardAutoStartChecked(targetICCID, false, expectedVer)
+			if sErr != nil {
+				persistErr = sErr
+			} else {
+				persisted = true
+				newPolicyVer = nv
+				s.stateMu.Lock()
+				if s.verifiedICCID == targetICCID {
+					s.verifiedPolicyVersion = nv
+				}
+				s.stateMu.Unlock()
+			}
+		}
+	}
+
+	stopErr := m.stopRuntimeWithBarrier(ctx, s, rt)
+	if rt == nil {
+		if wErr := s.waitHWIdle(ctx, m.teardownTimeout); wErr != nil && stopErr == nil {
+			stopErr = wErr
+		}
+	}
+	m.publishSnapshot(s)
+
+	res := StopResult{
+		SlotVersion:   ver,
+		TargetICCID:   targetICCID,
+		Persisted:     persisted,
+		PolicyVersion: newPolicyVer,
+	}
+	if persistErr != nil {
+		if stopErr != nil {
+			return res, fmt.Errorf("manual stop: persist auto_start=false failed (%w); teardown error: %v", persistErr, stopErr)
+		}
+		return res, fmt.Errorf("manual stop: stopped slot, but failed to persist auto_start=false: %w", persistErr)
+	}
+	return res, stopErr
+}
+
+// ManualStart verifies target identity/version, persists auto_start=true on the
+// verified card, and starts VoWiFi under Strategy A.
+func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard ReaderTargetGuard) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s, err := m.getSlot(readerID)
+	if err != nil {
+		return err
+	}
+	s.stateMu.Lock()
+	if s.state == StateTeardownPending && s.hwDone != nil {
+		s.stateMu.Unlock()
+		return ErrTeardownPending
+	}
+	if err := s.checkGuardLocked(guard); err != nil {
+		s.stateMu.Unlock()
+		return err
+	}
+	switch s.state {
+	case StateESIMBusy:
+		s.stateMu.Unlock()
+		return ErrSlotBusyESIM
+	case StateNeedsReview:
+		s.stateMu.Unlock()
+		return ErrCardNeedsReview
+	case StateDuplicateICCIDConflict:
+		s.stateMu.Unlock()
+		return ErrDuplicateICCID
+	case StateEmpty, StateDisconnected, StateEUICCNoProfile, StateCardIdentityUnknown:
+		s.stateMu.Unlock()
+		return ErrNoActiveCard
+	}
+	if s.lease == LeaseCall {
+		s.stateMu.Unlock()
+		return ErrCallInProgress
+	}
+	if s.lease != LeaseNone {
+		s.stateMu.Unlock()
+		return ErrSlotBusy
+	}
+	iccid := s.verifiedICCID
+	if iccid == "" || strings.HasPrefix(iccid, "unassigned:") {
+		s.stateMu.Unlock()
+		return ErrNoActiveCard
+	}
+	expectedVer := s.verifiedPolicyVersion
+	if guard.ExpectedPolicyVersion != nil {
+		expectedVer = *guard.ExpectedPolicyVersion
+	}
+	sel := s.selector
+	s.stateMu.Unlock()
+
+	if expectedVer <= 0 {
+		cur, gErr := m.store.GetSimCard(iccid)
+		if gErr != nil {
+			return gErr
+		}
+		expectedVer = cur.PolicyVersion
+	}
+	newVer, err := m.store.SetCardAutoStartChecked(iccid, true, expectedVer)
+	if err != nil {
+		return err
+	}
+	card, err := m.store.GetSimCard(iccid)
+	if err != nil {
+		return err
+	}
+
+	s.stateMu.Lock()
+	if s.verifiedICCID != iccid {
+		s.stateMu.Unlock()
+		return ErrTargetConflict
+	}
+	s.verifiedPolicyVersion = newVer
+	s.manualHold = false
+	s.opGen++
+	opGen := s.opGen
+	oldCancel := s.opCancel
+	opCtx, opCancel := context.WithCancel(ctx)
+	s.opCancel = opCancel
+	rt := s.runtime
+	s.runtime = nil
+	if rt != nil {
+		rt.markStopping()
+	}
+	s.stateMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if rt != nil {
+		m.terminateRuntimeSessions(rt, "manual restart")
+		if err := m.stopRuntimeWithBarrier(opCtx, s, rt); err != nil {
+			return err
+		}
+	}
+	return m.startVerifiedCard(opCtx, s, opGen, card, sel)
+}
+
+// UpdateCardPolicy applies a CAS-checked policy patch. If the card is currently
+// in a call and connection parameters change, pending_reconnect is marked and
+// applied automatically once the call ends.
+func (m *ReaderManager) UpdateCardPolicy(ctx context.Context, iccid string, expectedPolicyVersion int64, patch store.SimCardPolicyPatch) (store.SimCard, error) {
+	updated, err := m.store.UpdateSimCardPolicy(iccid, expectedPolicyVersion, patch)
+	if err != nil {
+		return updated, err
+	}
+	m.mu.RLock()
+	ownerID := m.activeCardOwner[updated.ICCID]
+	s := m.slots[ownerID]
+	m.mu.RUnlock()
+	if s == nil {
+		return updated, nil
+	}
+	connChanged := patch.PIN != nil || patch.IMEI != nil || patch.UserAgent != nil ||
+		patch.EPDGOverride != nil || patch.APNOverride != nil || patch.EPDGSkipCertVerify != nil ||
+		patch.CarrierOverridesYAML != nil || patch.ProxyMode != nil || patch.ProxyID != nil
+
+	s.stateMu.Lock()
+	if s.verifiedICCID != updated.ICCID {
+		s.stateMu.Unlock()
+		return updated, nil
+	}
+	s.verifiedPolicyVersion = updated.PolicyVersion
+	state := s.state
+	lease := s.lease
+	if updated.NeedsReview {
+		s.stateMu.Unlock()
+		_ = m.ProbeSlot(ctx, s.id)
+		return updated, nil
+	}
+	if !updated.AutoStart && (state == StateStarting || state == StateRegistering || state == StateReady || state == StateWaitingProxy) {
+		s.stateMu.Unlock()
+		_, _ = m.ManualStop(ctx, s.id, ReaderTargetGuard{ExpectedICCID: updated.ICCID})
+		return updated, nil
+	}
+	if connChanged && lease == LeaseCall {
+		s.pendingReconnect = true
+		s.updatedAt = m.now()
+		s.stateMu.Unlock()
+		m.publishSnapshot(s)
+		return updated, nil
+	}
+	needWake := updated.AutoStart && (state == StateWaitingProxy || (connChanged && (state == StateReady || state == StateRegistering || state == StateStarting)))
+	s.stateMu.Unlock()
+	if needWake {
+		m.triggerCardStartAsync(ctx, s, updated)
+	}
+	return updated, nil
+}
+
+// OnProxyConfigChanged scans ALL slots (including waiting_proxy slots without
+// any runtime) to wake newly resolvable cards and transition active cards whose
+// egress disappeared or changed under Strategy A.
+func (m *ReaderManager) OnProxyConfigChanged(ctx context.Context) []string {
+	if m.proxies == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.RLock()
+	slots := make([]*readerSlot, 0, len(m.slots))
+	for _, s := range m.slots {
+		slots = append(slots, s)
+	}
+	m.mu.RUnlock()
+
+	var touched []string
+	for _, s := range slots {
+		s.stateMu.Lock()
+		st := s.state
+		iccid := s.verifiedICCID
+		oldAddr := s.proxyAddr
+		oldMode := s.proxyResolved
+		lease := s.lease
+		manualHold := s.manualHold
+		s.stateMu.Unlock()
+
+		if iccid == "" || manualHold || st == StateTeardownPending || st == StateESIMBusy || st == StateNeedsReview || st == StateDuplicateICCIDConflict {
+			continue
+		}
+		card, err := m.store.GetSimCard(iccid)
+		if err != nil || !card.AutoStart || card.NeedsReview {
+			continue
+		}
+		newAddr, newName, newMode, reason, pErr := m.proxies.ResolveForCard(card)
+
+		if st == StateWaitingProxy {
+			if pErr == nil {
+				touched = append(touched, s.id)
+				m.triggerCardStartAsync(ctx, s, card)
+			} else {
+				s.stateMu.Lock()
+				if s.state == StateWaitingProxy && s.verifiedICCID == iccid {
+					s.waitingReason = reason
+					s.proxyName = newName
+					s.proxyResolved = newMode
+					s.updatedAt = m.now()
+				}
+				s.stateMu.Unlock()
+				m.publishSnapshot(s)
+			}
+			continue
+		}
+		if st == StateReady || st == StateRegistering || st == StateStarting {
+			if pErr == nil && newAddr == oldAddr && newMode == oldMode {
+				continue
+			}
+			touched = append(touched, s.id)
+			if lease == LeaseCall {
+				s.stateMu.Lock()
+				if s.verifiedICCID == iccid {
+					s.pendingReconnect = true
+					s.updatedAt = m.now()
+				}
+				s.stateMu.Unlock()
+				m.publishSnapshot(s)
+				continue
+			}
+			m.triggerCardStartAsync(ctx, s, card)
+		}
+	}
+	return touched
+}
+
+func (m *ReaderManager) triggerCardStartAsync(ctx context.Context, s *readerSlot, card store.SimCard) {
+	s.stateMu.Lock()
+	if s.verifiedICCID != card.ICCID || s.manualHold || s.state == StateTeardownPending || s.lease != LeaseNone {
+		s.stateMu.Unlock()
+		return
+	}
+	s.opGen++
+	opGen := s.opGen
+	oldCancel := s.opCancel
+	opCtx, opCancel := context.WithCancel(ctx)
+	s.opCancel = opCancel
+	rt := s.runtime
+	s.runtime = nil
+	s.pendingReconnect = false
+	sel := s.selector
+	if rt != nil {
+		rt.markStopping()
+	}
+	s.stateMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if rt != nil {
+		m.terminateRuntimeSessions(rt, "reconnecting card")
+		if err := m.stopRuntimeWithBarrier(opCtx, s, rt); err != nil {
+			return
+		}
+	}
+	_ = m.startVerifiedCard(opCtx, s, opGen, card, sel)
+}
+
+func (m *ReaderManager) EffectiveConfigForSlot(readerID string) (EffectiveConfig, error) {
+	s, err := m.getSlot(readerID)
+	if err != nil {
+		return EffectiveConfig{}, err
+	}
+	s.stateMu.Lock()
+	rdr := s.reader
+	iccid := s.verifiedICCID
+	s.stateMu.Unlock()
+
+	cfg := EffectiveConfig{
+		IMEI:            rdr.DefaultIMEI,
+		IMEISource:      "reader-default",
+		UserAgent:       rdr.DefaultUserAgent,
+		UserAgentSource: "reader-default",
+		APN:             "ims",
+		APNSource:       "carrier-preset",
+	}
+	if cfg.UserAgent == "" {
+		cfg.UserAgentSource = "default"
+	}
+	if iccid == "" {
+		return cfg, nil
+	}
+	card, err := m.store.GetSimCard(iccid)
+	if err != nil {
+		return cfg, nil
+	}
+	if strings.TrimSpace(card.CarrierOverridesYAML) != "" {
+		var doc struct {
+			CarrierOverrides map[string]struct {
+				APN                *string `yaml:"apn"`
+				DeviceIdentityIMEI *string `yaml:"device_identity_imei"`
+				IMSUserAgent       *string `yaml:"ims_user_agent"`
+			} `yaml:"carrier_overrides"`
+		}
+		if yaml.Unmarshal([]byte(card.CarrierOverridesYAML), &doc) == nil {
+			key := strings.TrimSpace(card.MCC) + "/" + strings.TrimSpace(card.MNC)
+			if ov, ok := doc.CarrierOverrides[key]; ok {
+				if ov.APN != nil && strings.TrimSpace(*ov.APN) != "" {
+					cfg.APN = strings.TrimSpace(*ov.APN)
+					cfg.APNSource = "carrier-override"
+				}
+				if ov.DeviceIdentityIMEI != nil && strings.TrimSpace(*ov.DeviceIdentityIMEI) != "" {
+					cfg.IMEI = strings.TrimSpace(*ov.DeviceIdentityIMEI)
+					cfg.IMEISource = "carrier-override"
+				}
+				if ov.IMSUserAgent != nil && strings.TrimSpace(*ov.IMSUserAgent) != "" {
+					cfg.UserAgent = strings.TrimSpace(*ov.IMSUserAgent)
+					cfg.UserAgentSource = "carrier-override"
+				}
+			}
+		}
+	}
+	if apn := strings.TrimSpace(card.APNOverride); apn != "" {
+		cfg.APN = apn
+		cfg.APNSource = "card"
+	}
+	if imei := strings.TrimSpace(card.IMEI); imei != "" {
+		cfg.IMEI = imei
+		cfg.IMEISource = "card"
+	}
+	if ua := strings.TrimSpace(card.UserAgent); ua != "" {
+		cfg.UserAgent = ua
+		cfg.UserAgentSource = "card"
+	}
+	return cfg, nil
+}
+
+func (m *ReaderManager) Close() error {
+	m.closeOnce.Do(func() {
+		if m.stopSweep != nil {
+			close(m.stopSweep)
+		}
+	})
+	m.mu.Lock()
+	m.closed = true
+	slots := make([]*readerSlot, 0, len(m.slots))
+	for _, s := range m.slots {
+		slots = append(slots, s)
+	}
+	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), m.teardownTimeout)
+	defer cancel()
+	for _, s := range slots {
+		rt, c := s.invalidateAndDetachLocked(false, StateDisconnected)
+		if c != nil {
+			c()
+		}
+		_ = m.stopRuntimeWithBarrier(ctx, s, rt)
+		m.releaseAllOwnedBy(s.id)
+	}
+	m.bgWG.Wait()
+	return nil
+}
+
+// core.Host implementation on *readerRuntime with strict ownership gating.
+
+func (rt *readerRuntime) markStopping() {
+	rt.mu.Lock()
+	rt.stopped = true
+	sub := rt.callSub
+	rt.callSub = nil
+	rt.activeSessionID = ""
+	rt.closeIncomingDoneLocked()
+	rt.mu.Unlock()
+	if sub != nil {
+		sub.emit(sipbridge.CallEvent{State: "ended", Reason: "slot stopped"})
+		sub.close()
+	}
+}
+
+func (rt *readerRuntime) closeIncomingDoneLocked() {
+	if rt.incomingDone != nil {
+		close(rt.incomingDone)
+		rt.incomingDone = nil
+		rt.incomingCallID = ""
+		rt.incomingSessionID = ""
+	}
+}
+
+func (rt *readerRuntime) isCurrentOwner() bool {
+	rt.mgr.mu.RLock()
+	owner := rt.mgr.activeCardOwner[rt.cardICCID]
+	rt.mgr.mu.RUnlock()
+	if owner != rt.readerID {
+		return false
+	}
+	rt.slot.stateMu.Lock()
+	slotMatches := rt.slot.runtime == rt && rt.slot.opGen == rt.opGen
+	rt.slot.stateMu.Unlock()
+	if !slotMatches {
+		return false
+	}
+	rt.mu.RLock()
+	stopped := rt.stopped
+	rt.mu.RUnlock()
+	return !stopped
+}
+
+func (rt *readerRuntime) ExchangeAPDUs(requestJSON string) (string, error) {
+	if !rt.isCurrentOwner() {
+		return "", errors.New("gateway: stale runtime cannot access PC/SC reader")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return rt.mgr.pcsc.BatchExchange(ctx, rt.selector, rt.cardICCID, requestJSON)
+}
+
+func (rt *readerRuntime) StoreSMS(eventJSON string) error {
+	if !rt.isCurrentOwner() {
+		return errors.New("gateway: stale runtime cannot persist SMS")
+	}
+	var ev struct {
+		MessageID       string `json:"message_id"`
+		SIMID           string `json:"sim_id"`
+		Sender          string `json:"sender"`
+		SenderKind      string `json:"sender_kind"`
+		Content         string `json:"content"`
+		At              string `json:"at"`
+		ConcatReference int    `json:"concat_reference"`
+		ConcatRefBits   int    `json:"concat_ref_bits"`
+		ConcatTotal     int    `json:"concat_total"`
+		ConcatSequence  int    `json:"concat_sequence"`
+		ConcatAlphabet  string `json:"concat_alphabet"`
+		ConcatPayload   string `json:"concat_payload"`
+		ConcatLock      *int   `json:"concat_lock"`
+		ConcatShift     *int   `json:"concat_shift"`
+	}
+	if err := json.Unmarshal([]byte(eventJSON), &ev); err != nil {
+		return err
+	}
+	if ev.ConcatTotal > 1 {
+		var payload []byte
+		if strings.TrimSpace(ev.ConcatPayload) != "" {
+			decoded, err := hex.DecodeString(strings.TrimSpace(ev.ConcatPayload))
+			if err != nil {
+				return fmt.Errorf("invalid concat_payload hex: %w", err)
+			}
+			payload = decoded
+		}
+		lockShift, singleShift := -1, -1
+		if ev.ConcatLock != nil {
+			lockShift = *ev.ConcatLock
+		}
+		if ev.ConcatShift != nil {
+			singleShift = *ev.ConcatShift
+		}
+		part := store.SMSPart{
+			CardICCID:    rt.cardICCID,
+			SIM:          strings.TrimSpace(ev.SIMID),
+			MessageID:    ev.MessageID,
+			Sender:       ev.Sender,
+			SenderKind:   ev.SenderKind,
+			Content:      ev.Content,
+			At:           ev.At,
+			RefBits:      ev.ConcatRefBits,
+			Ref:          ev.ConcatReference,
+			Total:        ev.ConcatTotal,
+			Seq:          ev.ConcatSequence,
+			Alphabet:     ev.ConcatAlphabet,
+			Payload:      payload,
+			LockingShift: lockShift,
+			SingleShift:  singleShift,
+		}
+		res, err := rt.mgr.store.SaveSMSPart(context.Background(), part, rt.mgr.now(), nil, store.ConcatTimeout(concatSMSTimeout))
+		if err != nil {
+			return err
+		}
+		for _, msg := range res.Messages {
+			rt.mgr.publish(ReaderEvent{Type: "sms", ReaderID: rt.readerID, CardICCID: rt.cardICCID, Payload: msg})
+		}
+		return nil
+	}
+	ts := rt.mgr.now()
+	if parsed, err := time.Parse(time.RFC3339Nano, ev.At); err == nil {
+		ts = parsed.UTC()
+	}
+	msg, inserted, err := rt.mgr.store.SaveMessage(store.V2Message{
+		CardICCID: rt.cardICCID,
+		ReaderID:  rt.readerID,
+		Direction: "in",
+		Peer:      ev.Sender,
+		Body:      ev.Content,
+		Status:    "received",
+		DedupKey:  ev.MessageID,
+		Read:      false,
+		CreatedAt: ts,
+	})
+	if err != nil {
+		return err
+	}
+	if inserted {
+		rt.mgr.publish(ReaderEvent{Type: "sms", ReaderID: rt.readerID, CardICCID: rt.cardICCID, Payload: msg})
+	}
+	return nil
+}
+
+func (rt *readerRuntime) OnEvent(eventJSON string) {
+	if !rt.isCurrentOwner() {
+		return
+	}
+	var raw struct {
+		Type           string     `json:"type"`
+		Phase          string     `json:"phase"`
+		Registered     bool       `json:"registered"`
+		MessagingReady bool       `json:"messaging_ready"`
+		CallReady      bool       `json:"call_ready"`
+		Carrier        string     `json:"carrier"`
+		EPDG           string     `json:"epdg"`
+		MSISDN         string     `json:"msisdn"`
+		MCC            string     `json:"mcc"`
+		MNC            string     `json:"mnc"`
+		Error          string     `json:"error"`
+		Call           CallStatus `json:"call"`
+	}
+	if err := json.Unmarshal([]byte(eventJSON), &raw); err != nil || raw.Type != "status" {
+		return
+	}
+
+	var (
+		notifyIncoming *CallSessionHandle
+		incomingDone   chan struct{}
+		callEvent      *sipbridge.CallEvent
+		targetSub      *callEventSub
+		termSub        *callEventSub
+		endedSessionID string
+		persistRec     *store.V2CallRecord
+		terminal       bool
+		newSlotState   ReaderState
+		updateSlot     bool
+	)
+
+	rt.slot.stateMu.Lock()
+	if rt.slot.runtime != rt || rt.slot.opGen != rt.opGen {
+		rt.slot.stateMu.Unlock()
+		return
+	}
+	rt.mu.Lock()
+	if rt.stopped {
+		rt.mu.Unlock()
+		rt.slot.stateMu.Unlock()
+		return
+	}
+	rt.registered = raw.Registered
+	rt.messagingReady = raw.MessagingReady
+	rt.callReady = raw.CallReady
+	rt.carrier = raw.Carrier
+	rt.epdg = raw.EPDG
+	if raw.MSISDN != "" {
+		rt.msisdn = raw.MSISDN
+	}
+	if raw.MCC != "" {
+		rt.mcc = raw.MCC
+	}
+	if raw.MNC != "" {
+		rt.mnc = raw.MNC
+	}
+	rt.lastError = raw.Error
+
+	phaseLower := strings.ToLower(strings.TrimSpace(raw.Phase))
+	switch {
+	case raw.Registered || phaseLower == "ready" || phaseLower == "registered":
+		newSlotState = StateReady
+		updateSlot = rt.slot.state != StateESIMBusy && rt.slot.state != StateTeardownPending
+	case phaseLower == "failed":
+		newSlotState = StateError
+		updateSlot = rt.slot.state != StateESIMBusy && rt.slot.state != StateTeardownPending
+	case phaseLower != "":
+		if rt.slot.state == StateStarting || rt.slot.state == StateRegistering {
+			newSlotState = StateRegistering
+			updateSlot = true
+		}
+	}
+	if updateSlot {
+		rt.slot.state = newSlotState
+		rt.slot.lastError = raw.Error
+		rt.slot.updatedAt = rt.mgr.now()
+	}
+
+	call := raw.Call
+	prevCallID := rt.lastCallID
+	prevCallState := rt.lastCallState
+	prevCallDir := rt.lastCallDir
+	prevCallPeer := rt.lastCallPeer
+	prevCallCodec := rt.lastCallCodec
+	normState := strings.ToLower(strings.TrimSpace(call.State))
+	implicitDisconnect := isActiveCallState(prevCallState) &&
+		(phaseLower == "failed" || phaseLower == "stopped" || normState == "" || normState == "idle")
+	if implicitDisconnect {
+		termState := "ended"
+		if phaseLower == "failed" || raw.Error != "" {
+			termState = "failed"
+		}
+		if call.CallID == "" {
+			call.CallID = prevCallID
+		}
+		if call.Direction == "" {
+			call.Direction = prevCallDir
+		}
+		if call.Peer == "" {
+			call.Peer = prevCallPeer
+		}
+		if call.Codec == "" {
+			call.Codec = prevCallCodec
+		}
+		if call.LastError == "" {
+			call.LastError = raw.Error
+		}
+		call.State = termState
+		normState = termState
+	}
+	rt.call = call
+	earlyChanged := normState == "early" && call.EarlyMedia != rt.lastCallEarlyMedia
+	stateChanged := call.CallID != rt.lastCallID || normState != rt.lastCallState || earlyChanged
+	if stateChanged {
+		rt.lastCallID = call.CallID
+		rt.lastCallState = normState
+		rt.lastCallEarlyMedia = call.EarlyMedia
+		if call.Direction != "" {
+			rt.lastCallDir = call.Direction
+		}
+		if call.Peer != "" {
+			rt.lastCallPeer = call.Peer
+		}
+		if call.Codec != "" {
+			rt.lastCallCodec = call.Codec
+		}
+		switch normState {
+		case "early":
+			if rt.callSub != nil {
+				targetSub = rt.callSub
+				callEvent = &sipbridge.CallEvent{State: "early", EarlyMedia: call.EarlyMedia}
+			}
+		case "active":
+			if rt.callSub != nil {
+				targetSub = rt.callSub
+				callEvent = &sipbridge.CallEvent{State: "active"}
+			}
+		case "ended", "idle":
+			if isActiveCallState(prevCallState) || normState == "ended" {
+				terminal = true
+				termSub = rt.callSub
+				rt.callSub = nil
+				targetSub = termSub
+				endedSessionID = rt.activeSessionID
+				rt.activeSessionID = ""
+				if termSub != nil {
+					callEvent = &sipbridge.CallEvent{State: "ended", Reason: call.LastError}
+				}
+			}
+		case "failed":
+			terminal = true
+			termSub = rt.callSub
+			rt.callSub = nil
+			targetSub = termSub
+			endedSessionID = rt.activeSessionID
+			rt.activeSessionID = ""
+			if termSub != nil {
+				callEvent = &sipbridge.CallEvent{State: "failed", Reason: call.LastError}
+			}
+		}
+		if call.Direction == "incoming" && normState == "incoming" && call.CallID != "" && call.CallID != rt.incomingCallID {
+			// Atomically claim LeaseCall for incoming calls unless eSIM owns the slot.
+			if rt.slot.lease == LeaseNone {
+				incomingDone = make(chan struct{})
+				handle := &CallSessionHandle{
+					SessionID:  newSessionID(),
+					ReaderID:   rt.readerID,
+					RuntimeGen: rt.generation,
+					OpGen:      rt.opGen,
+					ICCID:      rt.cardICCID,
+					IMSCallID:  call.CallID,
+					Direction:  "in",
+					Peer:       call.Peer,
+					Runtime:    rt,
+				}
+				rt.slot.lease = LeaseCall
+				rt.slot.leaseSessionID = handle.SessionID
+				rt.incomingCallID = call.CallID
+				rt.incomingDone = incomingDone
+				rt.activeSessionID = handle.SessionID
+				rt.incomingSessionID = handle.SessionID
+				notifyIncoming = handle
+			}
+		}
+		if normState == "" || normState == "idle" || normState == "ended" || normState == "failed" {
+			if endedSessionID == "" {
+				endedSessionID = rt.incomingSessionID
+			}
+			rt.closeIncomingDoneLocked()
+		}
+		if call.CallID != "" {
+			now := rt.mgr.now()
+			rec := store.V2CallRecord{
+				CardICCID: rt.cardICCID,
+				ReaderID:  rt.readerID,
+				CallID:    call.CallID,
+				Direction: call.Direction,
+				Peer:      call.Peer,
+				State:     call.State,
+				Codec:     call.Codec,
+				Reason:    call.LastError,
+				StartedAt: now,
+			}
+			if normState == "active" {
+				rec.AnsweredAt = &now
+			}
+			if normState == "ended" || normState == "failed" {
+				rec.EndedAt = &now
+			}
+			persistRec = &rec
+		}
+	}
+	var triggerPendingReconnect bool
+	if terminal && rt.slot.lease == LeaseCall && (endedSessionID == "" || rt.slot.leaseSessionID == endedSessionID) {
+		rt.slot.lease = LeaseNone
+		rt.slot.leaseSessionID = ""
+		if rt.slot.pendingReconnect {
+			rt.slot.pendingReconnect = false
+			triggerPendingReconnect = true
+		}
+	}
+	rt.mu.Unlock()
+	rt.slot.stateMu.Unlock()
+
+	if notifyIncoming != nil {
+		rt.mgr.registerSession(notifyIncoming)
+	}
+	if terminal && endedSessionID != "" {
+		rt.mgr.deleteSession(endedSessionID)
+	}
+	if persistRec != nil {
+		_, _ = rt.mgr.store.UpsertCall(*persistRec)
+		rt.mgr.publish(ReaderEvent{Type: "call", ReaderID: rt.readerID, CardICCID: rt.cardICCID, Payload: call})
+	}
+	if callEvent != nil && targetSub != nil {
+		targetSub.emit(*callEvent)
+	}
+	if terminal && termSub != nil {
+		termSub.close()
+	}
+	if notifyIncoming != nil {
+		extIDs := rt.mgr.eligibleIncomingExtensions(rt.readerID, rt.cardICCID)
+		rt.mgr.mu.RLock()
+		notifier := rt.mgr.notifier
+		rt.mgr.mu.RUnlock()
+		if notifier != nil && len(extIDs) > 0 {
+			go func(h *CallSessionHandle, keys []string, done <-chan struct{}) {
+				_, _, err := notifier.NotifyIncomingSession(context.Background(), keys, h.SessionID, h.IMSCallID, h.Peer, done)
+				if err != nil {
+					rt.mgr.logger.Warn("incoming SIP delivery failed", "reader_id", h.ReaderID, "iccid", h.ICCID, "error", err)
+				}
+			}(notifyIncoming, extIDs, incomingDone)
+		}
+	}
+	if triggerPendingReconnect {
+		if card, err := rt.mgr.store.GetSimCard(rt.cardICCID); err == nil && card.AutoStart && !card.NeedsReview {
+			go rt.mgr.triggerCardStartAsync(context.Background(), rt.slot, card)
+		}
+	}
+	rt.mgr.publishSnapshot(rt.slot)
+}

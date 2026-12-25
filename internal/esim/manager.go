@@ -86,6 +86,7 @@ type Overview struct {
 	ProfileListError       string          `json:"profile_list_error,omitempty"`
 	EnabledProfileCount    int             `json:"enabled_profile_count"`
 	HasUnknownProfileState bool            `json:"has_unknown_profile_state,omitempty"`
+	BlankConfirmed         bool            `json:"blank_confirmed"`
 	Notifications          []Notification  `json:"notifications"`
 }
 
@@ -105,6 +106,8 @@ type ActionResult struct {
 	Message             string          `json:"message"`
 	Progress            []string        `json:"progress,omitempty"`
 	Data                json.RawMessage `json:"data,omitempty"`
+	EID                 string          `json:"eid,omitempty"`
+	UncertainOutcome    bool            `json:"uncertain_outcome,omitempty"`
 	SuspendedLines      []string        `json:"suspended_lines,omitempty"`
 	ResumedLines        []string        `json:"resumed_lines,omitempty"`
 	NotificationWarning string          `json:"notification_warning,omitempty"`

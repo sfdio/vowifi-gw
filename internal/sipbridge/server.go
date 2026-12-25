@@ -22,10 +22,29 @@ import (
 
 const digestRealm = "vowifi-gw"
 
+var ErrNoSIPRegistration = errors.New("sip: no registered softphone for target extension")
+
 type CallEvent struct {
 	State      string // dialing | early | ringing | active | ended | failed
 	Reason     string
 	EarlyMedia bool
+}
+
+type DialResult struct {
+	SessionID string
+	Stream    PCMStream
+	Events    <-chan CallEvent
+}
+
+// SessionController is optionally implemented by v2 ReaderManager so every
+// in-dialog action (answer, reject, hangup, DTMF) stays pinned to the original
+// immutable CallSessionHandle instead of routing by extension or reader ID.
+type SessionController interface {
+	DialSession(ctx context.Context, accountKey, sipCallID, destination string) (DialResult, error)
+	AnswerSession(ctx context.Context, sessionID string) (PCMStream, error)
+	RejectSession(sessionID string) error
+	HangupSession(sessionID string) error
+	SendDTMFSession(sessionID, digit string) error
 }
 
 type LineController interface {
@@ -50,6 +69,7 @@ type Registration struct {
 
 type activeCall struct {
 	callID          string
+	sessionID       string
 	lineID          string
 	direction       string // out | in
 	localURI        string
@@ -653,13 +673,28 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	callCtx, callCancel := context.WithCancel(s.ctx)
-	stream, events, err := s.controller.Dial(callCtx, lineID, dest)
+	var (
+		stream    PCMStream
+		events    <-chan CallEvent
+		sessionID string
+	)
+	sc, hasSessionCtrl := s.controller.(SessionController)
+	if hasSessionCtrl {
+		res, dErr := sc.DialSession(callCtx, lineID, callID, dest)
+		err = dErr
+		stream = res.Stream
+		events = res.Events
+		sessionID = res.SessionID
+	} else {
+		stream, events, err = s.controller.Dial(callCtx, lineID, dest)
+	}
 	if err != nil {
 		callCancel()
 		_ = rtpConn.Close()
 		s.pool.Release(rtpPort)
 		status := sip.StatusTemporarilyUnavailable
-		if strings.Contains(strings.ToLower(err.Error()), "active call") || strings.Contains(strings.ToLower(err.Error()), "busy") {
+		lowerErr := strings.ToLower(err.Error())
+		if strings.Contains(lowerErr, "active call") || strings.Contains(lowerErr, "busy") || strings.Contains(lowerErr, "call in progress") || strings.Contains(lowerErr, "esim") {
 			status = sip.StatusBusyHere
 		}
 		_ = tx.Respond(sip.NewResponseFromRequest(req, status, err.Error(), nil))
@@ -672,6 +707,10 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 		dtmfPT = remoteSDP.DTMFPT
 	}
 	bridge := NewRTPBridge(rtpConn, rtpPort, s.pool, peerAddr, remoteSDP.PayloadType, dtmfPT, stream, func(digit string) {
+		if hasSessionCtrl {
+			_ = sc.SendDTMFSession(sessionID, digit)
+			return
+		}
 		_ = s.controller.SendDTMF(s.ctx, lineID, digit)
 	})
 
@@ -692,6 +731,7 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	ac := &activeCall{
 		callID:     callID,
+		sessionID:  sessionID,
 		lineID:     lineID,
 		direction:  "out",
 		advIP:      advIP,
@@ -739,6 +779,10 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 		s.emitLog("info", lineID, "SIP softphone cancelled outbound INVITE")
 		go func() {
 			s.cleanupCall(callID)
+			if hasSessionCtrl {
+				_ = sc.HangupSession(sessionID)
+				return
+			}
 			_ = s.controller.Hangup(s.ctx, lineID)
 		}()
 	})
@@ -1140,11 +1184,20 @@ func (s *Server) handleCancel(req *sip.Request, tx sip.ServerTransaction) {
 		callID := h.Value()
 		s.mu.RLock()
 		ac := s.calls[callID]
+		var lineID, dir, sessionID string
+		if ac != nil {
+			lineID, dir, sessionID = ac.lineID, ac.direction, ac.sessionID
+		}
 		s.mu.RUnlock()
 		if ac != nil {
-			lineID, dir := ac.lineID, ac.direction
 			s.emitLog("info", lineID, fmt.Sprintf("SIP softphone sent CANCEL (%s)", dir))
 			s.cleanupCall(callID)
+			if sc, ok := s.controller.(SessionController); ok {
+				if sessionID != "" {
+					_ = sc.HangupSession(sessionID)
+				}
+				return
+			}
 			_ = s.controller.Hangup(s.ctx, lineID)
 		}
 	}
@@ -1156,11 +1209,20 @@ func (s *Server) handleBye(req *sip.Request, tx sip.ServerTransaction) {
 		callID := h.Value()
 		s.mu.RLock()
 		ac := s.calls[callID]
+		var lineID, dir, sessionID string
+		if ac != nil {
+			lineID, dir, sessionID = ac.lineID, ac.direction, ac.sessionID
+		}
 		s.mu.RUnlock()
 		if ac != nil {
-			lineID, dir := ac.lineID, ac.direction
 			s.emitLog("info", lineID, fmt.Sprintf("SIP softphone sent BYE (%s)", dir))
 			s.cleanupCall(callID)
+			if sc, ok := s.controller.(SessionController); ok {
+				if sessionID != "" {
+					_ = sc.HangupSession(sessionID)
+				}
+				return
+			}
 			_ = s.controller.Hangup(s.ctx, lineID)
 		}
 	}
@@ -1174,7 +1236,37 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 	if len(regs) == 0 {
 		return false, errors.New("no SIP softphone registered for line")
 	}
-	target := regs[0]
+	return s.sendIncomingInvite(lineID, "", regs[0], callID, caller, done)
+}
+
+// NotifyIncomingSession selects the first accountKey in priority order that has
+// an active SIP registration and sends an INVITE pinned to sessionID.
+func (s *Server) NotifyIncomingSession(_ context.Context, accountKeys []string, sessionID, callID, caller string, done <-chan struct{}) (string, bool, error) {
+	var (
+		matchedKey string
+		target     Registration
+		found      bool
+	)
+	for _, key := range accountKeys {
+		k := strings.TrimSpace(key)
+		if k == "" {
+			continue
+		}
+		if regs := s.activeRegsForLine(k); len(regs) > 0 {
+			matchedKey = k
+			target = regs[0]
+			found = true
+			break
+		}
+	}
+	if !found {
+		return "", false, ErrNoSIPRegistration
+	}
+	sent, err := s.sendIncomingInvite(matchedKey, sessionID, target, callID, caller, done)
+	return matchedKey, sent, err
+}
+
+func (s *Server) sendIncomingInvite(lineID, sessionID string, target Registration, callID, caller string, done <-chan struct{}) (bool, error) {
 	rtpConn, rtpPort, err := s.pool.AllocateUDP()
 	if err != nil {
 		return false, err
@@ -1240,6 +1332,7 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 
 	ac := &activeCall{
 		callID:          callID,
+		sessionID:       sessionID,
 		lineID:          lineID,
 		direction:       "in",
 		localURI:        localURI,
@@ -1315,6 +1408,22 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 		return ack
 	}
 
+	sc, hasSessionCtrl := s.controller.(SessionController)
+	rejectIncoming := func() {
+		if hasSessionCtrl && sessionID != "" {
+			_ = sc.RejectSession(sessionID)
+			return
+		}
+		_ = s.controller.Reject(lineID)
+	}
+	hangupIncoming := func() {
+		if hasSessionCtrl && sessionID != "" {
+			_ = sc.HangupSession(sessionID)
+			return
+		}
+		_ = s.controller.Hangup(s.ctx, lineID)
+	}
+
 	go func() {
 		defer tx.Terminate()
 		defer s.cleanupCall(callID)
@@ -1333,7 +1442,7 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 				s.emitLog("warn", lineID, "SIP incoming call ring timeout")
 				sendCancel()
 				if !doneClosed() {
-					_ = s.controller.Reject(lineID)
+					rejectIncoming()
 				}
 				return
 			case <-done:
@@ -1382,7 +1491,7 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 					}
 					s.emitLog("warn", lineID, "SIP incoming INVITE transaction closed without answer")
 					if !doneClosed() {
-						_ = s.controller.Reject(lineID)
+						rejectIncoming()
 					}
 					return
 				}
@@ -1425,7 +1534,13 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 						s.emitLog("warn", lineID, "SIP ACK send failed: "+err.Error())
 					}
 
-					stream, err := s.controller.Answer(invCtx, lineID)
+					var stream PCMStream
+					var err error
+					if hasSessionCtrl && sessionID != "" {
+						stream, err = sc.AnswerSession(invCtx, sessionID)
+					} else {
+						stream, err = s.controller.Answer(invCtx, lineID)
+					}
 					if err != nil {
 						s.emitLog("warn", lineID, "IMS answer failed: "+err.Error())
 						s.sendBye(ac)
@@ -1435,7 +1550,7 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 					if err != nil {
 						s.emitLog("warn", lineID, "SIP answer SDP invalid: "+err.Error())
 						s.sendBye(ac)
-						_ = s.controller.Hangup(s.ctx, lineID)
+						hangupIncoming()
 						return
 					}
 					dtmfPT := DefaultDTMFPT
@@ -1444,6 +1559,10 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 					}
 					peer := resolveInitialRTPPeer(remoteSDP.IP, remoteSDP.Port, target.SourceAddr)
 					bridge := NewRTPBridge(rtpConn, rtpPort, s.pool, peer, remoteSDP.PayloadType, dtmfPT, stream, func(digit string) {
+						if hasSessionCtrl && sessionID != "" {
+							_ = sc.SendDTMFSession(sessionID, digit)
+							return
+						}
 						_ = s.controller.SendDTMF(s.ctx, lineID, digit)
 					})
 					s.mu.Lock()
@@ -1465,7 +1584,7 @@ func (s *Server) NotifyIncomingCall(_ context.Context, lineID, callID, caller st
 				if res.StatusCode >= 300 {
 					s.emitLog("info", lineID, fmt.Sprintf("SIP softphone rejected incoming call: %d %s", res.StatusCode, res.Reason))
 					if !doneClosed() {
-						_ = s.controller.Reject(lineID)
+						rejectIncoming()
 					}
 					return
 				}

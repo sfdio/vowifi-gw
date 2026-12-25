@@ -886,6 +886,40 @@ func (s *Store) SweepAllSMSParts(ctx context.Context, now time.Time, timeout tim
 	return out, nil
 }
 
+// SweepAllSMSParts sweeps every active (card_iccid, sim) pair in the v2 schema
+// while skipping quarantined unassigned:* buckets.
+func (s *V2Store) SweepAllSMSParts(ctx context.Context, now time.Time, timeout time.Duration) ([]Message, error) {
+	type pair struct{ cardICCID, sim string }
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT card_iccid, sim FROM sms_parts WHERE assembled_id='' AND card_iccid NOT LIKE 'unassigned:%'`)
+	if err != nil {
+		return nil, err
+	}
+	var pairs []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.cardICCID, &p.sim); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		pairs = append(pairs, p)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	var out []Message
+	for _, p := range pairs {
+		res, err := s.SweepSMSParts(ctx, p.cardICCID, p.sim, now, timeout, nil)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, res.Messages...)
+	}
+	return out, nil
+}
+
 type settledKey struct {
 	messages []Message
 	expired  []string

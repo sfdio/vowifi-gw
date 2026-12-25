@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -1041,4 +1043,908 @@ func (s *V2Store) DeleteOfflineCard(iccid string, purgeHistory bool) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// UpsertObservedReader merges a serial-only reader row into a USB-pathed row
+// in-place when serial+slot matches and usb_path was previously empty, keeping
+// reader ID, default IMEI, display name, default UA, and bound SIP extensions.
+func (s *V2Store) UpsertObservedReader(r Reader) (Reader, error) {
+	r.USBPath = strings.TrimSpace(r.USBPath)
+	r.SerialNo = strings.TrimSpace(r.SerialNo)
+	if r.SlotNo < 0 {
+		r.SlotNo = 0
+	}
+	if strings.TrimSpace(r.ReaderKey) == "" {
+		key, amb := BuildReaderKey(r.USBPath, r.SerialNo, r.SlotNo)
+		if amb {
+			return Reader{}, ErrAmbiguousReader
+		}
+		r.ReaderKey = key
+	}
+	now := time.Now().UTC()
+	if r.CreatedAt.IsZero() {
+		r.CreatedAt = now
+	}
+	r.UpdatedAt = now
+	var lastSeen any
+	if r.LastSeenAt != nil {
+		lastSeen = r.LastSeenAt.UnixMilli()
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Reader{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingID string
+	err = tx.QueryRow(`SELECT id FROM readers WHERE reader_key=?`, r.ReaderKey).Scan(&existingID)
+	if errors.Is(err, sql.ErrNoRows) && r.USBPath != "" && r.SerialNo != "" && !r.IdentityAmbiguous {
+		serialKey := fmt.Sprintf("serial:%s#%d", r.SerialNo, r.SlotNo)
+		var upgradeID string
+		uErr := tx.QueryRow(`SELECT id FROM readers WHERE reader_key=? AND usb_path=''`, serialKey).Scan(&upgradeID)
+		if uErr == nil {
+			if _, err := tx.Exec(`UPDATE readers SET
+				reader_key=?, usb_path=?, serial_no=?, slot_no=?,
+				reader_name=CASE WHEN ? != '' THEN ? ELSE reader_name END,
+				display_name=CASE WHEN ? != '' AND display_name='' THEN ? ELSE display_name END,
+				default_user_agent=CASE WHEN ? != '' AND default_user_agent='' THEN ? ELSE default_user_agent END,
+				identity_ambiguous=0,
+				last_eid=CASE WHEN ? != '' THEN ? ELSE last_eid END,
+				last_iccid=CASE WHEN ? != '' THEN ? ELSE last_iccid END,
+				last_seen_at=COALESCE(?, last_seen_at),
+				updated_at=?
+				WHERE id=?`,
+				r.ReaderKey, r.USBPath, r.SerialNo, r.SlotNo,
+				r.ReaderName, r.ReaderName,
+				r.DisplayName, r.DisplayName,
+				r.DefaultUserAgent, r.DefaultUserAgent,
+				r.LastEID, r.LastEID,
+				r.LastICCID, r.LastICCID,
+				lastSeen, r.UpdatedAt.UnixMilli(), upgradeID,
+			); err != nil {
+				return Reader{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return Reader{}, err
+			}
+			return s.GetReader(upgradeID)
+		} else if !errors.Is(uErr, sql.ErrNoRows) {
+			return Reader{}, uErr
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Reader{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Reader{}, err
+	}
+	return s.UpsertReader(r)
+}
+
+func (s *V2Store) UpsertEUICC(e EUICC) (EUICC, error) {
+	e.EID = strings.TrimSpace(e.EID)
+	if e.EID == "" {
+		return EUICC{}, errors.New("store: euicc eid is required")
+	}
+	now := time.Now().UTC()
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = now
+	}
+	e.UpdatedAt = now
+	var synced any
+	if e.LastSyncedAt != nil {
+		synced = e.LastSyncedAt.UnixMilli()
+	}
+	_, err := s.db.Exec(`INSERT INTO euiccs
+		(eid, last_reader_id, default_smdp, root_smds, profile_version, firmware_version, free_nv_mem, free_vol_mem, last_synced_at, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(eid) DO UPDATE SET
+			last_reader_id=CASE WHEN excluded.last_reader_id!='' THEN excluded.last_reader_id ELSE euiccs.last_reader_id END,
+			default_smdp=CASE WHEN excluded.default_smdp!='' THEN excluded.default_smdp ELSE euiccs.default_smdp END,
+			root_smds=CASE WHEN excluded.root_smds!='' THEN excluded.root_smds ELSE euiccs.root_smds END,
+			profile_version=CASE WHEN excluded.profile_version!='' THEN excluded.profile_version ELSE euiccs.profile_version END,
+			firmware_version=CASE WHEN excluded.firmware_version!='' THEN excluded.firmware_version ELSE euiccs.firmware_version END,
+			free_nv_mem=excluded.free_nv_mem,
+			free_vol_mem=excluded.free_vol_mem,
+			last_synced_at=COALESCE(excluded.last_synced_at, euiccs.last_synced_at),
+			updated_at=excluded.updated_at`,
+		e.EID, e.LastReaderID, e.DefaultSMDP, e.RootSMDS, e.ProfileVersion, e.FirmwareVersion,
+		e.FreeNVMem, e.FreeVolMem, synced, e.CreatedAt.UnixMilli(), e.UpdatedAt.UnixMilli(),
+	)
+	if err != nil {
+		return EUICC{}, err
+	}
+	return s.GetEUICC(e.EID)
+}
+
+func scanEUICC(sc interface{ Scan(...any) error }) (EUICC, error) {
+	var e EUICC
+	var synced sql.NullInt64
+	var cMs, uMs int64
+	err := sc.Scan(&e.EID, &e.LastReaderID, &e.DefaultSMDP, &e.RootSMDS, &e.ProfileVersion,
+		&e.FirmwareVersion, &e.FreeNVMem, &e.FreeVolMem, &synced, &cMs, &uMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return EUICC{}, ErrNotFound
+	}
+	if err != nil {
+		return EUICC{}, err
+	}
+	if synced.Valid {
+		t := time.UnixMilli(synced.Int64).UTC()
+		e.LastSyncedAt = &t
+	}
+	e.CreatedAt = time.UnixMilli(cMs).UTC()
+	e.UpdatedAt = time.UnixMilli(uMs).UTC()
+	return e, nil
+}
+
+func (s *V2Store) GetEUICC(eid string) (EUICC, error) {
+	row := s.db.QueryRow(`SELECT eid, last_reader_id, default_smdp, root_smds, profile_version, firmware_version, free_nv_mem, free_vol_mem, last_synced_at, created_at, updated_at FROM euiccs WHERE eid=?`, strings.TrimSpace(eid))
+	return scanEUICC(row)
+}
+
+func (s *V2Store) ListEUICCs() ([]EUICC, error) {
+	rows, err := s.db.Query(`SELECT eid, last_reader_id, default_smdp, root_smds, profile_version, firmware_version, free_nv_mem, free_vol_mem, last_synced_at, created_at, updated_at FROM euiccs ORDER BY eid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]EUICC, 0)
+	for rows.Next() {
+		e, err := scanEUICC(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *V2Store) ReplaceESIMProfiles(eid string, profiles []ESIMProfile) error {
+	eid = strings.TrimSpace(eid)
+	if eid == "" {
+		return errors.New("store: euicc eid is required")
+	}
+	nowMs := time.Now().UTC().UnixMilli()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`INSERT INTO euiccs (eid, created_at, updated_at) VALUES (?,?,?) ON CONFLICT(eid) DO UPDATE SET updated_at=excluded.updated_at`, eid, nowMs, nowMs); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM esim_profiles WHERE eid=?`, eid); err != nil {
+		return err
+	}
+	for _, p := range profiles {
+		iccid := strings.TrimSpace(p.ICCID)
+		if iccid == "" {
+			continue
+		}
+		state := strings.ToLower(strings.TrimSpace(p.State))
+		if state != "enabled" {
+			state = "disabled"
+		}
+		if _, err := tx.Exec(`INSERT INTO esim_profiles
+			(eid, iccid, isdp_aid, state, nickname, provider, profile_name, profile_class, updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?)`,
+			eid, iccid, strings.TrimSpace(p.ISDPAID), state, p.Nickname, p.Provider, p.ProfileName, p.ProfileClass, nowMs,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *V2Store) ListESIMProfiles(eid string) ([]ESIMProfile, error) {
+	rows, err := s.db.Query(`SELECT eid, iccid, isdp_aid, state, nickname, provider, profile_name, profile_class, updated_at FROM esim_profiles WHERE eid=? ORDER BY iccid`, strings.TrimSpace(eid))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ESIMProfile, 0)
+	for rows.Next() {
+		var p ESIMProfile
+		var uMs int64
+		if err := rows.Scan(&p.EID, &p.ICCID, &p.ISDPAID, &p.State, &p.Nickname, &p.Provider, &p.ProfileName, &p.ProfileClass, &uMs); err != nil {
+			return nil, err
+		}
+		p.UpdatedAt = time.UnixMilli(uMs).UTC()
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func scanSIPExtension(sc interface{ Scan(...any) error }) (SIPExtension, error) {
+	var e SIPExtension
+	var en int
+	var cMs, uMs int64
+	err := sc.Scan(&e.ID, &e.Username, &e.Password, &e.BindType, &e.ReaderID, &e.CardICCID,
+		&e.Priority, &en, &e.LegacyLineID, &cMs, &uMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SIPExtension{}, ErrNotFound
+	}
+	if err != nil {
+		return SIPExtension{}, err
+	}
+	e.Enabled = en != 0
+	e.CreatedAt = time.UnixMilli(cMs).UTC()
+	e.UpdatedAt = time.UnixMilli(uMs).UTC()
+	return e, nil
+}
+
+const sipExtSelectCols = `id, username, password, bind_type, reader_id, card_iccid, priority, enabled, legacy_line_id, created_at, updated_at`
+
+func (s *V2Store) GetSIPExtension(id string) (SIPExtension, error) {
+	row := s.db.QueryRow(`SELECT `+sipExtSelectCols+` FROM sip_extensions WHERE id=?`, strings.TrimSpace(id))
+	return scanSIPExtension(row)
+}
+
+func (s *V2Store) GetSIPExtensionByUsername(username string) (SIPExtension, error) {
+	row := s.db.QueryRow(`SELECT `+sipExtSelectCols+` FROM sip_extensions WHERE username=?`, strings.TrimSpace(username))
+	return scanSIPExtension(row)
+}
+
+func (s *V2Store) ListSIPExtensions() ([]SIPExtension, error) {
+	rows, err := s.db.Query(`SELECT ` + sipExtSelectCols + ` FROM sip_extensions ORDER BY bind_type ASC, priority ASC, username ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]SIPExtension, 0)
+	for rows.Next() {
+		e, err := scanSIPExtension(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *V2Store) ListSIPExtensionsForCard(cardICCID string) ([]SIPExtension, error) {
+	rows, err := s.db.Query(`SELECT `+sipExtSelectCols+` FROM sip_extensions WHERE bind_type='card' AND card_iccid=? ORDER BY priority ASC, id ASC`, strings.TrimSpace(cardICCID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]SIPExtension, 0)
+	for rows.Next() {
+		e, err := scanSIPExtension(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *V2Store) GetReaderDefaultSIPExtension(readerID string) (SIPExtension, error) {
+	row := s.db.QueryRow(`SELECT `+sipExtSelectCols+` FROM sip_extensions WHERE bind_type='reader' AND reader_id=?`, strings.TrimSpace(readerID))
+	return scanSIPExtension(row)
+}
+
+func (s *V2Store) DeleteSIPExtension(id string) error {
+	res, err := s.db.Exec(`DELETE FROM sip_extensions WHERE id=?`, strings.TrimSpace(id))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func generateSIPSecret() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (s *V2Store) EnsureReaderDefaultSIPExtension(readerID string) (SIPExtension, error) {
+	readerID = strings.TrimSpace(readerID)
+	if readerID == "" {
+		return SIPExtension{}, ErrInvalidTarget
+	}
+	if existing, err := s.GetReaderDefaultSIPExtension(readerID); err == nil {
+		return existing, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return SIPExtension{}, err
+	}
+	now := time.Now().UTC()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return SIPExtension{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var one int
+	if err := tx.QueryRow(`SELECT 1 FROM readers WHERE id=?`, readerID).Scan(&one); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return SIPExtension{}, ErrNotFound
+		}
+		return SIPExtension{}, err
+	}
+	if existing, gErr := scanSIPExtension(tx.QueryRow(`SELECT `+sipExtSelectCols+` FROM sip_extensions WHERE bind_type='reader' AND reader_id=?`, readerID)); gErr == nil {
+		return existing, nil
+	}
+	rows, err := tx.Query(`SELECT username FROM sip_extensions`)
+	if err != nil {
+		return SIPExtension{}, err
+	}
+	used := make(map[string]bool)
+	for rows.Next() {
+		var u string
+		if rows.Scan(&u) == nil {
+			used[u] = true
+		}
+	}
+	_ = rows.Close()
+	username := ""
+	for n := 1001; n <= 9999; n++ {
+		cand := strconv.Itoa(n)
+		if !used[cand] {
+			username = cand
+			break
+		}
+	}
+	if username == "" {
+		username = "ext" + uuid.NewString()[:6]
+	}
+	ext := SIPExtension{
+		ID:        "ext-" + uuid.NewString()[:8],
+		Username:  username,
+		Password:  generateSIPSecret(),
+		BindType:  "reader",
+		ReaderID:  readerID,
+		Priority:  100,
+		Enabled:   true,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if _, err := tx.Exec(`INSERT INTO sip_extensions
+		(id, username, password, bind_type, reader_id, card_iccid, priority, enabled, legacy_line_id, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		ext.ID, ext.Username, ext.Password, ext.BindType, ext.ReaderID, "", ext.Priority, 1, "", now.UnixMilli(), now.UnixMilli(),
+	); err != nil {
+		return SIPExtension{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return SIPExtension{}, err
+	}
+	return ext, nil
+}
+
+type V2Message struct {
+	ID           string    `json:"id"`
+	CardICCID    string    `json:"card_iccid"`
+	ReaderID     string    `json:"reader_id,omitempty"`
+	LegacyLineID string    `json:"legacy_line_id,omitempty"`
+	Direction    string    `json:"direction"`
+	Peer         string    `json:"peer"`
+	Body         string    `json:"body"`
+	Status       string    `json:"status"`
+	DedupKey     string    `json:"dedup_key,omitempty"`
+	Read         bool      `json:"read"`
+	Incomplete   bool      `json:"incomplete,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	PersistedAt  time.Time `json:"persisted_at"`
+}
+
+func scanV2Message(sc interface{ Scan(...any) error }) (V2Message, error) {
+	var m V2Message
+	var rd, inc int
+	var cMs, pMs int64
+	if err := sc.Scan(&m.ID, &m.CardICCID, &m.ReaderID, &m.LegacyLineID, &m.Direction, &m.Peer, &m.Body, &m.Status, &m.DedupKey, &rd, &inc, &cMs, &pMs); err != nil {
+		return V2Message{}, err
+	}
+	m.Read = rd != 0
+	m.Incomplete = inc != 0
+	m.CreatedAt = time.UnixMilli(cMs).UTC()
+	if pMs > 0 {
+		m.PersistedAt = time.UnixMilli(pMs).UTC()
+	}
+	return m, nil
+}
+
+func (s *V2Store) SaveMessage(m V2Message) (V2Message, bool, error) {
+	m.CardICCID = strings.TrimSpace(m.CardICCID)
+	if m.CardICCID == "" {
+		return V2Message{}, false, errors.New("store: card_iccid is required")
+	}
+	if m.ID == "" {
+		m.ID = "msg-" + uuid.NewString()
+	}
+	now := time.Now().UTC()
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = now
+	}
+	if m.PersistedAt.IsZero() {
+		m.PersistedAt = now
+	}
+	var dedup any
+	if dk := strings.TrimSpace(m.DedupKey); dk != "" {
+		dedup = dk
+	}
+	res, err := s.db.Exec(`INSERT INTO messages
+		(id, card_iccid, reader_id, legacy_line_id, direction, peer, body, status, dedup_key, read, incomplete, created_at, persisted_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(dedup_key) DO NOTHING`,
+		m.ID, m.CardICCID, m.ReaderID, m.LegacyLineID, m.Direction, m.Peer, m.Body, m.Status,
+		dedup, boolInt(m.Read), boolInt(m.Incomplete), m.CreatedAt.UnixMilli(), m.PersistedAt.UnixMilli(),
+	)
+	if err != nil {
+		return V2Message{}, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 && dedup != nil {
+		existing, gErr := scanV2Message(s.db.QueryRow(`SELECT id, card_iccid, reader_id, legacy_line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at, persisted_at FROM messages WHERE dedup_key=?`, dedup))
+		if gErr == nil {
+			return existing, false, nil
+		}
+		return m, false, nil
+	}
+	return m, true, nil
+}
+
+func (s *V2Store) ListMessages(cardICCID string, limit int) ([]V2Message, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var rows *sql.Rows
+	var err error
+	if card := strings.TrimSpace(cardICCID); card != "" {
+		rows, err = s.db.Query(`SELECT id, card_iccid, reader_id, legacy_line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at, persisted_at
+			FROM messages WHERE card_iccid=? ORDER BY created_at DESC, id DESC LIMIT ?`, card, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT id, card_iccid, reader_id, legacy_line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at, persisted_at
+			FROM messages ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]V2Message, 0)
+	for rows.Next() {
+		m, err := scanV2Message(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *V2Store) MarkMessagesRead(cardICCID string) error {
+	if card := strings.TrimSpace(cardICCID); card != "" {
+		_, err := s.db.Exec(`UPDATE messages SET read=1 WHERE card_iccid=? AND read=0`, card)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE messages SET read=1 WHERE read=0`)
+	return err
+}
+
+func (s *V2Store) CountUnreadMessages() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE direction='in' AND read=0`).Scan(&n)
+	return n, err
+}
+
+type V2CallRecord struct {
+	ID           string     `json:"id"`
+	CardICCID    string     `json:"card_iccid"`
+	ReaderID     string     `json:"reader_id,omitempty"`
+	LegacyLineID string     `json:"legacy_line_id,omitempty"`
+	CallID       string     `json:"call_id"`
+	Direction    string     `json:"direction"`
+	Peer         string     `json:"peer"`
+	State        string     `json:"state"`
+	Codec        string     `json:"codec"`
+	Reason       string     `json:"reason"`
+	StartedAt    time.Time  `json:"started_at"`
+	AnsweredAt   *time.Time `json:"answered_at,omitempty"`
+	EndedAt      *time.Time `json:"ended_at,omitempty"`
+	DurationSec  int        `json:"duration_sec"`
+}
+
+func (s *V2Store) UpsertCall(c V2CallRecord) (V2CallRecord, error) {
+	c.CardICCID = strings.TrimSpace(c.CardICCID)
+	if c.CardICCID == "" {
+		return V2CallRecord{}, errors.New("store: card_iccid is required")
+	}
+	if c.ID == "" {
+		c.ID = "call-" + uuid.NewString()[:8]
+	}
+	if c.StartedAt.IsZero() {
+		c.StartedAt = time.Now().UTC()
+	}
+	var ansMs, endMs any
+	if c.AnsweredAt != nil {
+		ansMs = c.AnsweredAt.UnixMilli()
+	}
+	if c.EndedAt != nil {
+		endMs = c.EndedAt.UnixMilli()
+		if c.AnsweredAt != nil && c.DurationSec == 0 {
+			if dur := int(c.EndedAt.Sub(*c.AnsweredAt).Seconds()); dur > 0 {
+				c.DurationSec = dur
+			}
+		}
+	}
+	_, err := s.db.Exec(`INSERT INTO calls
+		(id, card_iccid, reader_id, legacy_line_id, call_id, direction, peer, state, codec, reason, started_at, answered_at, ended_at, duration_sec)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(card_iccid, call_id) DO UPDATE SET
+			reader_id=CASE WHEN excluded.reader_id!='' THEN excluded.reader_id ELSE calls.reader_id END,
+			peer=CASE WHEN excluded.peer!='' THEN excluded.peer ELSE calls.peer END,
+			state=excluded.state,
+			codec=CASE WHEN excluded.codec!='' THEN excluded.codec ELSE calls.codec END,
+			reason=CASE WHEN excluded.reason!='' THEN excluded.reason ELSE calls.reason END,
+			answered_at=COALESCE(calls.answered_at, excluded.answered_at),
+			ended_at=COALESCE(calls.ended_at, excluded.ended_at),
+			duration_sec=CASE
+				WHEN excluded.duration_sec>0 THEN excluded.duration_sec
+				WHEN COALESCE(calls.answered_at, excluded.answered_at) IS NOT NULL
+				 AND COALESCE(calls.ended_at, excluded.ended_at) IS NOT NULL
+				 AND COALESCE(calls.ended_at, excluded.ended_at) > COALESCE(calls.answered_at, excluded.answered_at)
+				THEN CAST((COALESCE(calls.ended_at, excluded.ended_at) - COALESCE(calls.answered_at, excluded.answered_at)) / 1000 AS INTEGER)
+				ELSE calls.duration_sec
+			END`,
+		c.ID, c.CardICCID, c.ReaderID, c.LegacyLineID, c.CallID, c.Direction, c.Peer, c.State, c.Codec, c.Reason,
+		c.StartedAt.UnixMilli(), ansMs, endMs, c.DurationSec,
+	)
+	return c, err
+}
+
+func (s *V2Store) ListCalls(cardICCID string, limit int) ([]V2CallRecord, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var rows *sql.Rows
+	var err error
+	if card := strings.TrimSpace(cardICCID); card != "" {
+		rows, err = s.db.Query(`SELECT id, card_iccid, reader_id, legacy_line_id, call_id, direction, peer, state, codec, reason, started_at, answered_at, ended_at, duration_sec
+			FROM calls WHERE card_iccid=? ORDER BY started_at DESC LIMIT ?`, card, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT id, card_iccid, reader_id, legacy_line_id, call_id, direction, peer, state, codec, reason, started_at, answered_at, ended_at, duration_sec
+			FROM calls ORDER BY started_at DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]V2CallRecord, 0)
+	for rows.Next() {
+		var c V2CallRecord
+		var startMs int64
+		var ansMs, endMs sql.NullInt64
+		if err := rows.Scan(&c.ID, &c.CardICCID, &c.ReaderID, &c.LegacyLineID, &c.CallID, &c.Direction, &c.Peer, &c.State, &c.Codec, &c.Reason, &startMs, &ansMs, &endMs, &c.DurationSec); err != nil {
+			return nil, err
+		}
+		c.StartedAt = time.UnixMilli(startMs).UTC()
+		if ansMs.Valid {
+			t := time.UnixMilli(ansMs.Int64).UTC()
+			c.AnsweredAt = &t
+		}
+		if endMs.Valid {
+			t := time.UnixMilli(endMs.Int64).UTC()
+			c.EndedAt = &t
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *V2Store) ListMigrationConflicts(iccid string) ([]MigrationConflict, error) {
+	var rows *sql.Rows
+	var err error
+	if c := strings.TrimSpace(iccid); c != "" {
+		rows, err = s.db.Query(`SELECT id, iccid, legacy_line_id, conflict_fields, snapshot_json, resolved, created_at FROM migration_conflicts WHERE iccid=? ORDER BY id ASC`, c)
+	} else {
+		rows, err = s.db.Query(`SELECT id, iccid, legacy_line_id, conflict_fields, snapshot_json, resolved, created_at FROM migration_conflicts ORDER BY id ASC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MigrationConflict, 0)
+	for rows.Next() {
+		var mc MigrationConflict
+		var res int
+		var ms int64
+		if err := rows.Scan(&mc.ID, &mc.ICCID, &mc.LegacyLineID, &mc.ConflictFields, &mc.SnapshotJSON, &res, &ms); err != nil {
+			return nil, err
+		}
+		mc.Resolved = res != 0
+		mc.CreatedAt = time.UnixMilli(ms).UTC()
+		out = append(out, mc)
+	}
+	return out, rows.Err()
+}
+
+func (s *V2Store) ResolveMigrationConflict(iccid string, expectedPolicyVersion int64, patch SimCardPolicyPatch) (SimCard, error) {
+	iccid = strings.TrimSpace(iccid)
+	if iccid == "" {
+		return SimCard{}, errors.New("store: card iccid is required")
+	}
+	falseVal := false
+	patch.NeedsReview = &falseVal
+	tx, err := s.db.Begin()
+	if err != nil {
+		return SimCard{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	cur, err := scanSimCard(tx.QueryRow(`SELECT iccid, name, eid, imsi, mcc, mnc, msisdn, smsc, spn, gid1, gid2, pin, imei, user_agent, epdg_override, apn_override, epdg_skip_cert_verify, carrier_overrides_yaml, proxy_mode, proxy_id, auto_start, policy_version, needs_review, fallback_to_reader_ext, archived_unassigned, last_reader_id, last_seen_at, created_at, updated_at FROM sim_cards WHERE iccid=?`, iccid))
+	if err != nil {
+		return SimCard{}, err
+	}
+	if cur.PolicyVersion != expectedPolicyVersion {
+		return cur, fmt.Errorf("%w: expected %d, current %d", ErrVersionConflict, expectedPolicyVersion, cur.PolicyVersion)
+	}
+	nextAutoStart := cur.AutoStart
+	if patch.AutoStart != nil {
+		nextAutoStart = *patch.AutoStart
+	}
+	if nextAutoStart && (cur.ArchivedUnassigned || strings.HasPrefix(iccid, "unassigned:")) {
+		return cur, ErrInvalidTarget
+	}
+	sets := []string{"policy_version=policy_version+1", "needs_review=0", "updated_at=?"}
+	args := []any{time.Now().UTC().UnixMilli()}
+	if patch.Name != nil {
+		sets = append(sets, "name=?")
+		args = append(args, strings.TrimSpace(*patch.Name))
+	}
+	if patch.PIN != nil {
+		sets = append(sets, "pin=?")
+		args = append(args, strings.TrimSpace(*patch.PIN))
+	}
+	if patch.IMEI != nil {
+		sets = append(sets, "imei=?")
+		args = append(args, strings.TrimSpace(*patch.IMEI))
+	}
+	if patch.UserAgent != nil {
+		sets = append(sets, "user_agent=?")
+		args = append(args, strings.TrimSpace(*patch.UserAgent))
+	}
+	if patch.EPDGOverride != nil {
+		sets = append(sets, "epdg_override=?")
+		args = append(args, strings.TrimSpace(*patch.EPDGOverride))
+	}
+	if patch.APNOverride != nil {
+		sets = append(sets, "apn_override=?")
+		args = append(args, strings.TrimSpace(*patch.APNOverride))
+	}
+	if patch.EPDGSkipCertVerify != nil {
+		sets = append(sets, "epdg_skip_cert_verify=?")
+		args = append(args, boolInt(*patch.EPDGSkipCertVerify))
+	}
+	if patch.CarrierOverridesYAML != nil {
+		sets = append(sets, "carrier_overrides_yaml=?")
+		args = append(args, *patch.CarrierOverridesYAML)
+	}
+	if patch.ProxyMode != nil {
+		sets = append(sets, "proxy_mode=?")
+		args = append(args, strings.ToLower(strings.TrimSpace(*patch.ProxyMode)))
+	}
+	if patch.ProxyID != nil {
+		sets = append(sets, "proxy_id=?")
+		args = append(args, strings.TrimSpace(*patch.ProxyID))
+	}
+	if patch.AutoStart != nil {
+		sets = append(sets, "auto_start=?")
+		args = append(args, boolInt(*patch.AutoStart))
+	}
+	if patch.FallbackToReaderExt != nil {
+		sets = append(sets, "fallback_to_reader_ext=?")
+		args = append(args, boolInt(*patch.FallbackToReaderExt))
+	}
+	args = append(args, iccid, expectedPolicyVersion)
+	res, err := tx.Exec(`UPDATE sim_cards SET `+strings.Join(sets, ", ")+` WHERE iccid=? AND policy_version=?`, args...)
+	if err != nil {
+		return cur, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return cur, ErrVersionConflict
+	}
+	if _, err := tx.Exec(`UPDATE migration_conflicts SET resolved=1 WHERE iccid=?`, iccid); err != nil {
+		return cur, err
+	}
+	if err := tx.Commit(); err != nil {
+		return cur, err
+	}
+	return s.GetSimCard(iccid)
+}
+
+// Shared proxy, country_exits, and settings methods (mirrors *Store).
+
+func (s *V2Store) CreateProxy(p Proxy) (Proxy, error) {
+	now := time.Now().UTC()
+	if p.ID == "" {
+		p.ID = "px-" + uuid.NewString()[:8]
+	}
+	if p.Name == "" {
+		p.Name = p.ServerDisplay
+		if p.Name == "" {
+			p.Name = p.ID
+		}
+	}
+	p.Country = strings.ToLower(strings.TrimSpace(p.Country))
+	p.CreatedAt = now
+	p.UpdatedAt = now
+	_, err := s.db.Exec(`INSERT INTO proxies (
+		id, name, protocol, raw_uri, server_display, outbound_json, country,
+		local_port, enabled, last_latency_ms, last_exit_ip, last_error, last_checked_at, created_at, updated_at
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Name, p.Protocol, p.RawURI, p.ServerDisplay, p.OutboundJSON, p.Country,
+		p.LocalPort, boolInt(p.Enabled), 0, "", "", nil, now.UnixMilli(), now.UnixMilli(),
+	)
+	if err != nil {
+		return Proxy{}, err
+	}
+	return p, nil
+}
+
+func (s *V2Store) ListProxies() ([]Proxy, error) {
+	rows, err := s.db.Query(`SELECT ` + proxySelectCols + ` FROM proxies ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Proxy, 0)
+	for rows.Next() {
+		p, err := scanProxy(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *V2Store) GetProxy(id string) (Proxy, error) {
+	row := s.db.QueryRow(`SELECT `+proxySelectCols+` FROM proxies WHERE id=?`, id)
+	p, err := scanProxy(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Proxy{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *V2Store) UpdateProxy(p Proxy) (Proxy, error) {
+	existing, err := s.GetProxy(p.ID)
+	if err != nil {
+		return Proxy{}, err
+	}
+	now := time.Now().UTC()
+	p.Country = strings.ToLower(strings.TrimSpace(p.Country))
+	if p.Name == "" {
+		p.Name = existing.Name
+	}
+	if p.OutboundJSON == "" {
+		p.OutboundJSON = existing.OutboundJSON
+		p.Protocol = existing.Protocol
+		p.RawURI = existing.RawURI
+		p.ServerDisplay = existing.ServerDisplay
+	}
+	p.CreatedAt = existing.CreatedAt
+	p.UpdatedAt = now
+	_, err = s.db.Exec(`UPDATE proxies SET
+		name=?, protocol=?, raw_uri=?, server_display=?, outbound_json=?, country=?,
+		local_port=?, enabled=?, updated_at=? WHERE id=?`,
+		p.Name, p.Protocol, p.RawURI, p.ServerDisplay, p.OutboundJSON, p.Country,
+		p.LocalPort, boolInt(p.Enabled), now.UnixMilli(), p.ID,
+	)
+	if err != nil {
+		return Proxy{}, err
+	}
+	return s.GetProxy(p.ID)
+}
+
+func (s *V2Store) UpdateProxyPort(id string, port int) error {
+	_, err := s.db.Exec(`UPDATE proxies SET local_port=?, updated_at=? WHERE id=?`, port, time.Now().UTC().UnixMilli(), id)
+	return err
+}
+
+func (s *V2Store) UpdateProxyHealth(id string, latencyMs int, exitIP, lastErr string) error {
+	now := time.Now().UTC().UnixMilli()
+	_, err := s.db.Exec(`UPDATE proxies SET last_latency_ms=?, last_exit_ip=?, last_error=?, last_checked_at=?, updated_at=? WHERE id=?`,
+		latencyMs, exitIP, lastErr, now, now, id)
+	return err
+}
+
+func (s *V2Store) DeleteProxy(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Keep proxy_mode='proxy' so pinned cards enter waiting_proxy under Strategy A
+	// instead of silently switching to another country exit or direct egress.
+	if _, err := tx.Exec(`UPDATE sim_cards SET proxy_id='' WHERE proxy_id=? AND proxy_mode='proxy'`, id); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`DELETE FROM proxies WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+func (s *V2Store) ListCountryExits() ([]CountryExit, error) {
+	rows, err := s.db.Query(`SELECT country_code, proxy_id, updated_at FROM country_exits ORDER BY country_code ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CountryExit, 0)
+	for rows.Next() {
+		var ce CountryExit
+		var ms int64
+		if err := rows.Scan(&ce.CountryCode, &ce.ProxyID, &ms); err != nil {
+			return nil, err
+		}
+		ce.UpdatedAt = time.UnixMilli(ms).UTC()
+		out = append(out, ce)
+	}
+	return out, rows.Err()
+}
+
+func (s *V2Store) SetCountryExits(mapping map[string]string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM country_exits`); err != nil {
+		return err
+	}
+	now := time.Now().UTC().UnixMilli()
+	for code, proxyID := range mapping {
+		c := strings.ToLower(strings.TrimSpace(code))
+		p := strings.TrimSpace(proxyID)
+		if c == "" || p == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO country_exits (country_code, proxy_id, updated_at) VALUES (?,?,?)`, c, p, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *V2Store) GetSetting(key string) (string, error) {
+	var val string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return val, err
+}
+
+func (s *V2Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings (key, value, updated_at) VALUES (?,?,?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+		key, value, time.Now().UTC().UnixMilli(),
+	)
+	return err
+}
+
+func (s *V2Store) AllSettings() (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT key, value FROM settings ORDER BY key ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
 }

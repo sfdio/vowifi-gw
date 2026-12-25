@@ -47,25 +47,42 @@ type ProbeResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
+// ProxyStore abstracts the shared proxy and country_exits persistence needed
+// by proxy.Manager so both v1 *store.Store and v2 *store.V2Store work cleanly.
+type ProxyStore interface {
+	ListProxies() ([]store.Proxy, error)
+	GetProxy(id string) (store.Proxy, error)
+	UpdateProxyPort(id string, port int) error
+	UpdateProxyHealth(id string, latencyMs int, exitIP, lastErr string) error
+	ListCountryExits() ([]store.CountryExit, error)
+}
+
+type reloadListener struct {
+	id uint64
+	fn func()
+}
+
 type Manager struct {
-	store     *store.Store
+	store     ProxyStore
 	dataDir   string
 	binPath   string
 	version   string
 	available bool
 	logger    *slog.Logger
 
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	exitCh      chan error
-	running     bool
-	lastError   string
-	lastReload  *time.Time
-	activeCount int
-	closed      bool
+	mu           sync.Mutex
+	cmd          *exec.Cmd
+	exitCh       chan error
+	running      bool
+	lastError    string
+	lastReload   *time.Time
+	activeCount  int
+	closed       bool
+	nextListener uint64
+	listeners    []reloadListener
 }
 
-func NewManager(st *store.Store, dataDir, binOverride string, logger *slog.Logger) *Manager {
+func NewManager(st ProxyStore, dataDir, binOverride string, logger *slog.Logger) *Manager {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -97,6 +114,59 @@ func detectSingBox(binPath string) (string, bool) {
 	}
 	firstLine := strings.TrimSpace(strings.Split(string(out), "\n")[0])
 	return firstLine, true
+}
+
+// AddReloadListener registers a callback invoked (without holding m.mu)
+// whenever Reload completes, config changes are notified, or sing-box exits.
+func (m *Manager) AddReloadListener(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	m.nextListener++
+	id := m.nextListener
+	m.listeners = append(m.listeners, reloadListener{id: id, fn: fn})
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		for i, l := range m.listeners {
+			if l.id == id {
+				m.listeners = append(m.listeners[:i], m.listeners[i+1:]...)
+				break
+			}
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) notifyReloadListeners() {
+	m.mu.Lock()
+	if m.closed || len(m.listeners) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	callbacks := make([]func(), len(m.listeners))
+	for i, l := range m.listeners {
+		callbacks[i] = l.fn
+	}
+	m.mu.Unlock()
+	for _, fn := range callbacks {
+		fn()
+	}
+}
+
+// NotifyConfigChanged informs registered listeners (e.g. ReaderManager) that
+// proxy nodes or country_exits mappings changed in storage.
+func (m *Manager) NotifyConfigChanged() {
+	m.notifyReloadListeners()
+}
+
+// SetRunningStateForTest sets the simulated sing-box running state for unit tests.
+func (m *Manager) SetRunningStateForTest(running bool) {
+	m.mu.Lock()
+	m.running = running
+	m.mu.Unlock()
+	m.notifyReloadListeners()
 }
 
 func (m *Manager) Status() Status {
@@ -224,6 +294,7 @@ func (m *Manager) Reload() error {
 		m.lastReload = &now
 		m.mu.Unlock()
 		stopDetachedProcess(oldCmd, oldExit)
+		m.notifyReloadListeners()
 		return nil
 	}
 	if !m.available {
@@ -290,6 +361,7 @@ func (m *Manager) Reload() error {
 		if waitErr != nil {
 			reportErr = errors.New(msg)
 		}
+		var notifyExit bool
 		m.mu.Lock()
 		if m.cmd == c {
 			m.cmd = nil
@@ -299,10 +371,14 @@ func (m *Manager) Reload() error {
 				m.lastError = msg
 				m.logger.Warn("sing-box exited", "error", msg)
 			}
+			notifyExit = !m.closed
 		}
 		m.mu.Unlock()
 		ch <- reportErr
 		close(ch)
+		if notifyExit {
+			m.notifyReloadListeners()
+		}
 	}(cmd, &stderrBuf, exitCh)
 
 	// Wait briefly for the first loopback SOCKS5 port to open or fail fast.
@@ -330,6 +406,7 @@ func (m *Manager) Reload() error {
 			conn, dErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", firstPort), 100*time.Millisecond)
 			if dErr == nil {
 				_ = conn.Close()
+				m.notifyReloadListeners()
 				return nil
 			}
 			timer := time.NewTimer(50 * time.Millisecond)

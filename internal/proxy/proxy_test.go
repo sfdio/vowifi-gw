@@ -202,3 +202,39 @@ func TestResolveForCardStrategyA(t *testing.T) {
 		t.Fatalf("expected explicit mapping ok when running, got addr=%q name=%q mode=%q err=%v", addr, name, mode, err)
 	}
 }
+
+func TestV2StoreProxyManagerAndReloadListenersOutsideMutex(t *testing.T) {
+	v2, err := store.OpenV2(filepath.Join(t.TempDir(), "v2p.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+	m := NewManager(v2, t.TempDir(), "nonexistent-sing-box", nil)
+	calls := 0
+	unsub := m.AddReloadListener(func() {
+		// Calling Status() inside listener proves m.mu is NOT held during callback.
+		_ = m.Status()
+		calls++
+	})
+	px, err := v2.CreateProxy(store.Proxy{Name: "US", Protocol: "socks", OutboundJSON: `{"type":"direct"}`, Country: "us", LocalPort: 24020, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.SetCountryExits(map[string]string{"us": px.ID}); err != nil {
+		t.Fatal(err)
+	}
+	m.SetRunningStateForTest(true)
+	addr, name, mode, _, err := m.ResolveForCard(store.SimCard{MCC: "310", ProxyMode: "auto"})
+	if err != nil || addr != "127.0.0.1:24020" || name != "US" || mode != "country:us" {
+		t.Fatalf("expected v2 proxy resolve ok, got addr=%q name=%q mode=%q err=%v", addr, name, mode, err)
+	}
+	m.NotifyConfigChanged()
+	if calls != 2 {
+		t.Fatalf("expected 2 listener invocations, got %d", calls)
+	}
+	unsub()
+	m.NotifyConfigChanged()
+	if calls != 2 {
+		t.Fatalf("expected listener unsubscribed, got %d", calls)
+	}
+}

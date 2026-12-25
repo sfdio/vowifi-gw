@@ -1,0 +1,172 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestV2StoreOperationalCRUD(t *testing.T) {
+	ctx := context.Background()
+	v2, err := OpenV2(filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+
+	// 1. Reader serial -> USB in-place upgrade preserves ID, IMEI, display name, and reader SIP extension.
+	r1, err := v2.UpsertObservedReader(Reader{
+		SerialNo:    "SN1",
+		SlotNo:      0,
+		ReaderName:  "AK9563 00 00",
+		DisplayName: "Desk Slot",
+		DefaultIMEI: "354912000000008",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext, err := v2.EnsureReaderDefaultSIPExtension(r1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extAgain, err := v2.EnsureReaderDefaultSIPExtension(r1.ID)
+	if err != nil || extAgain.ID != ext.ID {
+		t.Fatalf("expected idempotent reader ext, got %+v vs %+v err=%v", ext, extAgain, err)
+	}
+	r2, err := v2.UpsertObservedReader(Reader{
+		USBPath:    "1-9",
+		SerialNo:   "SN1",
+		SlotNo:     0,
+		ReaderName: "AK9563 01 00",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.ID != r1.ID || r2.ReaderKey != "usb:1-9#0" || r2.DefaultIMEI != r1.DefaultIMEI || r2.DisplayName != "Desk Slot" {
+		t.Fatalf("expected in-place reader upgrade preserving config, got %+v (old %+v)", r2, r1)
+	}
+	if gotExt, err := v2.GetReaderDefaultSIPExtension(r2.ID); err != nil || gotExt.ID != ext.ID {
+		t.Fatalf("reader SIP extension lost on upgrade: %+v err=%v", gotExt, err)
+	}
+
+	// 2. eUICC + ReplaceESIMProfiles cache.
+	if _, err := v2.UpsertEUICC(EUICC{EID: "89049032000000000000000000000001", LastReaderID: r2.ID, FreeNVMem: 512000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.ReplaceESIMProfiles("89049032000000000000000000000001", []ESIMProfile{
+		{ICCID: "89000000000000000001", State: "enabled", Nickname: "US"},
+		{ICCID: "89000000000000000002", State: "disabled", Nickname: "UK"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	profs, err := v2.ListESIMProfiles("89049032000000000000000000000001")
+	if err != nil || len(profs) != 2 {
+		t.Fatalf("expected 2 profiles, got %+v err=%v", profs, err)
+	}
+	if err := v2.ReplaceESIMProfiles("89049032000000000000000000000001", nil); err != nil {
+		t.Fatal(err)
+	}
+	if profs, err := v2.ListESIMProfiles("89049032000000000000000000000001"); err != nil || len(profs) != 0 {
+		t.Fatalf("expected 0 profiles after replace, got %+v err=%v", profs, err)
+	}
+
+	// 3. Messages + Calls + unread + dedup.
+	cardA := "89000000000000000001"
+	_, _ = v2.UpsertSimCard(SimCard{ICCID: cardA, Name: "CardA"})
+	m1, ins, err := v2.SaveMessage(V2Message{CardICCID: cardA, ReaderID: r2.ID, Direction: "in", Peer: "100", Body: "hi", Status: "received", DedupKey: "dk1"})
+	if err != nil || !ins || m1.PersistedAt.IsZero() {
+		t.Fatalf("SaveMessage failed: %+v ins=%v err=%v", m1, ins, err)
+	}
+	if _, ins2, err := v2.SaveMessage(V2Message{CardICCID: cardA, Direction: "in", Peer: "100", Body: "hi", Status: "received", DedupKey: "dk1"}); err != nil || ins2 {
+		t.Fatalf("expected dedup skip, ins=%v err=%v", ins2, err)
+	}
+	if cnt, err := v2.CountUnreadMessages(); err != nil || cnt != 1 {
+		t.Fatalf("expected 1 unread, got %d err=%v", cnt, err)
+	}
+	if err := v2.MarkMessagesRead(cardA); err != nil {
+		t.Fatal(err)
+	}
+	if cnt, _ := v2.CountUnreadMessages(); cnt != 0 {
+		t.Fatalf("expected 0 unread after mark read, got %d", cnt)
+	}
+	t0 := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(2 * time.Second)
+	t2 := t1.Add(15 * time.Second)
+	if _, err := v2.UpsertCall(V2CallRecord{CardICCID: cardA, ReaderID: r2.ID, CallID: "c1", Direction: "out", Peer: "+1800", State: "active", StartedAt: t0, AnsweredAt: &t1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.UpsertCall(V2CallRecord{CardICCID: cardA, ReaderID: r2.ID, CallID: "c1", Direction: "out", Peer: "+1800", State: "ended", StartedAt: t2, EndedAt: &t2}); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := v2.ListCalls(cardA, 10)
+	if err != nil || len(calls) != 1 || calls[0].DurationSec != 15 {
+		t.Fatalf("expected duration 15s, got %+v err=%v", calls, err)
+	}
+
+	// 4. SweepAllSMSParts skips unassigned:* quarantined buckets.
+	when := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := v2.SaveSMSPart(ctx, SMSPart{CardICCID: cardA, MessageID: "p1", Sender: "123", RefBits: 8, Ref: 1, Total: 2, Seq: 1, Content: "A"}, when, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.db.Exec(`INSERT INTO sms_parts (card_iccid, sim, message_id, sender, ref, total, seq, content, received_at) VALUES ('unassigned:L1','L1','q1','123',1,2,1,'Q',?)`, when.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := v2.SweepAllSMSParts(ctx, when.Add(time.Hour), time.Minute)
+	if err != nil || len(msgs) != 1 || msgs[0].LineID != cardA {
+		t.Fatalf("expected only active card swept, got %+v err=%v", msgs, err)
+	}
+
+	// 5. Card SIP extension priority ordering + conflict resolution.
+	cExt2, err := v2.CreateSIPExtension(SIPExtension{Username: "2002", Password: "p2", BindType: "card", CardICCID: cardA, Priority: 20, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cExt1, err := v2.CreateSIPExtension(SIPExtension{Username: "2001", Password: "p1", BindType: "card", CardICCID: cardA, Priority: 10, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordered, err := v2.ListSIPExtensionsForCard(cardA)
+	if err != nil || len(ordered) != 2 || ordered[0].ID != cExt1.ID || ordered[1].ID != cExt2.ID {
+		t.Fatalf("expected priority ASC order, got %+v err=%v", ordered, err)
+	}
+
+	// 6. Proxy DeleteProxy keeps proxy_mode='proxy' and clears proxy_id (Strategy A safe).
+	px, err := v2.CreateProxy(Proxy{Name: "US", Protocol: "socks", OutboundJSON: `{"type":"direct"}`, Country: "us", LocalPort: 24001, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := "proxy"
+	pid := px.ID
+	if _, err := v2.UpdateSimCardPolicy(cardA, 1, SimCardPolicyPatch{ProxyMode: &pm, ProxyID: &pid}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.DeleteProxy(px.ID); err != nil {
+		t.Fatal(err)
+	}
+	cardAfter, err := v2.GetSimCard(cardA)
+	if err != nil || cardAfter.ProxyMode != "proxy" || cardAfter.ProxyID != "" {
+		t.Fatalf("expected proxy_mode='proxy' and empty proxy_id after DeleteProxy, got %+v err=%v", cardAfter, err)
+	}
+	if _, err := v2.GetProxy(px.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// 7. ResolveMigrationConflict clears needs_review and marks conflicts resolved.
+	if _, err := v2.db.Exec(`UPDATE sim_cards SET needs_review=1, auto_start=0 WHERE iccid=?`, cardA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.db.Exec(`INSERT INTO migration_conflicts (iccid, legacy_line_id, conflict_fields, snapshot_json, created_at) VALUES (?,?,?,?,?)`, cardA, "L1", `["pin"]`, `{}`, when.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	resolved, err := v2.ResolveMigrationConflict(cardA, cardAfter.PolicyVersion, SimCardPolicyPatch{AutoStart: &yes})
+	if err != nil || resolved.NeedsReview || !resolved.AutoStart {
+		t.Fatalf("ResolveMigrationConflict failed: %+v err=%v", resolved, err)
+	}
+	confs, err := v2.ListMigrationConflicts(cardA)
+	if err != nil || len(confs) != 1 || !confs[0].Resolved {
+		t.Fatalf("expected conflict marked resolved, got %+v err=%v", confs, err)
+	}
+}
