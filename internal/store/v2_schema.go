@@ -1082,6 +1082,12 @@ func (s *V2Store) DeleteOfflineCard(iccid string, purgeHistory bool) error {
 // in-place when serial+slot matches and usb_path was previously empty, keeping
 // reader ID, default IMEI, display name, default UA, and bound SIP extensions.
 func (s *V2Store) UpsertObservedReader(r Reader) (Reader, error) {
+	return s.UpsertReaderObservation(r, false)
+}
+
+// UpsertReaderObservation keeps the old serial ID and extension offline
+// after a proven collision. A fresh USB path gets its own identity.
+func (s *V2Store) UpsertReaderObservation(r Reader, shared bool) (Reader, error) {
 	r.USBPath = strings.TrimSpace(r.USBPath)
 	r.SerialNo = strings.TrimSpace(r.SerialNo)
 	if r.SlotNo < 0 {
@@ -1110,9 +1116,30 @@ func (s *V2Store) UpsertObservedReader(r Reader) (Reader, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if r.SerialNo != "" {
+		// Preserve evidence on an existing weak row. Also quarantine ambiguous
+		// legacy matches when opening databases that predate this check.
+		if shared {
+			if _, err := tx.Exec(`UPDATE readers SET identity_ambiguous=1,updated_at=?
+				WHERE usb_path='' AND serial_no=? COLLATE NOCASE AND slot_no=? AND identity_ambiguous=0`,
+				now.UnixMilli(), r.SerialNo, r.SlotNo); err != nil {
+				return Reader{}, err
+			}
+		} else {
+			if err := tx.QueryRow(`SELECT
+				COALESCE(MAX(CASE WHEN usb_path='' THEN identity_ambiguous ELSE 0 END),0)=1
+				OR COUNT(DISTINCT NULLIF(lower(usb_path),''))>1
+				FROM readers WHERE serial_no=? COLLATE NOCASE AND slot_no=?`, r.SerialNo, r.SlotNo).Scan(&shared); err != nil {
+				return Reader{}, err
+			}
+		}
+		if shared && r.USBPath == "" {
+			return Reader{}, ErrAmbiguousReader
+		}
+	}
 	var existingID string
 	err = tx.QueryRow(`SELECT id FROM readers WHERE reader_key=?`, r.ReaderKey).Scan(&existingID)
-	if errors.Is(err, sql.ErrNoRows) && r.USBPath != "" && r.SerialNo != "" && !r.IdentityAmbiguous {
+	if errors.Is(err, sql.ErrNoRows) && r.USBPath != "" && r.SerialNo != "" && !r.IdentityAmbiguous && !shared {
 		serialKey := fmt.Sprintf("serial:%s#%d", r.SerialNo, r.SlotNo)
 		var upgradeID string
 		uErr := tx.QueryRow(`SELECT id FROM readers WHERE reader_key=? AND usb_path=''`, serialKey).Scan(&upgradeID)

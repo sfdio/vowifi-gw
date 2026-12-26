@@ -1341,6 +1341,14 @@ func probeCardIdentity(card Card, pin string, info *ReaderInfo, readICCIDFirst b
 	// Check CHV1 status without burning a retry.
 	_, sw1, sw2, err := TransmitNormalized(card, []byte{0x00, 0x20, 0x00, 0x01, 0x00})
 	if err == nil {
+		// An explicit blocked CHV1 is not an unknown or disabled PIN.
+		// Do not permit an engine launch with stale cached subscriber data.
+		if sw1 == 0x69 && sw2 == 0x83 {
+			enabled, tries := true, 0
+			info.PINEnabled, info.PINTries = &enabled, &tries
+			info.Error = "pcsc: PIN verification blocked"
+			return errors.New(info.Error)
+		}
 		if sw1 == 0x63 && (sw2&0xF0) == 0xC0 {
 			enabled := true
 			tries := int(sw2 & 0x0F)

@@ -254,6 +254,7 @@ type ReaderManager struct {
 	sessions        map[string]*CallSessionHandle
 	subs            map[chan ReaderEvent]struct{}
 	genSeq          atomic.Int64
+	proxyRevision   atomic.Uint64 // independent of the card policy version
 	closed          bool
 	stopSweep       chan struct{}
 	closeCh         chan struct{}
@@ -872,16 +873,7 @@ func (m *ReaderManager) upsertSlotForRaw(raw pcsc.RawReader) (*readerSlot, bool,
 	if m.isClosed() {
 		return nil, false, context.Canceled
 	}
-	upsert := m.store.UpsertObservedReader
-	if raw.SharedSlotSerial {
-		if strings.TrimSpace(raw.USBPath) == "" {
-			return nil, false, pcsc.ErrAmbiguousReader
-		}
-		// Keep the old serial-only ID, settings and extension offline until
-		// the mapping is confirmed. Do not let enumeration order pick a winner.
-		upsert = m.store.UpsertReader
-	}
-	dbReader, err := upsert(store.Reader{
+	dbReader, err := m.store.UpsertReaderObservation(store.Reader{
 		ReaderKey:         raw.ReaderKey,
 		USBPath:           strings.TrimSpace(raw.USBPath),
 		SerialNo:          strings.TrimSpace(raw.SerialNo),
@@ -889,7 +881,10 @@ func (m *ReaderManager) upsertSlotForRaw(raw pcsc.RawReader) (*readerSlot, bool,
 		ReaderName:        strings.TrimSpace(raw.Name),
 		IdentityAmbiguous: raw.IdentityAmbiguous,
 		LastSeenAt:        &now,
-	})
+	}, raw.SharedSlotSerial)
+	if errors.Is(err, store.ErrAmbiguousReader) {
+		return nil, false, pcsc.ErrAmbiguousReader
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -1346,6 +1341,9 @@ func (m *ReaderManager) finishStopWithHeldBarrier(ctx context.Context, s *reader
 }
 
 func (m *ReaderManager) Rescan(ctx context.Context, readerID string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	s, err := m.getSlot(readerID)
 	if err != nil {
 		return err
@@ -1377,6 +1375,10 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 		return err
 	}
 	s.stateMu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.stateMu.Unlock()
+		return err
+	}
 	if expectedOpGen != 0 && (s.opGen != expectedOpGen || !s.present) {
 		s.stateMu.Unlock()
 		return nil
@@ -1665,11 +1667,16 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 		if err := opCtx.Err(); err != nil {
 			return err
 		}
+		rev := m.proxyRevision.Load()
 		_, proxyName, resolvedMode, reason, pErr := m.proxies.ResolveForCard(card)
 		s.stateMu.Lock()
 		if s.opGen != opGen || !s.present || s.verifiedICCID != card.ICCID || s.isManualHoldForLocked(card.ICCID) || opCtx.Err() != nil {
 			s.stateMu.Unlock()
 			return context.Canceled
+		}
+		if m.proxyRevision.Load() != rev {
+			s.stateMu.Unlock()
+			continue
 		}
 		if s.verifiedPolicyVersion > card.PolicyVersion {
 			s.stateMu.Unlock()
@@ -1798,6 +1805,7 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 		if err := opCtx.Err(); err != nil {
 			return err
 		}
+		rev := m.proxyRevision.Load()
 		proxyAddr, proxyName, resolvedMode, reason, pErr = m.proxies.ResolveForCard(card)
 		if !m.isCardOwner(s.id, card.ICCID) {
 			s.setStateIfOpGen(opGen, StateDuplicateICCIDConflict, ErrDuplicateICCID.Error())
@@ -1807,6 +1815,10 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 		if s.opGen != opGen || !s.present || s.verifiedICCID != card.ICCID || s.isManualHoldForLocked(card.ICCID) || opCtx.Err() != nil {
 			s.stateMu.Unlock()
 			return context.Canceled
+		}
+		if m.proxyRevision.Load() != rev {
+			s.stateMu.Unlock()
+			continue
 		}
 		if s.verifiedPolicyVersion > card.PolicyVersion {
 			s.stateMu.Unlock()
@@ -2447,6 +2459,8 @@ func (m *ReaderManager) UpdateCardPolicy(ctx context.Context, iccid string, expe
 // any runtime) to wake newly resolvable cards and transition active cards whose
 // egress disappeared or changed under Strategy A.
 func (m *ReaderManager) OnProxyConfigChanged(ctx context.Context) []string {
+	// Invalidate lookups in StateProbing too, even if there is no runtime.
+	m.proxyRevision.Add(1)
 	if m.proxies == nil {
 		return nil
 	}
