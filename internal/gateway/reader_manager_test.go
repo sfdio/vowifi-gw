@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1974,4 +1975,220 @@ func TestStage2DProfileListValidationAndCommitRollback(t *testing.T) {
 			t.Fatalf("expected online card recovered after commit rollback, snap=%+v", s)
 		}
 	})
+}
+
+func TestStage2EPendingPolicyAndProxyReconnectRecoverOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		trigger  string
+		override string
+	}{
+		{"policy_recovers_once", "policy", ""},
+		{"proxy_recovers_once", "proxy", ""},
+		{"policy_card_removed_suppressed", "policy", "remove"},
+		{"proxy_autostart_false_suppressed", "proxy", "autostart_false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var starts, stops atomic.Int32
+			exit := make(chan struct{})
+			var once sync.Once
+			release := func() { once.Do(func() { close(exit) }) }
+			defer release()
+			px := &rmFakeProxy{}
+			v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				Proxies: px,
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					e := &rmFakeEngine{host: h}
+					e.startHook = func(string) error { starts.Add(1); return nil }
+					e.stopHook = func() error {
+						if stops.Add(1) == 1 {
+							return errors.New("teardown pending")
+						}
+						return nil
+					}
+					return &stage2dWaitEngine{rmFakeEngine: e, done: exit}
+				},
+			})
+			ctx := context.Background()
+			card, err := v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct", AutoStart: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+			b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+			if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			rid := readerIDByKey(t, rm, "usb:1-9#0")
+
+			if tc.trigger == "policy" {
+				ua := "NextClient/1"
+				card, err = rm.UpdateCardPolicy(ctx, rmCardA, card.PolicyVersion, store.SimCardPolicyPatch{UserAgent: &ua})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				px.mu.Lock()
+				px.resolve = func(store.SimCard) (string, string, string, string, error) {
+					return "127.0.0.1:10999", "test", "proxy", "", nil
+				}
+				px.mu.Unlock()
+				if len(rm.OnProxyConfigChanged(ctx)) != 1 {
+					t.Fatal("expected one slot touched by proxy change")
+				}
+			}
+			if s, _ := rm.Snapshot(rid); s.State != StateTeardownPending || starts.Load() != 1 || stops.Load() != 1 {
+				t.Fatalf("expected teardown_pending with 1 start/stop, snap=%+v starts=%d stops=%d", s, starts.Load(), stops.Load())
+			}
+
+			switch tc.override {
+			case "remove":
+				empty := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: false, EventCounter: 2}
+				b.set([]pcsc.RawReader{empty}, map[string]*rmSimCard{})
+				if err := rm.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardRemoved, Reader: empty}); err != nil {
+					t.Fatal(err)
+				}
+			case "autostart_false":
+				no := false
+				if _, err := rm.UpdateCardPolicy(ctx, rmCardA, card.PolicyVersion, store.SimCardPolicyPatch{AutoStart: &no}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release()
+			if tc.override == "remove" {
+				if !stage2dWait(t, func() bool {
+					slot, _ := rm.getSlot(rid)
+					slot.stateMu.Lock()
+					defer slot.stateMu.Unlock()
+					return slot.hwDone == nil
+				}) {
+					t.Fatal("hwDone remained busy")
+				}
+				if s, _ := rm.Snapshot(rid); starts.Load() != 1 || s.Registered || s.State != StateEmpty {
+					t.Fatalf("removed card restarted after pending teardown: starts=%d snap=%+v", starts.Load(), s)
+				}
+				return
+			}
+			if tc.override == "autostart_false" {
+				if !stage2dWait(t, func() bool {
+					s, _ := rm.Snapshot(rid)
+					return s.ICCID == rmCardA && s.State == StateStandby && s.Lease == LeaseNone
+				}) {
+					s, _ := rm.Snapshot(rid)
+					t.Fatalf("expected standby honoring auto_start=false, starts=%d snap=%+v", starts.Load(), s)
+				}
+				if starts.Load() != 1 {
+					t.Fatalf("expected no restart with auto_start=false, starts=%d", starts.Load())
+				}
+				return
+			}
+			if !stage2dWait(t, func() bool {
+				s, _ := rm.Snapshot(rid)
+				return s.Registered && s.ICCID == rmCardA && starts.Load() == 2 && stops.Load() == 1
+			}) {
+				s, _ := rm.Snapshot(rid)
+				t.Fatalf("expected reconnect recovered once, starts=%d stops=%d snap=%+v", starts.Load(), stops.Load(), s)
+			}
+		})
+	}
+}
+
+func TestStage2ELateOverviewDoesNotOverwriteCacheOrRestartNewCard(t *testing.T) {
+	for _, mode := range []string{"overlap", "swap"} {
+		t.Run(mode, func(t *testing.T) {
+			reached, resume := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			release := func() { once.Do(func() { close(resume) }) }
+			defer release()
+			var paused atomic.Bool
+			nowFn := func() time.Time {
+				if !paused.Load() {
+					var pcs [12]uintptr
+					n := runtime.Callers(2, pcs[:])
+					frames := runtime.CallersFrames(pcs[:n])
+					for {
+						frame, more := frames.Next()
+						if strings.HasSuffix(frame.Function, ".persistEUICCOverview") && paused.CompareAndSwap(false, true) {
+							close(reached)
+							select {
+							case <-resume:
+							case <-time.After(5 * time.Second):
+							}
+							break
+						}
+						if !more {
+							break
+						}
+					}
+				}
+				return time.Now().UTC()
+			}
+			const eid = "89049032000000000000000000000001"
+			var reads, starts, stops atomic.Int32
+			fakeESIM := &rmFakeESIM{overview: func(context.Context, pcsc.Selector, string) (esim.Overview, error) {
+				nick := "old"
+				if reads.Add(1) > 1 {
+					nick = "new"
+				}
+				return esim.Overview{
+					Chip:                esim.ChipInfo{EID: eid},
+					ProfileListOK:       true,
+					EnabledProfileCount: 1,
+					Profiles:            []esim.Profile{{ICCID: rmCardA, Nickname: nick, State: "enabled"}},
+				}, nil
+			}}
+			v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				ESIM: fakeESIM,
+				Now:  nowFn,
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					e := &rmFakeEngine{host: h}
+					e.startHook = func(string) error { starts.Add(1); return nil }
+					e.stopHook = func() error { stops.Add(1); return nil }
+					return e
+				},
+			})
+			ctx := context.Background()
+			_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardB, MCC: "310", ProxyMode: "direct", AutoStart: true})
+			r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+			b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+			if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			rid := readerIDByKey(t, rm, "usb:1-9#0")
+			done := make(chan error, 1)
+			go func() {
+				_, err := rm.ESIMOverview(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA, ExpectedEID: eid}, "")
+				done <- err
+			}()
+			select {
+			case <-reached:
+			case <-time.After(3 * time.Second):
+				t.Fatal("persistEUICCOverview checkpoint not reached")
+			}
+			if mode == "overlap" {
+				if _, err := rm.ESIMOverview(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA, ExpectedEID: eid}, ""); err != nil {
+					t.Fatalf("second overview failed: %v", err)
+				}
+				release()
+				_ = <-done
+				profs, err := v2.ListESIMProfiles(eid)
+				if err != nil || len(profs) != 1 || profs[0].Nickname != "new" {
+					t.Fatalf("stale overview overwrote newer cache: profs=%+v err=%v", profs, err)
+				}
+				return
+			}
+			r2 := r1
+			r2.EventCounter = 3
+			b.set([]pcsc.RawReader{r2}, map[string]*rmSimCard{r2.Name: {iccidHex: rmCardB, imsi: "310280123456789"}})
+			if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			release()
+			_ = <-done
+			sn, _ := rm.Snapshot(rid)
+			if sn.ICCID != rmCardB || !sn.Registered || starts.Load() != 1 || stops.Load() != 0 {
+				t.Fatalf("delayed A recovery disrupted new card B: snap=%+v starts=%d stops=%d", sn, starts.Load(), stops.Load())
+			}
+		})
+	}
 }

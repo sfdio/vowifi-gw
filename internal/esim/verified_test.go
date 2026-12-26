@@ -439,3 +439,115 @@ esac
 		t.Fatalf("expected ErrEIDMismatch before chip/delete calls, res=%+v err=%v log=%s", res, err, string(raw))
 	}
 }
+
+type stage2eChipBackend struct {
+	dir string
+}
+
+func (b *stage2eChipBackend) Available() bool { return true }
+func (b *stage2eChipBackend) Open(context.Context, string) (pcsc.Card, error) {
+	return nil, errors.New("no APDU in fixture")
+}
+func (b *stage2eChipBackend) ListReaders(context.Context) ([]pcsc.RawReader, error) {
+	r := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 0x01}}
+	if _, err := os.Stat(filepath.Join(b.dir, "swapped")); err == nil {
+		r.EventCounter = 3
+	}
+	return []pcsc.RawReader{r}, nil
+}
+
+type stage2eProxyResolver struct {
+	dir  string
+	mode string
+}
+
+func (p *stage2eProxyResolver) SOCKS5URLByID(string) (string, string, error) {
+	if p.mode == "proxy_swap" {
+		if err := os.WriteFile(filepath.Join(p.dir, "swapped"), nil, 0o600); err != nil {
+			return "", "", err
+		}
+	}
+	if p.mode == "empty" {
+		return "", "", nil
+	}
+	return "socks5h://127.0.0.1:19000", "mock", nil
+}
+
+func stage2eRunChip(t *testing.T, mode string) {
+	t.Helper()
+	const (
+		eidA = "89049032000000000000000000000001"
+		aid  = "A0000005591010FFFFFFFF8900001000"
+	)
+	dir := t.TempDir()
+	t.Setenv("STAGE2E_DIR", dir)
+	t.Setenv("STAGE2E_MODE", mode)
+	bin := filepath.Join(dir, "lpac")
+	script := `#!/bin/sh
+cd "$STAGE2E_DIR" || exit 1
+chip=A
+if test -f swapped; then chip=B; fi
+echo "$chip $1 $2 $3 proxy=$https_proxy" >> trace.log
+case "$1 $2" in
+  "version ") data='"2.3.0"' ;;
+  "driver apdu")
+    if test "$STAGE2E_MODE" = "driver_swap" && test -f second; then touch swapped; fi
+    data='[{"name":"AK 00 00","env":"0"}]' ;;
+  "chip info")
+    if test -f first; then touch second; else touch first; fi
+    if test "$chip" = A; then data='{"eidValue":"89049032000000000000000000000001"}'; else data='{"eidValue":"89049032000000000000000000000002"}'; fi ;;
+  "profile list")
+    if test "$chip" = A; then data='[{"iccid":"89012804332291776581","isdpAid":"A0000005591010FFFFFFFF8900001000","profileState":"disabled"}]'; else data='[{"iccid":"89012804332291776582","isdpAid":"A0000005591010FFFFFFFF8900001000","profileState":"disabled"}]'; fi ;;
+  *) data='[]' ;;
+esac
+printf '{"type":"lpa","payload":{"code":0,"data":%s}}\n' "$data"
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var resolver ProxyResolver = &stage2eProxyResolver{dir: dir, mode: mode}
+	if mode == "nil" {
+		resolver = nil
+	}
+	m := NewManager(pcsc.NewWithBackend(&stage2eChipBackend{dir: dir}), resolver, nil, bin, nil)
+	vt := VerifiedTarget{Selector: pcsc.Selector{USBPath: "1-9"}, ExpectedEID: eidA, ExpectedProfileID: aid}
+	var res ActionResult
+	var err error
+	if mode == "proxy_swap" || mode == "nil" || mode == "empty" || mode == "resolved" || mode == "direct" {
+		id := "chosen"
+		if mode == "direct" {
+			id = "direct"
+		}
+		vt.ExpectedProfileID = ""
+		res, err = m.VerifiedDownload(context.Background(), vt, DownloadRequest{ProxyID: id, SMDP: "smdp.example.test"})
+	} else {
+		res, err = m.VerifiedDeleteProfile(context.Background(), vt, aid, "", false)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, "trace.log"))
+	log := string(raw)
+	writesA := strings.Count(log, "A profile delete") + strings.Count(log, "A profile download")
+	writesB := strings.Count(log, "B profile delete") + strings.Count(log, "B profile download")
+	viaProxy := strings.Contains(log, "download -s proxy=socks5h://127.0.0.1:19000")
+	switch mode {
+	case "stable", "resolved", "direct":
+		if err != nil || !res.OK || writesA != 1 || writesB != 0 || viaProxy != (mode == "resolved") {
+			t.Fatalf("mode=%s valid write failed: res=%+v err=%v log=%s", mode, res, err, log)
+		}
+	default:
+		if err == nil || res.OK || writesA+writesB > 0 {
+			t.Fatalf("mode=%s expected refused with zero writes: res=%+v err=%v log=%s", mode, res, err, log)
+		}
+	}
+}
+
+func TestStage2ELastDriverAndProxyLookupSwapBlocked(t *testing.T) {
+	for _, mode := range []string{"stable", "driver_swap", "proxy_swap"} {
+		t.Run(mode, func(t *testing.T) { stage2eRunChip(t, mode) })
+	}
+}
+
+func TestStage2EExplicitProxyMissingOrEmptyRefused(t *testing.T) {
+	for _, mode := range []string{"nil", "empty", "resolved", "direct"} {
+		t.Run(mode, func(t *testing.T) { stage2eRunChip(t, mode) })
+	}
+}

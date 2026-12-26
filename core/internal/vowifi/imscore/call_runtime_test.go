@@ -2254,3 +2254,100 @@ func TestStage2DRefreshACKSDPCrossDialogAndStaleGen(t *testing.T) {
 		})
 	}
 }
+
+func TestStage2ERearmedUpdateStillACKsRefreshReinvite(t *testing.T) {
+	for _, status := range []int{200, 488} {
+		name := "status_200"
+		if status == 488 {
+			name = "status_488"
+		}
+		t.Run(name, func(t *testing.T) {
+			c, wt := stage2dNewCallRuntime(t)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.refreshSession("call-a@test", 8, 0)
+			}()
+			var send sipWriteTask
+			select {
+			case send = <-wt:
+			case <-done:
+				t.Fatal("expected refresh re-INVITE")
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for re-INVITE")
+			}
+			msg, err := sip.ParseMessage(send.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inv := msg.(*sip.Request)
+			send.done <- nil
+
+			upd := sip.NewRequest(sip.UPDATE, sip.Uri{User: "100", Host: "ims.example.test"})
+			for _, h := range [][2]string{
+				{"Call-ID", "call-a@test"},
+				{"CSeq", "30 UPDATE"},
+				{"From", "<sip:peer@ims.example.test>;tag=remote"},
+				{"To", "<sip:100@ims.example.test>;tag=local"},
+				{"Supported", "timer"},
+				{"Session-Expires", "1800;refresher=uac"},
+			} {
+				upd.AppendHeader(sip.NewHeader(h[0], h[1]))
+			}
+			updStatus := 0
+			c.handleRequest(upd, func(r *sip.Response) error { updStatus = r.StatusCode; return nil })
+			if updStatus != 200 {
+				t.Fatalf("expected UPDATE 200, got %d", updStatus)
+			}
+			c.mu.Lock()
+			genAfterUpdate := c.session.gen
+			c.mu.Unlock()
+			if genAfterUpdate == 8 {
+				t.Fatal("expected timer gen incremented by UPDATE")
+			}
+
+			resp := sip.NewResponseFromRequest(inv, status, "Final", nil)
+			if status == 200 {
+				resp.SetBody(pcmaSDP("192.0.2.99", 49000, ""))
+			}
+			c.service.transportRuntime.publishResponse(resp)
+
+			ackCount := 0
+		drain:
+			for {
+				select {
+				case task := <-wt:
+					parsed, pErr := sip.ParseMessage(task.payload)
+					if pErr != nil {
+						t.Fatal(pErr)
+					}
+					ack := parsed.(*sip.Request)
+					if ack.Method != sip.ACK || sipCallIDFromRequest(ack) != "call-a@test" || ack.CSeq().SeqNo != inv.CSeq().SeqNo {
+						t.Fatalf("unexpected ACK: %s", task.payload)
+					}
+					if status >= 300 && ack.Via().Params.GetOr("branch", "") != inv.Via().Params.GetOr("branch", "") {
+						t.Fatalf("non-2xx ACK branch mismatch")
+					}
+					ackCount++
+					task.done <- nil
+				case <-done:
+					break drain
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for ACK/completion")
+				}
+			}
+			c.mu.Lock()
+			afterGen := c.session.gen
+			expires := c.session.Expires
+			rtp := c.remoteRTP.String()
+			state := c.state.State
+			c.mu.Unlock()
+			if ackCount != 1 {
+				t.Fatalf("expected 1 ACK for matching re-INVITE, got %d", ackCount)
+			}
+			if afterGen != genAfterUpdate || expires != 1800 || rtp != "192.0.2.10:41000" || state != "active" {
+				t.Fatalf("stale refresh modified current state: gen=%d/%d expires=%d rtp=%s state=%s", afterGen, genAfterUpdate, expires, rtp, state)
+			}
+		})
+	}
+}

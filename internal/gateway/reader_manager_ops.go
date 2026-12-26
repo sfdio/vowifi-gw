@@ -617,7 +617,7 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 		m.publishSnapshot(s)
 		if shouldReprobeNow {
 			m.spawnBG(func() {
-				m.reprobeAfterESIM(s)
+				m.reprobeAfterESIM(s, opGen)
 			})
 		}
 	}
@@ -685,7 +685,7 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 	return s, opCtx, opGen, vt, cleanup, nil
 }
 
-func (m *ReaderManager) reprobeAfterESIM(s *readerSlot) {
+func (m *ReaderManager) reprobeAfterESIM(s *readerSlot, opGen uint64) {
 	if m.isClosed() {
 		return
 	}
@@ -693,7 +693,7 @@ func (m *ReaderManager) reprobeAfterESIM(s *readerSlot) {
 	present := s.present && s.state != StateDisconnected
 	s.stateMu.Unlock()
 	if present {
-		_ = m.ProbeSlot(context.Background(), s.id)
+		_ = m.probeSlot(context.Background(), s.id, opGen)
 	}
 }
 
@@ -712,7 +712,7 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 			}
 		}
 		if shouldRecover {
-			m.reprobeAfterESIM(s)
+			m.reprobeAfterESIM(s, opGen)
 		}
 		return esim.Overview{}, opErr
 	}
@@ -722,7 +722,7 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 		}
 	}
 	if opErr == nil {
-		opErr = m.persistEUICCOverview(s.id, ov)
+		opErr = m.persistEUICCOverview(s, opGen, ov)
 	}
 	if opErr == nil {
 		s.stateMu.Lock()
@@ -733,7 +733,7 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 		s.stateMu.Unlock()
 	}
 	if shouldRecover {
-		m.reprobeAfterESIM(s)
+		m.reprobeAfterESIM(s, opGen)
 	}
 	if opErr != nil {
 		return esim.Overview{}, opErr
@@ -756,7 +756,7 @@ func (m *ReaderManager) ESIMDownload(ctx context.Context, readerID string, guard
 			}
 		}
 		if shouldRecover {
-			m.reprobeAfterESIM(s)
+			m.reprobeAfterESIM(s, opGen)
 		}
 		return res, opErr
 	}
@@ -768,7 +768,7 @@ func (m *ReaderManager) ESIMDownload(ctx context.Context, readerID string, guard
 		s.stateMu.Unlock()
 	}
 	if shouldRecover {
-		m.reprobeAfterESIM(s)
+		m.reprobeAfterESIM(s, opGen)
 	}
 	return res, opErr
 }
@@ -777,7 +777,7 @@ func (m *ReaderManager) ESIMEnableProfile(ctx context.Context, readerID string, 
 	if exp := strings.TrimSpace(guard.ExpectedProfileID); exp != "" && !strings.EqualFold(exp, strings.TrimSpace(profileID)) {
 		return esim.ActionResult{}, fmt.Errorf("%w: expected profile %s got %s", ErrTargetConflict, exp, profileID)
 	}
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
+	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -790,7 +790,7 @@ func (m *ReaderManager) ESIMEnableProfile(ctx context.Context, readerID string, 
 		}
 	}
 	if shouldRecover {
-		m.reprobeAfterESIM(s)
+		m.reprobeAfterESIM(s, opGen)
 	}
 	return res, opErr
 }
@@ -799,7 +799,7 @@ func (m *ReaderManager) ESIMDisableProfile(ctx context.Context, readerID string,
 	if exp := strings.TrimSpace(guard.ExpectedProfileID); exp != "" && !strings.EqualFold(exp, strings.TrimSpace(profileID)) {
 		return esim.ActionResult{}, fmt.Errorf("%w: expected profile %s got %s", ErrTargetConflict, exp, profileID)
 	}
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
+	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -812,7 +812,7 @@ func (m *ReaderManager) ESIMDisableProfile(ctx context.Context, readerID string,
 		}
 	}
 	if shouldRecover {
-		m.reprobeAfterESIM(s)
+		m.reprobeAfterESIM(s, opGen)
 	}
 	return res, opErr
 }
@@ -821,7 +821,7 @@ func (m *ReaderManager) ESIMDeleteProfile(ctx context.Context, readerID string, 
 	if exp := strings.TrimSpace(guard.ExpectedProfileID); exp != "" && !strings.EqualFold(exp, strings.TrimSpace(profileID)) {
 		return esim.ActionResult{}, fmt.Errorf("%w: expected profile %s got %s", ErrTargetConflict, exp, profileID)
 	}
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
+	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -834,7 +834,7 @@ func (m *ReaderManager) ESIMDeleteProfile(ctx context.Context, readerID string, 
 		}
 	}
 	if shouldRecover {
-		m.reprobeAfterESIM(s)
+		m.reprobeAfterESIM(s, opGen)
 	}
 	return res, opErr
 }
@@ -843,7 +843,7 @@ func (m *ReaderManager) ESIMSetNickname(ctx context.Context, readerID string, gu
 	if exp := strings.TrimSpace(guard.ExpectedProfileID); exp != "" && !strings.EqualFold(exp, strings.TrimSpace(profileID)) {
 		return esim.ActionResult{}, fmt.Errorf("%w: expected profile %s got %s", ErrTargetConflict, exp, profileID)
 	}
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
+	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -856,13 +856,13 @@ func (m *ReaderManager) ESIMSetNickname(ctx context.Context, readerID string, gu
 		}
 	}
 	if shouldRecover {
-		m.reprobeAfterESIM(s)
+		m.reprobeAfterESIM(s, opGen)
 	}
 	return res, opErr
 }
 
 func (m *ReaderManager) ESIMProcessNotifications(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string, seq *uint64, all, remove bool, proxyID string) (esim.ActionResult, error) {
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "", true)
+	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "", true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -875,13 +875,13 @@ func (m *ReaderManager) ESIMProcessNotifications(ctx context.Context, readerID s
 		}
 	}
 	if shouldRecover {
-		m.reprobeAfterESIM(s)
+		m.reprobeAfterESIM(s, opGen)
 	}
 	return res, opErr
 }
 
 func (m *ReaderManager) ESIMRemoveNotifications(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string, seq *uint64, all bool) (esim.ActionResult, error) {
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "", true)
+	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "", true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -894,7 +894,7 @@ func (m *ReaderManager) ESIMRemoveNotifications(ctx context.Context, readerID st
 		}
 	}
 	if shouldRecover {
-		m.reprobeAfterESIM(s)
+		m.reprobeAfterESIM(s, opGen)
 	}
 	return res, opErr
 }

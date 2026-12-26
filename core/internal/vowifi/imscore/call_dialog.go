@@ -528,16 +528,10 @@ func (c *callRuntime) refreshSession(callID string, gen uint64, attempt int) {
 				continue
 			}
 			if method == sip.INVITE {
-				c.mu.Lock()
-				if !c.sessionCurrentLocked(callID, gen) {
-					c.mu.Unlock()
-					return
-				}
-				if response.StatusCode >= 300 {
-					c.non2xxACK = true
-				}
-				c.mu.Unlock()
-				if ack, buildErr := c.buildRequest(sip.ACK, peer, callID, seq, nil); buildErr == nil {
+				// ACK the matching transaction even if an inbound UPDATE rearmed
+				// the timer. Keep the generation check below for all state changes.
+				non2xx := response.StatusCode >= 300
+				if ack, buildErr := c.buildDialogRequest(sip.ACK, peer, callID, seq, nil, &non2xx); buildErr == nil {
 					_ = rt.enqueueWrite(ctx, ack)
 				}
 			}

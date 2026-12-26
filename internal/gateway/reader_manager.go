@@ -245,13 +245,14 @@ type ReaderManager struct {
 }
 
 type readerSlot struct {
-	mgr      *ReaderManager
-	id       string
-	stateMu  sync.Mutex
-	reader   store.Reader
-	selector pcsc.Selector
-	present  bool
-	lastObs  *pcsc.RawReader
+	overviewCommitMu sync.Mutex
+	mgr              *ReaderManager
+	id               string
+	stateMu          sync.Mutex
+	reader           store.Reader
+	selector         pcsc.Selector
+	present          bool
+	lastObs          *pcsc.RawReader
 
 	opGen                 uint64
 	opCancel              context.CancelFunc
@@ -1423,7 +1424,7 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 				return opCtx.Err()
 			}
 			if ovErr == nil {
-				if saveErr := m.persistEUICCOverview(s.id, ov); saveErr != nil {
+				if saveErr := m.persistEUICCOverview(s, opGen, ov); saveErr != nil {
 					s.stateMu.Lock()
 					if s.opGen == opGen {
 						s.state = StateCardIdentityUnknown
@@ -1536,7 +1537,8 @@ func (s *readerSlot) setStateIfOpGen(opGen uint64, st ReaderState, errMsg string
 	s.mgr.publishSnapshot(s)
 }
 
-func (m *ReaderManager) persistEUICCOverview(readerID string, ov esim.Overview) error {
+func (m *ReaderManager) persistEUICCOverview(s *readerSlot, gen uint64, ov esim.Overview) error {
+	readerID := s.id
 	if m.store == nil || strings.TrimSpace(ov.Chip.EID) == "" {
 		return errors.New("gateway: missing store or EID for eUICC overview")
 	}
@@ -1568,6 +1570,15 @@ func (m *ReaderManager) persistEUICCOverview(readerID string, ov esim.Overview) 
 				ProfileClass: p.ProfileClass,
 			})
 		}
+	}
+	// Serialize same-slot commits without holding stateMu during database I/O.
+	s.overviewCommitMu.Lock()
+	defer s.overviewCommitMu.Unlock()
+	s.stateMu.Lock()
+	current := s.opGen == gen && s.present
+	s.stateMu.Unlock()
+	if !current {
+		return ErrTargetConflict
 	}
 	return m.store.SaveEUICCOverview(euicc, replaceProfiles, profs)
 }
@@ -2057,6 +2068,9 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 	if rt != nil {
 		m.terminateRuntimeSessions(rt, "manual restart")
 		if err := m.stopRuntimeWithBarrier(opCtx, s, rt); err != nil {
+			if errors.Is(err, ErrTeardownPending) {
+				m.deferOwnershipAndProbeOnPending(s, opGen, rt.cardICCID, true)
+			}
 			return err
 		}
 	}
@@ -2354,6 +2368,9 @@ func (m *ReaderManager) triggerCardStartAsync(ctx context.Context, s *readerSlot
 	if rt != nil {
 		m.terminateRuntimeSessions(rt, "reconnecting card")
 		if err := m.stopRuntimeWithBarrier(opCtx, s, rt); err != nil {
+			if errors.Is(err, ErrTeardownPending) {
+				m.deferOwnershipAndProbeOnPending(s, opGen, rt.cardICCID, true)
+			}
 			return
 		}
 	}

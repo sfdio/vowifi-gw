@@ -50,6 +50,17 @@ func (m *Manager) execLPACLocked(
 	timeout time.Duration,
 	args ...string,
 ) (json.RawMessage, []string, bool, error) {
+	return m.execLPACChecked(ctx, reader, ifid, proxyID, isdrAID, timeout, nil, args...)
+}
+
+func (m *Manager) execLPACChecked(
+	ctx context.Context,
+	reader pcsc.ReaderInfo,
+	ifid, proxyID, isdrAID string,
+	timeout time.Duration,
+	beforeStart func() error,
+	args ...string,
+) (json.RawMessage, []string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -69,17 +80,22 @@ func (m *Manager) execLPACLocked(
 		}
 		extraEnv["LPAC_CUSTOM_ISD_R_AID"] = validAID
 	}
-	if id := strings.TrimSpace(proxyID); id != "" && !strings.EqualFold(id, "direct") && m.proxies != nil {
+	if id := strings.TrimSpace(proxyID); id != "" && !strings.EqualFold(id, "direct") {
+		if m.proxies == nil {
+			return nil, nil, false, errors.New("esim: selected proxy has no resolver")
+		}
 		socksURL, _, err := m.proxies.SOCKS5URLByID(id)
 		if err != nil {
 			return nil, nil, false, err
 		}
-		if socksURL != "" {
-			extraEnv["http_proxy"] = socksURL
-			extraEnv["https_proxy"] = socksURL
-			extraEnv["ALL_PROXY"] = socksURL
-			extraEnv["NO_PROXY"] = ""
+		socksURL = strings.TrimSpace(socksURL)
+		if socksURL == "" {
+			return nil, nil, false, errors.New("esim: selected proxy has no endpoint")
 		}
+		extraEnv["http_proxy"] = socksURL
+		extraEnv["https_proxy"] = socksURL
+		extraEnv["ALL_PROXY"] = socksURL
+		extraEnv["NO_PROXY"] = ""
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, timeout)
@@ -90,6 +106,11 @@ func (m *Manager) execLPACLocked(
 	cmd.Env = cleanEnv(os.Environ(), extraEnv)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	if beforeStart != nil {
+		if err := beforeStart(); err != nil {
+			return nil, nil, false, err
+		}
+	}
 	runErr := cmd.Run()
 
 	if stdout.Len() == 0 && stderr.Len() == 0 && runErr != nil {
@@ -113,6 +134,23 @@ func (m *Manager) execLPACLocked(
 		return nil, progress, true, runErr
 	}
 	return data, progress, false, nil
+}
+
+// execVerifiedWrite prepares proxy and process environment before running the
+// final target continuity, context, and lease checks right prior to exec.
+func (m *Manager) execVerifiedWrite(
+	ctx context.Context,
+	vt VerifiedTarget,
+	reader pcsc.ReaderInfo,
+	ifid string,
+	baseline pcsc.RawReader,
+	eid, profileID, proxyID string,
+	timeout time.Duration,
+	args ...string,
+) (json.RawMessage, []string, bool, error) {
+	return m.execLPACChecked(ctx, reader, ifid, proxyID, vt.ISDRAID, timeout, func() error {
+		return m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, eid, profileID)
+	}, args...)
 }
 
 func (m *Manager) withVerifiedLock(
@@ -153,19 +191,20 @@ func (m *Manager) withVerifiedLock(
 }
 
 func (m *Manager) checkLPACBindingLocked(ctx context.Context, vt VerifiedTarget, reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader) error {
-	current, err := m.pcsc.CheckTargetContinuity(ctx, vt.Selector, baseline)
-	if err != nil {
-		return err
-	}
-	if current.Name != baseline.Name || current.Index != baseline.Index {
-		return fmt.Errorf("%w: PC/SC enumeration changed (name %q->%q index %d->%d)", pcsc.ErrReaderChanged, baseline.Name, current.Name, baseline.Index, current.Index)
-	}
 	actual, err := m.resolveLPACReaderIFID(ctx, reader)
 	if err != nil {
 		return err
 	}
 	if actual != ifid {
 		return fmt.Errorf("%w: lpac IFID changed (%q->%q)", pcsc.ErrReaderChanged, ifid, actual)
+	}
+	// The driver listing runs in a subprocess; sample PC/SC after it returns.
+	current, err := m.pcsc.CheckTargetContinuity(ctx, vt.Selector, baseline)
+	if err != nil {
+		return err
+	}
+	if current.Name != baseline.Name || current.Index != baseline.Index {
+		return fmt.Errorf("%w: PC/SC enumeration changed (name %q->%q index %d->%d)", pcsc.ErrReaderChanged, baseline.Name, current.Name, baseline.Index, current.Index)
 	}
 	return nil
 }
@@ -372,10 +411,7 @@ func (m *Manager) VerifiedDownload(ctx context.Context, vt VerifiedTarget, req D
 			return err
 		}
 		res.EID = chip.EID
-		if err := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, ""); err != nil {
-			return err
-		}
-		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, req.ProxyID, vt.ISDRAID, 120*time.Second, args...)
+		data, progress, uncertain, runErr := m.execVerifiedWrite(ctx, vt, reader, ifid, baseline, chip.EID, "", req.ProxyID, 120*time.Second, args...)
 		res.Progress = progress
 		if runErr != nil {
 			res.UncertainOutcome = uncertain
@@ -388,10 +424,6 @@ func (m *Manager) VerifiedDownload(ctx context.Context, vt VerifiedTarget, req D
 		res.Message = "Profile 下载并写入成功（默认处于已停用状态）"
 		res.Data = data
 		if req.AutoProcessNotification {
-			if checkErr := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, ""); checkErr != nil {
-				res.NotificationWarning = fmt.Sprintf("跳过自动通知处理：目标芯片状态已变化或不可用 (%v)", checkErr)
-				return nil
-			}
 			var dl struct {
 				SeqNumber uint64 `json:"seqNumber"`
 			}
@@ -402,7 +434,7 @@ func (m *Manager) VerifiedDownload(ctx context.Context, vt VerifiedTarget, req D
 			} else {
 				nArgs = append(nArgs, "-a")
 			}
-			if _, nProg, _, nErr := m.execLPACLocked(ctx, reader, ifid, req.ProxyID, vt.ISDRAID, 60*time.Second, nArgs...); nErr != nil {
+			if _, nProg, _, nErr := m.execVerifiedWrite(ctx, vt, reader, ifid, baseline, chip.EID, "", req.ProxyID, 60*time.Second, nArgs...); nErr != nil {
 				res.NotificationWarning = nErr.Error()
 			} else {
 				res.Progress = append(res.Progress, nProg...)
@@ -437,10 +469,7 @@ func (m *Manager) verifiedProfileAction(
 			return err
 		}
 		res.EID = chip.EID
-		if err := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, validID); err != nil {
-			return err
-		}
-		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, proxyID, vt.ISDRAID, timeout, args...)
+		data, progress, uncertain, runErr := m.execVerifiedWrite(ctx, vt, reader, ifid, baseline, chip.EID, validID, proxyID, timeout, args...)
 		res.Progress = progress
 		if runErr != nil {
 			res.UncertainOutcome = uncertain
@@ -504,11 +533,7 @@ func (m *Manager) VerifiedDeleteProfile(ctx context.Context, vt VerifiedTarget, 
 	var post func(pcsc.ReaderInfo, string, pcsc.RawReader, string, *ActionResult)
 	if autoProcessNotification {
 		post = func(reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader, verifiedEID string, res *ActionResult) {
-			if checkErr := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, verifiedEID, ""); checkErr != nil {
-				res.NotificationWarning = fmt.Sprintf("跳过自动通知处理：目标芯片状态已变化或不可用 (%v)", checkErr)
-				return
-			}
-			if _, nProg, _, nErr := m.execLPACLocked(ctx, reader, ifid, proxyID, vt.ISDRAID, 60*time.Second, "notification", "process", "-a", "-r"); nErr != nil {
+			if _, nProg, _, nErr := m.execVerifiedWrite(ctx, vt, reader, ifid, baseline, verifiedEID, "", proxyID, 60*time.Second, "notification", "process", "-a", "-r"); nErr != nil {
 				res.NotificationWarning = nErr.Error()
 			} else {
 				res.Progress = append(res.Progress, nProg...)
@@ -537,10 +562,7 @@ func (m *Manager) VerifiedProcessNotifications(ctx context.Context, vt VerifiedT
 			return err
 		}
 		res.EID = chip.EID
-		if err := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, ""); err != nil {
-			return err
-		}
-		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, proxyID, vt.ISDRAID, 90*time.Second, args...)
+		data, progress, uncertain, runErr := m.execVerifiedWrite(ctx, vt, reader, ifid, baseline, chip.EID, "", proxyID, 90*time.Second, args...)
 		res.Progress = progress
 		if runErr != nil {
 			res.UncertainOutcome = uncertain
@@ -573,10 +595,7 @@ func (m *Manager) VerifiedRemoveNotifications(ctx context.Context, vt VerifiedTa
 			return err
 		}
 		res.EID = chip.EID
-		if err := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, ""); err != nil {
-			return err
-		}
-		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, "", vt.ISDRAID, 30*time.Second, args...)
+		data, progress, uncertain, runErr := m.execVerifiedWrite(ctx, vt, reader, ifid, baseline, chip.EID, "", "", 30*time.Second, args...)
 		res.Progress = progress
 		if runErr != nil {
 			res.UncertainOutcome = uncertain

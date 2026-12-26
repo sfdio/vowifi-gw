@@ -1561,6 +1561,12 @@ func (c *callRuntime) finishForSession(expected string, gen *uint64, state strin
 func (c *callRuntime) close() { c.finish("ended", nil) }
 
 func (c *callRuntime) buildRequest(method sip.RequestMethod, peer, callID string, cseq uint32, body []byte) ([]byte, error) {
+	return c.buildDialogRequest(method, peer, callID, cseq, body, nil)
+}
+
+// buildDialogRequest separates transaction confirmation (matching Call-ID,
+// active state, and invite CSeq) from session timer generation checks.
+func (c *callRuntime) buildDialogRequest(method sip.RequestMethod, peer, callID string, cseq uint32, body []byte, refreshNon2xx *bool) ([]byte, error) {
 	phoneContext := strings.TrimSpace(c.service.cfg.CallPhoneContext)
 	if phoneContext == "" {
 		phoneContext = c.service.cfg.HomeDomain
@@ -1572,6 +1578,13 @@ func (c *callRuntime) buildRequest(method sip.RequestMethod, peer, callID string
 	toTarget := target
 	localPort := c.service.transportRuntime.policy.LocalPortC
 	c.mu.Lock()
+	if refreshNon2xx != nil {
+		if method != sip.ACK || c.state.CallID != callID || c.state.State != "active" || c.inviteCSeq != cseq {
+			c.mu.Unlock()
+			return nil, ErrCallIDMismatch
+		}
+		c.non2xxACK = *refreshNon2xx
+	}
 	if c.localTag == "" {
 		c.localTag = sip.GenerateTagN(16)
 	}
