@@ -85,7 +85,7 @@ func liveCallState(state string) bool {
 }
 
 // matchesActiveCall reports whether req belongs to the current call dialog:
-// same Call-ID, a live call, and (when the request has one) our local tag.
+// same Call-ID, a live call, and both negotiated dialog tags.
 func (c *callRuntime) matchesActiveCall(req *sip.Request) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -96,10 +96,8 @@ func (c *callRuntime) matchesActiveCallLocked(req *sip.Request) bool {
 	if req == nil || c.state.CallID == "" || c.state.CallID != sipCallIDFromRequest(req) || !liveCallState(c.state.State) {
 		return false
 	}
-	if tag := requestToTag(req); tag != "" && c.localTag != "" && tag != c.localTag {
-		return false
-	}
-	return true
+	return (c.localTag == "" || requestToTag(req) == c.localTag) &&
+		(c.remoteTag == "" || requestFromTag(req) == c.remoteTag)
 }
 
 // recordIncomingDialogLocked stores the UAS view of a new dialog so requests we
@@ -547,6 +545,18 @@ func (c *callRuntime) refreshSession(callID string, gen uint64, attempt int) {
 			}
 			switch code := response.StatusCode; {
 			case code < 300:
+				// RFC 3311 section 5.3: UPDATE is also a target refresh.
+				if method == sip.UPDATE {
+					if h := response.GetHeader("Contact"); h != nil {
+						if target := headerAddressURI(h.Value()); target != "" {
+							c.mu.Lock()
+							if c.sessionCurrentLocked(callID, gen) {
+								c.remoteTarget = target
+							}
+							c.mu.Unlock()
+						}
+					}
+				}
 				if method == sip.INVITE && len(response.Body()) > 0 {
 					if err := c.applyRemoteSDPForSession(response.Body(), true, callID, gen); errors.Is(err, ErrCallIDMismatch) {
 						return

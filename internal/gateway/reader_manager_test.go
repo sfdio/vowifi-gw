@@ -2474,3 +2474,299 @@ func TestStage2FSendSMSHistoryFailurePreservesSendResult(t *testing.T) {
 		})
 	}
 }
+
+func stage2gReader() pcsc.RawReader {
+	return pcsc.RawReader{Name: "Reader 00 00", USBPath: "1-9", SerialNo: "SN-A", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 0x00}}
+}
+
+func stage2gSetCard(b *rmBackend, r pcsc.RawReader, card string) {
+	b.set([]pcsc.RawReader{r}, map[string]*rmSimCard{r.Name: {iccidHex: card}})
+}
+
+func stage2gUpsertCard(t *testing.T, v *store.V2Store, id string) store.SimCard {
+	t.Helper()
+	c, err := v.UpsertSimCard(store.SimCard{ICCID: id, MCC: "310", ProxyMode: "direct", AutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestStage2GOccupancyGapInvalidatesOldCardOnConflictingEvidence(t *testing.T) {
+	cases := []struct {
+		name  string
+		watch bool
+		atr   bool
+		same  bool
+	}{
+		{name: "serial_gap_watch", watch: true, atr: false, same: false},
+		{name: "serial_gap_snapshot", watch: false, atr: false, same: false},
+		{name: "atr_gap_watch", watch: true, atr: true, same: false},
+		{name: "atr_gap_snapshot", watch: false, atr: true, same: false},
+		{name: "serial_gap_same_no_restart", watch: true, atr: false, same: true},
+		{name: "atr_gap_same_no_restart", watch: false, atr: true, same: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var calls, stops atomic.Int32
+			v, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{
+						host:     h,
+						cmdHook:  func(string) (string, error) { calls.Add(1); return "{}", nil },
+						stopHook: func() error { stops.Add(1); return nil },
+					}
+				},
+			})
+			stage2gUpsertCard(t, v, rmCardA)
+			var prev []pcsc.RawReader
+			apply := func(r pcsc.RawReader, id string) {
+				stage2gSetCard(b, r, id)
+				next := []pcsc.RawReader{r}
+				if !tc.watch {
+					if err := m.SyncSnapshot(ctx, next); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					for _, ev := range pcsc.DiffReaderSnapshots(prev, next) {
+						if err := m.HandleWatchEvent(ctx, ev); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				prev = next
+			}
+			first := stage2gReader()
+			if tc.atr {
+				first.EventCounterUnsupported = true
+			}
+			apply(first, rmCardA)
+			old := m.Snapshots()[0]
+			if !old.Registered || old.ICCID != rmCardA {
+				t.Fatalf("expected initial card A ready, got %+v", old)
+			}
+			mid, last := first, first
+			if tc.atr {
+				mid.ATR = nil
+				if !tc.same {
+					last.ATR = []byte{0x3b, 0x01, 0x01}
+				}
+			} else {
+				mid.SerialNo = ""
+				if !tc.same {
+					last.SerialNo = "SN-B"
+				}
+			}
+			apply(mid, rmCardA)
+			nextID := rmCardB
+			if tc.same {
+				nextID = rmCardA
+			}
+			apply(last, nextID)
+			sn, err := m.Snapshot(old.ReaderID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.same {
+				if !sn.Registered || sn.SlotVersion != old.SlotVersion || stops.Load() != 0 {
+					t.Fatalf("observation gap restarted unchanged card: snap=%+v stops=%d", sn, stops.Load())
+				}
+				return
+			}
+			_, err = m.SendSMS(ctx, old.ReaderID, ReaderTargetGuard{ExpectedICCID: rmCardA, ExpectedSlotVersion: old.SlotVersion}, "+15550123", "local stub")
+			if sn.ICCID != rmCardB || sn.SlotVersion == old.SlotVersion || calls.Load() != 0 || err == nil || stops.Load() != 1 {
+				t.Fatalf("conflicting recovery did not invalidate old card: snap=%+v oldVer=%s calls=%d stops=%d err=%v", sn, old.SlotVersion, calls.Load(), stops.Load(), err)
+			}
+		})
+	}
+}
+
+func TestStage2GCardBoundExtensionRejectsSwappedSlotWhileReaderFollows(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{name: "card_split_rejected", mode: "split"},
+		{name: "reader_split_follows", mode: "reader"},
+		{name: "card_unchanged_succeeds", mode: "unchanged"},
+		{name: "card_fresh_resolve_rejected", mode: "fresh"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var commandsA, commandsB atomic.Int32
+			v, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					var id string
+					return &rmFakeEngine{
+						host: h,
+						startHook: func(raw string) error {
+							var cfg struct{ ICCID string }
+							if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+								return err
+							}
+							id = cfg.ICCID
+							return nil
+						},
+						cmdHook: func(string) (string, error) {
+							if id == rmCardA {
+								commandsA.Add(1)
+							} else if id == rmCardB {
+								commandsB.Add(1)
+							}
+							return "{}", nil
+						},
+					}
+				},
+			})
+			stage2gUpsertCard(t, v, rmCardA)
+			stage2gUpsertCard(t, v, rmCardB)
+			r := stage2gReader()
+			stage2gSetCard(b, r, rmCardA)
+			if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			sn := m.Snapshots()[0]
+			ext, err := v.CreateSIPExtension(store.SIPExtension{Username: "3307", Password: "fixture", BindType: "card", CardICCID: rmCardA, Enabled: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == "reader" {
+				ext, err = v.GetReaderDefaultSIPExtension(sn.ReaderID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			slot, err := m.resolveSlotForExtension(ext.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode != "unchanged" {
+				r.EventCounter += 2
+				stage2gSetCard(b, r, rmCardB)
+				if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := m.Snapshot(sn.ReaderID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fresh.ICCID != rmCardB || !fresh.Registered {
+					t.Fatalf("card B not ready: %+v", fresh)
+				}
+			}
+			if tc.mode == "fresh" {
+				_, err = m.DialSession(ctx, ext.ID, "fresh@example.test", "+15550123")
+			} else {
+				_, err = m.dialOnSlot(slot, ext.ID, "split@example.test", "+15550123", ReaderTargetGuard{})
+			}
+			switch tc.mode {
+			case "reader":
+				if err != nil || commandsB.Load() != 1 || commandsA.Load() != 0 {
+					t.Fatalf("reader extension should follow B: cmdA=%d cmdB=%d err=%v", commandsA.Load(), commandsB.Load(), err)
+				}
+			case "unchanged":
+				if err != nil || commandsA.Load() != 1 || commandsB.Load() != 0 {
+					t.Fatalf("card extension should reach A: cmdA=%d cmdB=%d err=%v", commandsA.Load(), commandsB.Load(), err)
+				}
+			default:
+				if err == nil || commandsA.Load()+commandsB.Load() != 0 {
+					t.Fatalf("card-bound extension dialed after swap: cmdA=%d cmdB=%d err=%v", commandsA.Load(), commandsB.Load(), err)
+				}
+			}
+		})
+	}
+}
+
+func TestStage2GPolicyEditBeforeEngineStartReconcilesWithoutStranding(t *testing.T) {
+	cases := []struct {
+		name string
+		edit string
+	}{
+		{name: "ua_change_starts_with_new_ua", edit: "ua"},
+		{name: "disable_autostart_lands_standby", edit: "off"},
+		{name: "metadata_name_starts_once", edit: "name"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var probes, starts atomic.Int32
+			var ua atomic.Value
+			entered, resume := make(chan struct{}), make(chan struct{})
+			px := &rmFakeProxy{resolve: func(c store.SimCard) (string, string, string, string, error) {
+				if probes.Add(1) == 2 {
+					close(entered)
+					select {
+					case <-resume:
+					case <-time.After(5 * time.Second):
+						return "", "", "", "timeout", errors.New("timeout")
+					}
+				}
+				return "", "direct", "direct", "", nil
+			}}
+			v, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				Proxies: px,
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{
+						host: h,
+						startHook: func(raw string) error {
+							var cfg map[string]any
+							if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+								return err
+							}
+							ua.Store(cfg["card_user_agent"].(string))
+							starts.Add(1)
+							return nil
+						},
+					}
+				},
+			})
+			c := stage2gUpsertCard(t, v, rmCardA)
+			stage2gSetCard(b, stage2gReader(), rmCardA)
+			done := make(chan error, 1)
+			go func() { done <- m.SyncSnapshot(ctx, b.readers) }()
+			select {
+			case <-entered:
+			case <-time.After(4 * time.Second):
+				t.Fatal("second proxy resolution not reached")
+			}
+			sn := m.Snapshots()[0]
+			label, newUA, off := "display", "UA-7", false
+			patch := store.SimCardPolicyPatch{}
+			switch tc.edit {
+			case "name":
+				patch.Name = &label
+			case "ua":
+				patch.UserAgent = &newUA
+			case "off":
+				patch.AutoStart = &off
+			}
+			_, err := m.UpdateCardPolicy(ctx, rmCardA, c.PolicyVersion, patch)
+			close(resume)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			m.OnProxyConfigChanged(ctx)
+			end, err := m.Snapshot(sn.ReaderID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.edit == "off" {
+				if end.State != StateStandby || end.Registered || starts.Load() != 0 {
+					t.Fatalf("disable policy stranded slot: snap=%+v starts=%d", end, starts.Load())
+				}
+				return
+			}
+			if !end.Registered || starts.Load() != 1 || (tc.edit == "ua" && ua.Load() != newUA) {
+				t.Fatalf("policy edit stranded before Engine.Start: snap=%+v starts=%d ua=%v", end, starts.Load(), ua.Load())
+			}
+		})
+	}
+}

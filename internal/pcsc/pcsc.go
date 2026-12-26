@@ -93,11 +93,14 @@ type RawReader struct {
 type WatchEventType string
 
 const (
-	WatchReaderAdded   WatchEventType = "reader_added"
-	WatchReaderRemoved WatchEventType = "reader_removed"
-	WatchCardInserted  WatchEventType = "card_inserted"
-	WatchCardRemoved   WatchEventType = "card_removed"
-	WatchCardSwapped   WatchEventType = "card_swapped"
+	WatchReaderAdded WatchEventType = "reader_added"
+	// A previously absent observation is available again. The consumer
+	// compares it with the last non-empty value for this occupancy.
+	WatchReaderEvidence WatchEventType = "reader_evidence"
+	WatchReaderRemoved  WatchEventType = "reader_removed"
+	WatchCardInserted   WatchEventType = "card_inserted"
+	WatchCardRemoved    WatchEventType = "card_removed"
+	WatchCardSwapped    WatchEventType = "card_swapped"
 )
 
 type WatchEvent struct {
@@ -734,6 +737,10 @@ func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
 		case old.CardPresent && r.CardPresent:
 			if CardSwapDetected(old, r) {
 				events = append(events, WatchEvent{Type: WatchCardSwapped, Reader: r, Prev: &oldCopy})
+			} else if (strings.TrimSpace(old.SerialNo) == "" && strings.TrimSpace(r.SerialNo) != "") ||
+				(len(old.ATR) == 0 && len(r.ATR) > 0) ||
+				(old.EventCounterUnsupported && !r.EventCounterUnsupported) {
+				events = append(events, WatchEvent{Type: WatchReaderEvidence, Reader: r, Prev: &oldCopy})
 			}
 		}
 	}

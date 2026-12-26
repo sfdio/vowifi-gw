@@ -86,6 +86,26 @@ func copyRawReader(r pcsc.RawReader) *pcsc.RawReader {
 	return &cp
 }
 
+// Remember only evidence from the same continuously occupied slot.
+// Do not inject these values into the live hardware selector.
+func keepObservation(old *pcsc.RawReader, cur pcsc.RawReader) *pcsc.RawReader {
+	cp := copyRawReader(cur)
+	if old == nil || !old.CardPresent || !cur.CardPresent || rawSwapDetected(*old, cur) {
+		return cp
+	}
+	if strings.TrimSpace(cp.SerialNo) == "" {
+		cp.SerialNo = old.SerialNo
+	}
+	if len(cp.ATR) == 0 {
+		cp.ATR = append([]byte(nil), old.ATR...)
+	}
+	if cp.EventCounterUnsupported && !old.EventCounterUnsupported {
+		cp.EventCounterUnsupported = false
+		cp.EventCounter = old.EventCounter
+	}
+	return cp
+}
+
 func rawSwapDetected(prev, cur pcsc.RawReader) bool {
 	return pcsc.CardSwapDetected(prev, cur)
 }
@@ -921,7 +941,7 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 		s.stateMu.Lock()
 		prevPresent := s.present
 		prevObs := s.lastObs
-		s.lastObs = copyRawReader(r)
+		s.lastObs = keepObservation(prevObs, r)
 		s.present = r.CardPresent
 		teardown := s.state == StateTeardownPending
 		swapped := !isNew && prevPresent && r.CardPresent && prevObs != nil && prevObs.CardPresent && rawSwapDetected(*prevObs, r)
@@ -1048,7 +1068,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		}
 	}
 	switch ev.Type {
-	case pcsc.WatchReaderAdded:
+	case pcsc.WatchReaderAdded, pcsc.WatchReaderEvidence:
 		s, isNew, err := m.upsertSlotForRaw(r)
 		if err != nil {
 			return err
@@ -1056,7 +1076,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		s.stateMu.Lock()
 		prevObs := s.lastObs
 		lostCard := !isNew && s.present && !r.CardPresent
-		s.lastObs = copyRawReader(r)
+		s.lastObs = keepObservation(prevObs, r)
 		s.present = r.CardPresent
 		teardown := s.state == StateTeardownPending
 		swapped := !isNew && r.CardPresent && prevObs != nil && prevObs.CardPresent && rawSwapDetected(*prevObs, r)
@@ -1095,7 +1115,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		s.stateMu.Lock()
 		prevObs := s.lastObs
 		prevState := s.state
-		s.lastObs = copyRawReader(r)
+		s.lastObs = keepObservation(prevObs, r)
 		s.present = true
 		alreadyPresent := !isNew && prevObs != nil && prevObs.CardPresent
 		swapped := alreadyPresent && rawSwapDetected(*prevObs, r)
@@ -1214,6 +1234,9 @@ func (s *readerSlot) invalidateAndDetachLocked(keepCardIdentity bool, nextState 
 		s.verifiedEID = ""
 		s.present = nextState != StateDisconnected && nextState != StateEmpty
 		if nextState == StateDisconnected || nextState == StateEmpty {
+			if nextState == StateDisconnected {
+				s.lastObs = nil
+			}
 			s.deferredProbe = false
 		}
 		s.manualHoldICCID = ""
@@ -1666,33 +1689,61 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 		return nil
 	}
 
-	// Resolve Strategy A using latest persisted MCC/MNC from probe (never falls back to direct).
-	proxyAddr, proxyName, resolvedMode, reason, pErr := m.proxies.ResolveForCard(card)
-	if pErr != nil {
-		s.setWaitingProxy(opGen, proxyName, resolvedMode, reason)
-		return nil
-	}
-
-	// Confirm ownership before creating an engine instance.
-	if !m.isCardOwner(s.id, card.ICCID) {
-		s.setStateIfOpGen(opGen, StateDuplicateICCIDConflict, ErrDuplicateICCID.Error())
-		return ErrDuplicateICCID
-	}
-
-	// Pre-Start check under stateMu before launching Engine.Start without locks.
-	s.stateMu.Lock()
-	for s.opGen == opGen && s.verifiedPolicyVersion > card.PolicyVersion {
-		s.stateMu.Unlock()
-		latest, err := m.store.GetSimCard(card.ICCID)
-		if err != nil || latest.PolicyVersion <= card.PolicyVersion || !sameStartPolicy(card, latest) {
+	// Resolve again when a newer policy supersedes a slow lookup. Keep
+	// this operation's hardware barrier, and never repeat the PIN probe.
+	var proxyAddr, proxyName, resolvedMode, reason string
+	var pErr error
+	for {
+		if err := opCtx.Err(); err != nil {
+			return err
+		}
+		proxyAddr, proxyName, resolvedMode, reason, pErr = m.proxies.ResolveForCard(card)
+		if !m.isCardOwner(s.id, card.ICCID) {
+			s.setStateIfOpGen(opGen, StateDuplicateICCIDConflict, ErrDuplicateICCID.Error())
+			return ErrDuplicateICCID
+		}
+		s.stateMu.Lock()
+		if s.opGen != opGen || !s.present || s.verifiedICCID != card.ICCID || s.isManualHoldForLocked(card.ICCID) || opCtx.Err() != nil {
+			s.stateMu.Unlock()
 			return context.Canceled
 		}
-		card = latest
-		s.stateMu.Lock()
-	}
-	if s.opGen != opGen || s.verifiedPolicyVersion != card.PolicyVersion || s.isManualHoldForLocked(card.ICCID) {
-		s.stateMu.Unlock()
-		return context.Canceled
+		if s.verifiedPolicyVersion > card.PolicyVersion {
+			s.stateMu.Unlock()
+			latest, getErr := m.store.GetSimCard(card.ICCID)
+			if getErr != nil {
+				s.setStateIfOpGen(opGen, StateError, getErr.Error())
+				return getErr
+			}
+			if latest.PolicyVersion <= card.PolicyVersion {
+				return context.Canceled
+			}
+			card = latest
+			if card.NeedsReview {
+				s.setStateIfOpGen(opGen, StateNeedsReview, ErrCardNeedsReview.Error())
+				return nil
+			}
+			if !card.AutoStart {
+				s.setStateIfOpGen(opGen, StateStandby, "")
+				return nil
+			}
+			continue
+		}
+		if s.verifiedPolicyVersion < card.PolicyVersion {
+			s.verifiedPolicyVersion = card.PolicyVersion
+		}
+		if pErr != nil {
+			s.state = StateWaitingProxy
+			s.proxyName = proxyName
+			s.proxyResolved = resolvedMode
+			s.waitingReason = reason
+			s.proxyAddr = ""
+			s.lastError = ""
+			s.updatedAt = m.now()
+			s.stateMu.Unlock()
+			m.publishSnapshot(s)
+			return nil
+		}
+		break // retain stateMu through runtime publication
 	}
 	readerCopy := s.reader
 	s.state = StateStarting

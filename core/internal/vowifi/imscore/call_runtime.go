@@ -613,7 +613,9 @@ func (c *callRuntime) handleRequest(req *sip.Request, responder SIPResponder) {
 		c.mu.Lock()
 		callID := sipCallIDFromRequest(req)
 		state := c.state.State
-		matched := c.state.CallID != "" && c.state.CallID == callID && state == "connecting"
+		matched := state == "connecting" && c.matchesActiveCallLocked(req) &&
+			c.incoming != nil && c.incoming.CSeq() != nil && req.CSeq() != nil &&
+			req.CSeq().MethodName == sip.ACK && req.CSeq().SeqNo == c.incoming.CSeq().SeqNo
 		if matched {
 			c.state.State = "active"
 			state = "active"
@@ -659,7 +661,7 @@ func (c *callRuntime) handleRequest(req *sip.Request, responder SIPResponder) {
 	case "BYE":
 		callID := sipCallIDFromRequest(req)
 		c.mu.Lock()
-		matched := c.state.CallID != "" && c.state.CallID == callID && c.state.State != "idle" && c.state.State != "ended" && c.state.State != "failed"
+		matched := c.matchesActiveCallLocked(req)
 		toTag := c.incomingToTag
 		c.mu.Unlock()
 		c.emitCallSignaling("incoming_bye", map[string]string{
@@ -671,7 +673,7 @@ func (c *callRuntime) handleRequest(req *sip.Request, responder SIPResponder) {
 			return
 		}
 		_ = responder(newIncomingDialogResponse(req, 200, "OK", nil, toTag))
-		c.finishForCallID(callID, "ended", nil)
+		c.finishForDialog(callID, nil, req, "ended", nil)
 	case "PRACK", "UPDATE":
 		c.handleInDialogUpdate(req, responder)
 	case "INFO":
@@ -1456,7 +1458,15 @@ func (c *callRuntime) finishForCallID(expected, state string, err error) {
 }
 
 func (c *callRuntime) finishForSession(expected string, gen *uint64, state string, err error) {
+	c.finishForDialog(expected, gen, nil, state, err)
+}
+
+func (c *callRuntime) finishForDialog(expected string, gen *uint64, req *sip.Request, state string, err error) {
 	c.mu.Lock()
+	if req != nil && !c.matchesActiveCallLocked(req) {
+		c.mu.Unlock()
+		return
+	}
 	if (expected != "" && c.state.CallID != expected) ||
 		(gen != nil && (c.state.State != "active" || c.session.gen != *gen)) {
 		c.mu.Unlock()

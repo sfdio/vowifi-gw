@@ -167,6 +167,29 @@ func (m *ReaderManager) ManualDial(_ context.Context, readerID string, guard Rea
 }
 
 func (m *ReaderManager) dialOnSlot(s *readerSlot, extID, sipCallID, destination string, guard ReaderTargetGuard) (sipbridge.DialResult, error) {
+	// A slot can now host a different card than it did during SIP lookup.
+	// Resolve the expected binding before taking the slot mutex, with no SQL
+	// inside the critical section. Reader extensions intentionally follow the slot.
+	if extID != "" {
+		ext, err := m.store.GetSIPExtension(extID)
+		if err != nil || !ext.Enabled {
+			return sipbridge.DialResult{}, ErrNoActiveCard
+		}
+		switch ext.BindType {
+		case "card":
+			if ext.CardICCID == "" || strings.HasPrefix(ext.CardICCID, "unassigned:") ||
+				(guard.ExpectedICCID != "" && guard.ExpectedICCID != ext.CardICCID) {
+				return sipbridge.DialResult{}, ErrTargetConflict
+			}
+			guard.ExpectedICCID = ext.CardICCID
+		case "reader":
+			if ext.ReaderID != s.id {
+				return sipbridge.DialResult{}, ErrTargetConflict
+			}
+		default:
+			return sipbridge.DialResult{}, ErrNoActiveCard
+		}
+	}
 	// Atomically verify target/state/lease, claim LeaseCall, mount CallSessionHandle
 	// and callEventSub BEFORE releasing locks and invoking engine.Command("dial").
 	s.stateMu.Lock()
@@ -190,9 +213,13 @@ func (m *ReaderManager) dialOnSlot(s *readerSlot, extID, sipCallID, destination 
 		return sipbridge.DialResult{}, ErrSlotBusy
 	}
 	rt := s.runtime
-	if s.state != StateReady || rt == nil {
+	if !s.present || s.state != StateReady || rt == nil {
 		s.stateMu.Unlock()
 		return sipbridge.DialResult{}, ErrNoActiveCard
+	}
+	if rt.cardICCID != s.verifiedICCID {
+		s.stateMu.Unlock()
+		return sipbridge.DialResult{}, ErrTargetConflict
 	}
 	rt.mu.Lock()
 	if rt.stopped || rt.callSub != nil || rt.dialPending || isActiveReaderCallState(rt.lastCallState) || rt.incomingDone != nil {

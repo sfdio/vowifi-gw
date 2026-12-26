@@ -1637,6 +1637,8 @@ func TestIncomingATTPreconditionInviteFlowAndUASBye(t *testing.T) {
 	}
 
 	ack := sip.NewRequest(sip.ACK, invite.Recipient)
+	ack.AppendHeader(sip.NewHeader("From", invite.From().Value()))
+	ack.AppendHeader(sip.NewHeader("To", inviteOK.To().Value()))
 	ack.AppendHeader(sip.NewHeader("Call-ID", "att-precond@example.test"))
 	ack.AppendHeader(sip.NewHeader("CSeq", "1 ACK"))
 	runtime.handleRequest(ack, respond)
@@ -1786,6 +1788,8 @@ func TestIncomingATTSupported100RelPreconditionFlow(t *testing.T) {
 	}
 
 	ack := sip.NewRequest(sip.ACK, invite.Recipient)
+	ack.AppendHeader(sip.NewHeader("From", invite.From().Value()))
+	ack.AppendHeader(sip.NewHeader("To", inviteOK.To().Value()))
 	ack.AppendHeader(sip.NewHeader("Call-ID", "att-sup-100rel@example.test"))
 	ack.AppendHeader(sip.NewHeader("CSeq", "1 ACK"))
 	runtime.handleRequest(ack, respond)
@@ -2542,5 +2546,172 @@ func TestStage2FOfferlessReinviteACKValidation(t *testing.T) {
 	c.mu.Unlock()
 	if awaiting || rtp != "192.0.2.88:48000" {
 		t.Fatalf("matching ACK did not apply SDP answer: awaiting=%v rtp=%s", awaiting, rtp)
+	}
+}
+
+func stage2gNewDialogHarness(t *testing.T) *dialogHarness {
+	t.Helper()
+	h := newDialogHarness(t)
+	c := h.runtime
+	c.state = CallState{CallID: dialogTestCallID, State: "active", Peer: "+100", Direction: "incoming", Codec: "PCMA"}
+	c.localTag = "local"
+	c.remoteTag = dialogTestRemoteTag
+	c.remoteTarget = dialogTestContact
+	c.routeSet = []string{dialogTestRoute1, dialogTestRoute2}
+	c.cseq = 10
+	c.remoteCSeq = 3
+	c.session.gen = 9
+	c.session.Expires = 90
+	return h
+}
+
+func TestStage2GOtherDialogLegBYEAndUPDATEMustReturn481(t *testing.T) {
+	cases := []struct {
+		name     string
+		method   sip.RequestMethod
+		otherLeg bool
+	}{
+		{name: "current_bye", method: sip.BYE, otherLeg: false},
+		{name: "other_leg_bye", method: sip.BYE, otherLeg: true},
+		{name: "current_update", method: sip.UPDATE, otherLeg: false},
+		{name: "other_leg_update", method: sip.UPDATE, otherLeg: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := stage2gNewDialogHarness(t)
+			c := h.runtime
+			req := dialogRequest(tc.method, dialogTestCallID, 4, "local", nil)
+			if tc.otherLeg {
+				req.RemoveHeader("From")
+				req.AppendHeader(sip.NewHeader("From", "<sip:peer@ims.example.test>;tag=other-leg"))
+			}
+			if tc.method == sip.UPDATE {
+				req.RemoveHeader("Contact")
+				req.AppendHeader(sip.NewHeader("Contact", "<sip:peer@192.0.2.44:5071>"))
+			}
+			c.handleRequest(req, h.respond)
+			resp := h.last()
+			if resp == nil {
+				t.Fatal("missing SIP response")
+			}
+			state := c.snapshot().State
+			c.mu.Lock()
+			saved := c.remoteTarget
+			c.mu.Unlock()
+			if tc.otherLeg {
+				if resp.StatusCode != 481 || state != "active" || saved != dialogTestContact {
+					t.Fatalf("other dialog leg affected active call: code=%d state=%s saved=%s", resp.StatusCode, state, saved)
+				}
+				return
+			}
+			if resp.StatusCode != 200 || (tc.method == sip.BYE && state != "ended") || (tc.method == sip.UPDATE && saved != "sip:peer@192.0.2.44:5071") {
+				t.Fatalf("current dialog failed: code=%d state=%s saved=%s", resp.StatusCode, state, saved)
+			}
+		})
+	}
+}
+
+func TestStage2GInitialACKRequiresMatchingCSeqAndTags(t *testing.T) {
+	cases := []struct {
+		name    string
+		seq     uint32
+		fromTag string
+		toTag   string
+		wantOK  bool
+	}{
+		{name: "stale_cseq", seq: 2, fromTag: dialogTestRemoteTag, toTag: "local", wantOK: false},
+		{name: "wrong_to_tag", seq: 3, fromTag: dialogTestRemoteTag, toTag: "old", wantOK: false},
+		{name: "wrong_from_tag", seq: 3, fromTag: "other", toTag: "local", wantOK: false},
+		{name: "matching_ack", seq: 3, fromTag: dialogTestRemoteTag, toTag: "local", wantOK: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := stage2gNewDialogHarness(t)
+			c := h.runtime
+			c.state.State = "connecting"
+			c.incoming = dialogRequest(sip.INVITE, dialogTestCallID, 3, "", nil)
+			c.incomingToTag = "local"
+			c.incomingAnswered = true
+
+			ack := dialogRequest(sip.ACK, dialogTestCallID, tc.seq, tc.toTag, nil)
+			ack.RemoveHeader("From")
+			ack.AppendHeader(sip.NewHeader("From", "<sip:peer@ims.example.test>;tag="+tc.fromTag))
+			c.handleRequest(ack, h.respond)
+			beforeValid := c.snapshot().State
+			if tc.wantOK {
+				if beforeValid != "active" {
+					t.Fatalf("matching initial ACK left state=%s, want active", beforeValid)
+				}
+				return
+			}
+			if beforeValid != "connecting" {
+				t.Fatalf("invalid initial ACK %s moved state to %s", tc.name, beforeValid)
+			}
+			c.handleRequest(dialogRequest(sip.ACK, dialogTestCallID, 3, "local", nil), h.respond)
+			if final := c.snapshot().State; final != "active" {
+				t.Fatalf("valid initial ACK after rejection left state=%s, want active", final)
+			}
+		})
+	}
+}
+
+func TestStage2GUpdateRefreshContactUpdatesNextBYETarget(t *testing.T) {
+	cases := []struct {
+		name    string
+		contact string
+		rearm   bool
+		want    string
+	}{
+		{name: "new_contact", contact: "sip:new-peer@192.0.2.45:5071", want: "sip:new-peer@192.0.2.45:5071"},
+		{name: "absent_contact", contact: "", want: dialogTestContact},
+		{name: "rearmed_stale_gen", contact: "sip:stale@192.0.2.43:5081", rearm: true, want: dialogTestContact},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := stage2gNewDialogHarness(t)
+			c := h.runtime
+			c.remoteAllow = "UPDATE, INVITE, BYE"
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.refreshSession(dialogTestCallID, 9, 0)
+			}()
+			req := h.nextWrite(2 * time.Second)
+			if req == nil || req.Method != sip.UPDATE || req.Recipient.String() != dialogTestContact {
+				t.Fatalf("expected UPDATE to %s, got %v", dialogTestContact, req)
+			}
+			if tc.rearm {
+				newer := dialogRequest(sip.UPDATE, dialogTestCallID, 8, "local", nil, "Supported: timer", "Session-Expires: 1800;refresher=uac")
+				c.handleRequest(newer, h.respond)
+				if h.last() == nil || h.last().StatusCode != 200 {
+					t.Fatal("failed to rearm timer generation")
+				}
+			}
+			res := sip.NewResponseFromRequest(req, 200, "OK", nil)
+			if tc.contact != "" {
+				res.AppendHeader(sip.NewHeader("Contact", "<"+tc.contact+">"))
+			}
+			h.rt.publishResponse(res)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("refreshSession did not finish")
+			}
+			raw, err := c.buildRequest(sip.BYE, "+100", dialogTestCallID, 12, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, err := sip.ParseMessage(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := msg.(*sip.Request).Recipient.String()
+			c.mu.Lock()
+			saved := c.remoteTarget
+			c.mu.Unlock()
+			if saved != tc.want || next != tc.want {
+				t.Fatalf("target mismatch after UPDATE 200: saved=%s nextBYE=%s want=%s", saved, next, tc.want)
+			}
+		})
 	}
 }
