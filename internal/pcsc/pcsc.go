@@ -1040,6 +1040,44 @@ func (s *Service) WithTargetLock(ctx context.Context, sel Selector, fn func(RawR
 	return fn(target)
 }
 
+// CheckTargetContinuity verifies, while the caller already holds WithTargetLock,
+// that the physical reader identity, card presence, EventCounter, and ATR still
+// match the baseline snapshot captured when the lock was acquired.
+func (s *Service) CheckTargetContinuity(ctx context.Context, sel Selector, baseline RawReader) (RawReader, error) {
+	if s == nil || s.backend == nil {
+		return RawReader{}, ErrUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return RawReader{}, err
+	}
+	curRaw, err := s.backend.ListReaders(ctx)
+	if err != nil {
+		return RawReader{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return RawReader{}, err
+	}
+	curTarget, err := MatchReaderStrict(curRaw, sel)
+	if err != nil {
+		return RawReader{}, err
+	}
+	if _, ok := mergeSlotIdentity(initialSlotIdentity(baseline), curTarget); !ok {
+		return RawReader{}, fmt.Errorf("%w: %s -> %s", ErrReaderChanged, initialSlotIdentity(baseline).describe(), readerLockKey(curTarget))
+	}
+	if !curTarget.CardPresent {
+		return RawReader{}, ErrNoCard
+	}
+	evChanged := !baseline.EventCounterUnsupported && !curTarget.EventCounterUnsupported && curTarget.EventCounter != baseline.EventCounter
+	atrChanged := len(curTarget.ATR) > 0 && len(baseline.ATR) > 0 && !bytes.Equal(baseline.ATR, curTarget.ATR)
+	if evChanged || atrChanged {
+		return RawReader{}, fmt.Errorf("%w: reader hardware state changed (counter %d -> %d)", ErrCardChanged, baseline.EventCounter, curTarget.EventCounter)
+	}
+	return curTarget, nil
+}
+
 // ProbeBoundReader verifies EF.ICCID read-only before sending any PIN or
 // reading USIM/ISIM files when expectedICCID is non-empty.
 func (s *Service) ProbeBoundReader(ctx context.Context, sel Selector, expectedICCID, pin string) (ReaderInfo, error) {

@@ -118,7 +118,7 @@ func (m *Manager) execLPACLocked(
 func (m *Manager) withVerifiedLock(
 	ctx context.Context,
 	vt VerifiedTarget,
-	fn func(reader pcsc.ReaderInfo, ifid string) error,
+	fn func(reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader) error,
 ) error {
 	if !m.available {
 		return errors.New("lpac binary is not available")
@@ -139,13 +139,83 @@ func (m *Manager) withVerifiedLock(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		baseline := matched
+		if len(matched.ATR) > 0 {
+			baseline.ATR = append([]byte(nil), matched.ATR...)
+		}
 		reader := readerInfoFromRaw(matched)
 		ifid, err := m.resolveLPACReaderIFID(ctx, reader)
 		if err != nil {
 			return err
 		}
-		return fn(reader, ifid)
+		return fn(reader, ifid, baseline)
 	})
+}
+
+func (m *Manager) reverifyTargetBeforeWriteLocked(
+	ctx context.Context,
+	vt VerifiedTarget,
+	reader pcsc.ReaderInfo,
+	ifid string,
+	baseline pcsc.RawReader,
+	expectedEID string,
+	requireProfileID string,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if vt.ValidateBeforeMutate != nil {
+		if err := vt.ValidateBeforeMutate(); err != nil {
+			return err
+		}
+	}
+	if _, err := m.pcsc.CheckTargetContinuity(ctx, vt.Selector, baseline); err != nil {
+		return err
+	}
+	chipRaw, _, _, err := m.execLPACLocked(ctx, reader, ifid, "", vt.ISDRAID, 30*time.Second, "chip", "info")
+	if err != nil {
+		return err
+	}
+	chip := parseChipInfo(chipRaw)
+	gotEID := strings.TrimSpace(chip.EID)
+	if gotEID == "" {
+		return fmt.Errorf("%w: empty chip EID on re-verification", ErrEIDMismatch)
+	}
+	if exp := strings.TrimSpace(expectedEID); exp != "" && !strings.EqualFold(gotEID, exp) {
+		return fmt.Errorf("%w: got %q expected %q", ErrEIDMismatch, gotEID, exp)
+	}
+	if requireProfileID != "" && baseline.EventCounterUnsupported {
+		profRaw, _, _, err := m.execLPACLocked(ctx, reader, ifid, "", vt.ISDRAID, 30*time.Second, "profile", "list")
+		if err != nil {
+			return err
+		}
+		profiles, _, _, err := parseProfileListStrict(profRaw)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, p := range profiles {
+			if strings.EqualFold(strings.TrimSpace(p.ICCID), requireProfileID) || strings.EqualFold(strings.TrimSpace(p.ISDPAID), requireProfileID) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrProfileNotFound, requireProfileID)
+		}
+	}
+	if _, err := m.pcsc.CheckTargetContinuity(ctx, vt.Selector, baseline); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if vt.ValidateBeforeMutate != nil {
+		if err := vt.ValidateBeforeMutate(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *Manager) verifyChipAndProfileLocked(
@@ -193,7 +263,7 @@ func (m *Manager) verifyChipAndProfileLocked(
 func (m *Manager) VerifiedOverview(ctx context.Context, sel pcsc.Selector, isdrAID string) (Overview, error) {
 	var ov Overview
 	vt := VerifiedTarget{Selector: sel, ISDRAID: isdrAID}
-	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string) error {
+	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string, _ pcsc.RawReader) error {
 		chipRaw, _, _, err := m.execLPACLocked(ctx, reader, ifid, "", isdrAID, 30*time.Second, "chip", "info")
 		if err != nil {
 			return err
@@ -264,21 +334,13 @@ func (m *Manager) VerifiedDownload(ctx context.Context, vt VerifiedTarget, req D
 	}
 
 	var res ActionResult
-	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string) error {
+	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader) error {
 		chip, _, err := m.verifyChipAndProfileLocked(ctx, reader, ifid, vt, "")
 		if err != nil {
 			return err
 		}
 		res.EID = chip.EID
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if vt.ValidateBeforeMutate != nil {
-			if err := vt.ValidateBeforeMutate(); err != nil {
-				return err
-			}
-		}
-		if err := ctx.Err(); err != nil {
+		if err := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, ""); err != nil {
 			return err
 		}
 		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, req.ProxyID, vt.ISDRAID, 120*time.Second, args...)
@@ -294,6 +356,10 @@ func (m *Manager) VerifiedDownload(ctx context.Context, vt VerifiedTarget, req D
 		res.Message = "Profile 下载并写入成功（默认处于已停用状态）"
 		res.Data = data
 		if req.AutoProcessNotification {
+			if checkErr := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, ""); checkErr != nil {
+				res.NotificationWarning = fmt.Sprintf("跳过自动通知处理：目标芯片状态已变化或不可用 (%v)", checkErr)
+				return nil
+			}
 			var dl struct {
 				SeqNumber uint64 `json:"seqNumber"`
 			}
@@ -323,7 +389,7 @@ func (m *Manager) verifiedProfileAction(
 	timeout time.Duration,
 	okMsg string,
 	args []string,
-	postFn func(reader pcsc.ReaderInfo, ifid string, res *ActionResult),
+	postFn func(reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader, verifiedEID string, res *ActionResult),
 ) (ActionResult, error) {
 	validID, err := ValidateHexID(id)
 	if err != nil {
@@ -333,21 +399,13 @@ func (m *Manager) verifiedProfileAction(
 		return ActionResult{}, fmt.Errorf("%w: expected %s got %s", ErrProfileNotFound, exp, validID)
 	}
 	var res ActionResult
-	err = m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string) error {
+	err = m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader) error {
 		chip, _, err := m.verifyChipAndProfileLocked(ctx, reader, ifid, vt, validID)
 		if err != nil {
 			return err
 		}
 		res.EID = chip.EID
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if vt.ValidateBeforeMutate != nil {
-			if err := vt.ValidateBeforeMutate(); err != nil {
-				return err
-			}
-		}
-		if err := ctx.Err(); err != nil {
+		if err := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, validID); err != nil {
 			return err
 		}
 		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, proxyID, vt.ISDRAID, timeout, args...)
@@ -363,7 +421,7 @@ func (m *Manager) verifiedProfileAction(
 		res.Message = okMsg
 		res.Data = data
 		if postFn != nil {
-			postFn(reader, ifid, &res)
+			postFn(reader, ifid, baseline, chip.EID, &res)
 		}
 		return nil
 	})
@@ -411,9 +469,13 @@ func (m *Manager) VerifiedDeleteProfile(ctx context.Context, vt VerifiedTarget, 
 	if err != nil {
 		return ActionResult{}, err
 	}
-	var post func(pcsc.ReaderInfo, string, *ActionResult)
+	var post func(pcsc.ReaderInfo, string, pcsc.RawReader, string, *ActionResult)
 	if autoProcessNotification {
-		post = func(reader pcsc.ReaderInfo, ifid string, res *ActionResult) {
+		post = func(reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader, verifiedEID string, res *ActionResult) {
+			if checkErr := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, verifiedEID, ""); checkErr != nil {
+				res.NotificationWarning = fmt.Sprintf("跳过自动通知处理：目标芯片状态已变化或不可用 (%v)", checkErr)
+				return
+			}
 			if _, nProg, _, nErr := m.execLPACLocked(ctx, reader, ifid, proxyID, vt.ISDRAID, 60*time.Second, "notification", "process", "-a", "-r"); nErr != nil {
 				res.NotificationWarning = nErr.Error()
 			} else {
@@ -437,21 +499,13 @@ func (m *Manager) VerifiedProcessNotifications(ctx context.Context, vt VerifiedT
 		return ActionResult{}, errors.New("specify seq number or all=true")
 	}
 	var res ActionResult
-	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string) error {
+	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader) error {
 		chip, _, err := m.verifyChipAndProfileLocked(ctx, reader, ifid, vt, "")
 		if err != nil {
 			return err
 		}
 		res.EID = chip.EID
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if vt.ValidateBeforeMutate != nil {
-			if err := vt.ValidateBeforeMutate(); err != nil {
-				return err
-			}
-		}
-		if err := ctx.Err(); err != nil {
+		if err := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, ""); err != nil {
 			return err
 		}
 		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, proxyID, vt.ISDRAID, 90*time.Second, args...)
@@ -481,21 +535,13 @@ func (m *Manager) VerifiedRemoveNotifications(ctx context.Context, vt VerifiedTa
 		return ActionResult{}, errors.New("specify seq number or all=true")
 	}
 	var res ActionResult
-	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string) error {
+	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader) error {
 		chip, _, err := m.verifyChipAndProfileLocked(ctx, reader, ifid, vt, "")
 		if err != nil {
 			return err
 		}
 		res.EID = chip.EID
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if vt.ValidateBeforeMutate != nil {
-			if err := vt.ValidateBeforeMutate(); err != nil {
-				return err
-			}
-		}
-		if err := ctx.Err(); err != nil {
+		if err := m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, ""); err != nil {
 			return err
 		}
 		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, "", vt.ISDRAID, 30*time.Second, args...)

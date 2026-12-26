@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -16,6 +17,8 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/google/uuid"
 )
+
+var ErrCallIDMismatch = errors.New("imscore: call id mismatch")
 
 type CallState struct {
 	State                string `json:"state"`
@@ -1178,7 +1181,15 @@ func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 }
 
 func (c *callRuntime) answer(ctx context.Context) error {
+	return c.answerForCall(ctx, "")
+}
+
+func (c *callRuntime) answerForCall(ctx context.Context, expectedCallID string) error {
 	c.mu.Lock()
+	if exp := strings.TrimSpace(expectedCallID); exp != "" && c.state.CallID != exp {
+		c.mu.Unlock()
+		return ErrCallIDMismatch
+	}
 	req, responder, toTag := c.incoming, c.respond, c.incomingToTag
 	if req == nil || responder == nil {
 		c.mu.Unlock()
@@ -1340,23 +1351,39 @@ func (c *callRuntime) clearIncomingAnswerReservation(req *sip.Request) {
 }
 
 func (c *callRuntime) reject(code int, reason string) error {
+	return c.rejectForCall(code, reason, "")
+}
+
+func (c *callRuntime) rejectForCall(code int, reason, expectedCallID string) error {
 	if code == 0 {
 		code, reason = 486, "Busy Here"
 	}
-	return c.rejectPending(code, reason)
+	return c.rejectPendingForCall(code, reason, expectedCallID)
 }
 
 func (c *callRuntime) rejectPending(code int, reason string) error {
+	return c.rejectPendingForCall(code, reason, "")
+}
+
+func (c *callRuntime) rejectPendingForCall(code int, reason, expectedCallID string) error {
 	c.incomingFinalMu.Lock()
 	defer c.incomingFinalMu.Unlock()
-	return c.rejectPendingLocked(code, reason)
+	return c.rejectPendingLockedForCall(code, reason, expectedCallID)
 }
 
 // rejectPendingLocked sends the terminal response for the current inbound
 // INVITE. The caller must hold incomingFinalMu so an explicit decline cannot
 // race a 200 OK or a matching CANCEL.
 func (c *callRuntime) rejectPendingLocked(code int, reason string) error {
+	return c.rejectPendingLockedForCall(code, reason, "")
+}
+
+func (c *callRuntime) rejectPendingLockedForCall(code int, reason, expectedCallID string) error {
 	c.mu.Lock()
+	if exp := strings.TrimSpace(expectedCallID); exp != "" && c.state.CallID != exp {
+		c.mu.Unlock()
+		return ErrCallIDMismatch
+	}
 	req, responder, toTag, callID := c.incoming, c.respond, c.incomingToTag, c.state.CallID
 	c.stopIncomingTimersLocked()
 	c.mu.Unlock()
@@ -1374,7 +1401,15 @@ func (c *callRuntime) rejectPendingLocked(code int, reason string) error {
 }
 
 func (c *callRuntime) hangup(ctx context.Context) error {
+	return c.hangupForCall(ctx, "")
+}
+
+func (c *callRuntime) hangupForCall(ctx context.Context, expectedCallID string) error {
 	c.mu.Lock()
+	if exp := strings.TrimSpace(expectedCallID); exp != "" && c.state.CallID != exp {
+		c.mu.Unlock()
+		return ErrCallIDMismatch
+	}
 	state, peer, callID := c.state.State, c.state.Peer, c.state.CallID
 	cseq := c.inviteCSeq
 	switch state {
@@ -2471,6 +2506,18 @@ func dtmfEvent(digit string) (byte, bool) {
 }
 
 func (c *callRuntime) sendDTMF(ctx context.Context, digit string) error {
+	return c.sendDTMFForCall(ctx, "", digit)
+}
+
+func (c *callRuntime) sendDTMFForCall(ctx context.Context, expectedCallID, digit string) error {
+	if exp := strings.TrimSpace(expectedCallID); exp != "" {
+		c.mu.Lock()
+		curID := c.state.CallID
+		c.mu.Unlock()
+		if curID != exp {
+			return ErrCallIDMismatch
+		}
+	}
 	event, err := c.resolveDTMFEvent(ctx, digit)
 	if err != nil {
 		return err
@@ -2478,6 +2525,10 @@ func (c *callRuntime) sendDTMF(ctx context.Context, digit string) error {
 	c.dtmfMu.Lock()
 	defer c.dtmfMu.Unlock()
 	c.mu.Lock()
+	if exp := strings.TrimSpace(expectedCallID); exp != "" && c.state.CallID != exp {
+		c.mu.Unlock()
+		return ErrCallIDMismatch
+	}
 	state, media, remote := c.state.State, c.media, c.remoteRTP
 	codec, payloadType, ready := c.state.Codec, c.dtmfPayload, c.dtmfReady
 	c.mu.Unlock()

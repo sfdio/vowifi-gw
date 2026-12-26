@@ -862,6 +862,20 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 				cancel()
 			}
 			m.finalizeDetachedCall(cdr)
+			if rt == nil {
+				s.stateMu.Lock()
+				pending := s.state == StateTeardownPending && s.hwDone != nil
+				if pending {
+					s.deferredProbe = true
+				}
+				s.stateMu.Unlock()
+				if pending {
+					if firstErr == nil {
+						firstErr = ErrTeardownPending
+					}
+					continue
+				}
+			}
 			if stopErr := m.stopRuntimeWithBarrier(ctx, s, rt); stopErr != nil {
 				s.stateMu.Lock()
 				if s.present {
@@ -902,6 +916,17 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 	return firstErr
 }
 
+func (m *ReaderManager) isCardOwner(readerID, iccid string) bool {
+	iccid = strings.TrimSpace(iccid)
+	if iccid == "" {
+		return false
+	}
+	m.mu.RLock()
+	owner := m.activeCardOwner[iccid]
+	m.mu.RUnlock()
+	return owner == readerID
+}
+
 func (m *ReaderManager) handleCardSwap(ctx context.Context, s *readerSlot) error {
 	// Always invalidate and cancel even during LeaseESIM so an in-flight lpac
 	// task cannot submit a write command after physical card replacement.
@@ -910,6 +935,17 @@ func (m *ReaderManager) handleCardSwap(ctx context.Context, s *readerSlot) error
 		cancel()
 	}
 	m.finalizeDetachedCall(cdr)
+	if rt == nil {
+		s.stateMu.Lock()
+		pending := s.state == StateTeardownPending && s.hwDone != nil
+		if pending {
+			s.deferredProbe = true
+		}
+		s.stateMu.Unlock()
+		if pending {
+			return ErrTeardownPending
+		}
+	}
 	if stopErr := m.stopRuntimeWithBarrier(ctx, s, rt); stopErr != nil {
 		s.stateMu.Lock()
 		if s.present {
@@ -1088,6 +1124,17 @@ func (m *ReaderManager) stopRuntimeWithBarrier(ctx context.Context, s *readerSlo
 	if err != nil {
 		return err
 	}
+	return m.finishStopWithHeldBarrier(ctx, s, rt, release)
+}
+
+func (m *ReaderManager) finishStopWithHeldBarrier(ctx context.Context, s *readerSlot, rt *readerRuntime, release func()) error {
+	if rt == nil {
+		release()
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	done := make(chan error, 1)
 	go func() {
 		err := rt.stopEngineOnce()
@@ -1167,6 +1214,10 @@ func (m *ReaderManager) ProbeSlot(ctx context.Context, readerID string) error {
 	if s.lease == LeaseCall {
 		s.stateMu.Unlock()
 		return ErrCallInProgress
+	}
+	if s.lease == LeaseReconfig {
+		s.stateMu.Unlock()
+		return ErrSlotBusy
 	}
 	s.opGen++
 	opGen := s.opGen
@@ -1408,7 +1459,12 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 	if err != nil {
 		return err
 	}
-	defer releaseHW()
+	transferredBarrier := false
+	defer func() {
+		if !transferredBarrier {
+			releaseHW()
+		}
+	}()
 
 	if opCtx.Err() != nil {
 		return opCtx.Err()
@@ -1456,6 +1512,12 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 	if pErr != nil {
 		s.setWaitingProxy(opGen, proxyName, resolvedMode, reason)
 		return nil
+	}
+
+	// Confirm ownership before creating an engine instance.
+	if !m.isCardOwner(s.id, card.ICCID) {
+		s.setStateIfOpGen(opGen, StateDuplicateICCIDConflict, ErrDuplicateICCID.Error())
+		return ErrDuplicateICCID
 	}
 
 	// Pre-Start check under stateMu before launching Engine.Start without locks.
@@ -1543,6 +1605,13 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 			s.state = StateError
 			s.lastError = startErr.Error()
 			s.updatedAt = m.now()
+		} else if startErr == nil && (s.state == StateReady || s.state == StateStarting || s.state == StateRegistering) {
+			if s.present {
+				s.state = StateStandby
+			} else {
+				s.state = StateEmpty
+			}
+			s.updatedAt = m.now()
 		}
 	} else if s.state == StateStarting {
 		s.state = StateRegistering
@@ -1558,8 +1627,12 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 		return startErr
 	}
 	if !valid {
-		_ = rt.stopEngineOnce()
+		transferredBarrier = true
+		stopErr := m.finishStopWithHeldBarrier(context.Background(), s, rt, releaseHW)
 		m.publishSnapshot(s)
+		if stopErr != nil {
+			return fmt.Errorf("%w: %v", context.Canceled, stopErr)
+		}
 		return context.Canceled
 	}
 	m.publishSnapshot(s)
@@ -1593,6 +1666,17 @@ func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard R
 		return StopResult{}, err
 	}
 	s.stateMu.Lock()
+	peekState := s.state
+	peekICCID := s.verifiedICCID
+	s.stateMu.Unlock()
+	if peekState == StateDuplicateICCIDConflict {
+		return StopResult{}, ErrDuplicateICCID
+	}
+	if peekICCID != "" && !strings.HasPrefix(peekICCID, "unassigned:") && !m.isCardOwner(s.id, peekICCID) {
+		return StopResult{}, ErrDuplicateICCID
+	}
+
+	s.stateMu.Lock()
 	if s.state == StateTeardownPending && s.hwDone != nil {
 		s.stateMu.Unlock()
 		return StopResult{}, ErrTeardownPending
@@ -1601,19 +1685,29 @@ func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard R
 		s.stateMu.Unlock()
 		return StopResult{}, err
 	}
+	if s.state == StateDuplicateICCIDConflict {
+		s.stateMu.Unlock()
+		return StopResult{}, ErrDuplicateICCID
+	}
 	if s.lease == LeaseESIM {
 		s.stateMu.Unlock()
 		return StopResult{}, ErrSlotBusyESIM
 	}
+	if s.lease == LeaseReconfig {
+		s.stateMu.Unlock()
+		return StopResult{}, ErrSlotBusy
+	}
 	targetICCID := s.verifiedICCID
 	targetPolicyVer := s.verifiedPolicyVersion
 	s.opGen++
+	opGen := s.opGen
 	ver := s.slotVersionLocked()
 	cancel := s.opCancel
 	s.opCancel = nil
 	rt := s.runtime
 	s.runtime = nil
-	s.lease = LeaseNone
+	s.lease = LeaseReconfig
+	s.leaseOpGen = opGen
 	s.leaseSessionID = ""
 	s.pendingReconnect = false
 	s.manualHoldICCID = targetICCID
@@ -1628,6 +1722,16 @@ func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard R
 	}
 	s.stateMu.Unlock()
 
+	defer func() {
+		s.stateMu.Lock()
+		if s.lease == LeaseReconfig && s.leaseOpGen == opGen {
+			s.lease = LeaseNone
+			s.leaseOpGen = 0
+		}
+		s.stateMu.Unlock()
+		m.publishSnapshot(s)
+	}()
+
 	if cancel != nil {
 		cancel()
 	}
@@ -1640,29 +1744,33 @@ func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard R
 	var newPolicyVer int64
 	persisted := false
 	if targetICCID != "" && !strings.HasPrefix(targetICCID, "unassigned:") {
-		expectedVer := targetPolicyVer
-		if guard.ExpectedPolicyVersion != nil {
-			expectedVer = *guard.ExpectedPolicyVersion
-		}
-		if expectedVer <= 0 {
-			if cur, gErr := m.store.GetSimCard(targetICCID); gErr == nil {
-				expectedVer = cur.PolicyVersion
-			} else {
-				persistErr = gErr
+		if !m.isCardOwner(s.id, targetICCID) {
+			persistErr = ErrDuplicateICCID
+		} else {
+			expectedVer := targetPolicyVer
+			if guard.ExpectedPolicyVersion != nil {
+				expectedVer = *guard.ExpectedPolicyVersion
 			}
-		}
-		if persistErr == nil {
-			nv, sErr := m.store.SetCardAutoStartChecked(targetICCID, false, expectedVer)
-			if sErr != nil {
-				persistErr = sErr
-			} else {
-				persisted = true
-				newPolicyVer = nv
-				s.stateMu.Lock()
-				if s.verifiedICCID == targetICCID {
-					s.verifiedPolicyVersion = nv
+			if expectedVer <= 0 {
+				if cur, gErr := m.store.GetSimCard(targetICCID); gErr == nil {
+					expectedVer = cur.PolicyVersion
+				} else {
+					persistErr = gErr
 				}
-				s.stateMu.Unlock()
+			}
+			if persistErr == nil {
+				nv, sErr := m.store.SetCardAutoStartChecked(targetICCID, false, expectedVer)
+				if sErr != nil {
+					persistErr = sErr
+				} else {
+					persisted = true
+					newPolicyVer = nv
+					s.stateMu.Lock()
+					if s.verifiedICCID == targetICCID {
+						s.verifiedPolicyVersion = nv
+					}
+					s.stateMu.Unlock()
+				}
 			}
 		}
 	}
@@ -1673,7 +1781,6 @@ func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard R
 			stopErr = wErr
 		}
 	}
-	m.publishSnapshot(s)
 
 	res := StopResult{
 		SlotVersion:   ver,
@@ -1727,6 +1834,10 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 		s.stateMu.Unlock()
 		return ErrCallInProgress
 	}
+	if s.lease == LeaseReconfig {
+		s.stateMu.Unlock()
+		return ErrSlotBusy
+	}
 	if s.lease != LeaseNone {
 		s.stateMu.Unlock()
 		return ErrSlotBusy
@@ -1745,6 +1856,9 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 	sel := s.selector
 	s.stateMu.Unlock()
 
+	if !m.isCardOwner(s.id, iccid) {
+		return ErrDuplicateICCID
+	}
 	if expectedVer <= 0 {
 		cur, gErr := m.store.GetSimCard(iccid)
 		if gErr != nil {
@@ -1773,6 +1887,10 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 	if s.lease == LeaseCall {
 		s.stateMu.Unlock()
 		return ErrCallInProgress
+	}
+	if s.lease == LeaseReconfig {
+		s.stateMu.Unlock()
+		return ErrSlotBusy
 	}
 	if s.lease != LeaseNone {
 		s.stateMu.Unlock()
@@ -1829,12 +1947,18 @@ func (m *ReaderManager) stopSlotWithoutPersist(ctx context.Context, s *readerSlo
 		s.stateMu.Unlock()
 		return ErrSlotBusyESIM
 	}
+	if s.lease == LeaseReconfig {
+		s.stateMu.Unlock()
+		return ErrSlotBusy
+	}
 	s.opGen++
+	opGen := s.opGen
 	oldCancel := s.opCancel
 	s.opCancel = nil
 	rt := s.runtime
 	s.runtime = nil
-	s.lease = LeaseNone
+	s.lease = LeaseReconfig
+	s.leaseOpGen = opGen
 	s.leaseSessionID = ""
 	s.pendingReconnect = false
 	s.waitingReason = ""
@@ -1856,6 +1980,16 @@ func (m *ReaderManager) stopSlotWithoutPersist(ctx context.Context, s *readerSlo
 	}
 	s.stateMu.Unlock()
 
+	defer func() {
+		s.stateMu.Lock()
+		if s.lease == LeaseReconfig && s.leaseOpGen == opGen {
+			s.lease = LeaseNone
+			s.leaseOpGen = 0
+		}
+		s.stateMu.Unlock()
+		m.publishSnapshot(s)
+	}()
+
 	if oldCancel != nil {
 		oldCancel()
 	}
@@ -1869,7 +2003,6 @@ func (m *ReaderManager) stopSlotWithoutPersist(ctx context.Context, s *readerSlo
 			stopErr = wErr
 		}
 	}
-	m.publishSnapshot(s)
 	return stopErr
 }
 
@@ -1900,6 +2033,14 @@ func (m *ReaderManager) UpdateCardPolicy(ctx context.Context, iccid string, expe
 	s.verifiedPolicyVersion = updated.PolicyVersion
 	state := s.state
 	lease := s.lease
+	clearedReview := false
+	if !updated.NeedsReview && s.state == StateNeedsReview && s.lease == LeaseNone && s.present {
+		s.state = StateStandby
+		s.lastError = ""
+		s.updatedAt = m.now()
+		state = StateStandby
+		clearedReview = true
+	}
 	if updated.NeedsReview {
 		s.stateMu.Unlock()
 		_ = m.stopSlotWithoutPersist(ctx, s, StateNeedsReview, false)
@@ -1917,8 +2058,12 @@ func (m *ReaderManager) UpdateCardPolicy(ctx context.Context, iccid string, expe
 		m.publishSnapshot(s)
 		return updated, nil
 	}
-	needWake := updated.AutoStart && (state == StateWaitingProxy || (connChanged && (state == StateReady || state == StateRegistering || state == StateStarting)))
+	needWake := updated.AutoStart && !s.isManualHoldForLocked(updated.ICCID) &&
+		(clearedReview || state == StateWaitingProxy || (connChanged && (state == StateReady || state == StateRegistering || state == StateStarting)))
 	s.stateMu.Unlock()
+	if clearedReview {
+		m.publishSnapshot(s)
+	}
 	if needWake {
 		m.triggerCardStartAsync(ctx, s, updated)
 	}
@@ -2351,16 +2496,19 @@ func (rt *readerRuntime) OnEvent(eventJSON string) {
 	}
 
 	var (
-		notifyIncoming *CallSessionHandle
-		incomingDone   chan struct{}
-		callEvent      *sipbridge.CallEvent
-		targetSub      *callEventSub
-		termSub        *callEventSub
-		endedSessionID string
-		persistRec     *store.V2CallRecord
-		terminal       bool
-		newSlotState   ReaderState
-		updateSlot     bool
+		notifyIncoming      *CallSessionHandle
+		incomingDone        chan struct{}
+		callEvent           *sipbridge.CallEvent
+		targetSub           *callEventSub
+		termSub             *callEventSub
+		endedSessionID      string
+		supersededSessionID string
+		supersededSub       *callEventSub
+		supersededCDR       *store.V2CallRecord
+		persistRec          *store.V2CallRecord
+		terminal            bool
+		newSlotState        ReaderState
+		updateSlot          bool
 	)
 
 	rt.slot.stateMu.Lock()
@@ -2452,6 +2600,39 @@ func (rt *readerRuntime) OnEvent(eventJSON string) {
 			call.State = termState
 			normState = termState
 			callID = strings.TrimSpace(call.CallID)
+		}
+		if isActiveReaderCallState(normState) && callID != "" && rt.activeCallID != "" && callID != rt.activeCallID {
+			// Missed terminal event between two calls on the same runtime: revoke
+			// the previous session and finalize its CDR before binding the new call.
+			prevActiveID := rt.activeCallID
+			supersededSessionID = rt.activeSessionID
+			supersededSub = rt.callSub
+			rt.callSub = nil
+			rt.activeSessionID = ""
+			rt.activeCallID = ""
+			rt.closeIncomingDoneLocked()
+			rt.recordEndedCallIDLocked(prevActiveID)
+			now := rt.mgr.now()
+			dir := prevCallDir
+			if dir == "" {
+				dir = "out"
+			}
+			supersededCDR = &store.V2CallRecord{
+				CardICCID: rt.cardICCID,
+				ReaderID:  rt.readerID,
+				CallID:    prevActiveID,
+				Direction: dir,
+				Peer:      prevCallPeer,
+				State:     "ended",
+				Codec:     prevCallCodec,
+				Reason:    "superseded by new call",
+				StartedAt: now,
+				EndedAt:   &now,
+			}
+			if rt.slot.lease == LeaseCall && (supersededSessionID == "" || rt.slot.leaseSessionID == supersededSessionID) {
+				rt.slot.lease = LeaseNone
+				rt.slot.leaseSessionID = ""
+			}
 		}
 		if isActiveReaderCallState(normState) && callID != "" && rt.activeSessionID != "" && rt.activeCallID == "" {
 			rt.activeCallID = callID
@@ -2579,6 +2760,16 @@ func (rt *readerRuntime) OnEvent(eventJSON string) {
 	rt.mu.Unlock()
 	rt.slot.stateMu.Unlock()
 
+	if supersededSessionID != "" {
+		rt.mgr.deleteSession(supersededSessionID)
+	}
+	if supersededCDR != nil {
+		rt.mgr.finalizeDetachedCall(supersededCDR)
+	}
+	if supersededSub != nil {
+		supersededSub.emit(sipbridge.CallEvent{State: "ended", Reason: "superseded by new call"})
+		supersededSub.close()
+	}
 	if notifyIncoming != nil {
 		rt.mgr.registerSession(notifyIncoming)
 	}

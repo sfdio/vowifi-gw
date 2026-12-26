@@ -776,6 +776,7 @@ func (e *Engine) Command(requestJSON string) (string, error) {
 		Text       string `json:"text"`
 		Peer       string `json:"peer"`
 		Digit      string `json:"digit"`
+		CallID     string `json:"call_id"`
 	}
 	if err := json.Unmarshal([]byte(requestJSON), &request); err != nil {
 		return "", err
@@ -858,13 +859,13 @@ func (e *Engine) Command(requestJSON string) (string, error) {
 	case "dial":
 		err = service.DialCall(ctx, request.Peer)
 	case "answer":
-		err = service.AnswerCall(ctx)
+		err = service.AnswerCallFor(ctx, request.CallID)
 	case "reject":
-		err = service.RejectCall()
+		err = service.RejectCallFor(request.CallID)
 	case "hangup":
-		err = service.HangupCall(ctx)
+		err = service.HangupCallFor(ctx, request.CallID)
 	case "dtmf":
-		err = service.SendCallDTMF(ctx, request.Digit)
+		err = service.SendCallDTMFFor(ctx, request.CallID, request.Digit)
 	default:
 		return "", errors.New("unknown VoWiFi command")
 	}

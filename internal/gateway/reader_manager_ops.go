@@ -51,13 +51,28 @@ func (m *ReaderManager) terminateRuntimeSessions(rt *readerRuntime, reason strin
 }
 
 func (m *ReaderManager) lookupActiveSession(sessionID string) (*CallSessionHandle, error) {
+	h, _, err := m.lookupActiveSessionWithCallID(sessionID)
+	return h, err
+}
+
+func (m *ReaderManager) lookupActiveSessionWithCallID(sessionID string) (*CallSessionHandle, string, error) {
 	m.mu.RLock()
 	h, ok := m.sessions[strings.TrimSpace(sessionID)]
 	m.mu.RUnlock()
 	if !ok || h == nil || h.Runtime == nil || !h.Runtime.isCurrentOwner() {
-		return nil, ErrSessionEnded
+		return nil, "", ErrSessionEnded
 	}
-	return h, nil
+	h.Runtime.mu.RLock()
+	stillActive := h.Runtime.activeSessionID == h.SessionID
+	expectedCallID := strings.TrimSpace(h.Runtime.activeCallID)
+	if expectedCallID == "" {
+		expectedCallID = strings.TrimSpace(h.IMSCallID)
+	}
+	h.Runtime.mu.RUnlock()
+	if !stillActive {
+		return nil, "", ErrSessionEnded
+	}
+	return h, expectedCallID, nil
 }
 
 // eligibleIncomingExtensions implements dual-mode incoming routing:
@@ -264,11 +279,15 @@ func (m *ReaderManager) Answer(ctx context.Context, extID string) (sipbridge.PCM
 }
 
 func (m *ReaderManager) AnswerSession(_ context.Context, sessionID string) (sipbridge.PCMStream, error) {
-	h, err := m.lookupActiveSession(sessionID)
+	h, expectedCallID, err := m.lookupActiveSessionWithCallID(sessionID)
 	if err != nil {
 		return nil, err
 	}
-	req, _ := json.Marshal(map[string]any{"action": "answer"})
+	payload := map[string]any{"action": "answer"}
+	if expectedCallID != "" {
+		payload["call_id"] = expectedCallID
+	}
+	req, _ := json.Marshal(payload)
 	if _, err := h.Runtime.engine.Command(string(req)); err != nil {
 		return nil, err
 	}
@@ -299,11 +318,15 @@ func extractCallStateFromResp(resp string) string {
 }
 
 func (m *ReaderManager) RejectSession(sessionID string) error {
-	h, err := m.lookupActiveSession(sessionID)
+	h, expectedCallID, err := m.lookupActiveSessionWithCallID(sessionID)
 	if err != nil {
 		return err
 	}
-	req, _ := json.Marshal(map[string]any{"action": "reject"})
+	payload := map[string]any{"action": "reject"}
+	if expectedCallID != "" {
+		payload["call_id"] = expectedCallID
+	}
+	req, _ := json.Marshal(payload)
 	resp, cmdErr := h.Runtime.engine.Command(string(req))
 	if cmdErr != nil {
 		return cmdErr
@@ -331,11 +354,15 @@ func (m *ReaderManager) Hangup(_ context.Context, extID string) error {
 }
 
 func (m *ReaderManager) HangupSession(sessionID string) error {
-	h, err := m.lookupActiveSession(sessionID)
+	h, expectedCallID, err := m.lookupActiveSessionWithCallID(sessionID)
 	if err != nil {
 		return err
 	}
-	req, _ := json.Marshal(map[string]any{"action": "hangup"})
+	payload := map[string]any{"action": "hangup"}
+	if expectedCallID != "" {
+		payload["call_id"] = expectedCallID
+	}
+	req, _ := json.Marshal(payload)
 	resp, cmdErr := h.Runtime.engine.Command(string(req))
 	if cmdErr != nil {
 		return cmdErr
@@ -403,11 +430,15 @@ func (m *ReaderManager) SendDTMF(_ context.Context, extID, digit string) error {
 }
 
 func (m *ReaderManager) SendDTMFSession(sessionID, digit string) error {
-	h, err := m.lookupActiveSession(sessionID)
+	h, expectedCallID, err := m.lookupActiveSessionWithCallID(sessionID)
 	if err != nil {
 		return err
 	}
-	req, _ := json.Marshal(map[string]any{"action": "dtmf", "digit": digit})
+	payload := map[string]any{"action": "dtmf", "digit": digit}
+	if expectedCallID != "" {
+		payload["call_id"] = expectedCallID
+	}
+	req, _ := json.Marshal(payload)
 	_, err = h.Runtime.engine.Command(string(req))
 	return err
 }
@@ -470,7 +501,7 @@ func (m *ReaderManager) SendSMS(_ context.Context, readerID string, guard Reader
 
 // Exclusive verified eSIM orchestration (atomic LeaseESIM + hwDone + re-probe).
 
-func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string, requireProfileID string) (*readerSlot, context.Context, uint64, esim.VerifiedTarget, func() bool, error) {
+func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string, requireProfileID string) (*readerSlot, context.Context, uint64, esim.VerifiedTarget, func() (bool, bool), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -593,10 +624,12 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 		},
 	}
 	m.publishSnapshot(s)
-	cleanup := func() bool {
+	cleanup := func() (bool, bool) {
 		closed := m.isClosed()
 		s.stateMu.Lock()
-		stillValid := opCtx.Err() == nil && s.opGen == opGen && s.lease == LeaseESIM && s.leaseOpGen == opGen && s.present && !closed
+		slotStillOwned := s.opGen == opGen && s.lease == LeaseESIM && s.leaseOpGen == opGen && s.present && !closed
+		canCommitResult := opCtx.Err() == nil && slotStillOwned
+		shouldRecoverSlot := slotStillOwned
 		if s.lease == LeaseESIM && s.leaseOpGen == opGen {
 			s.lease = LeaseNone
 			s.leaseOpGen = 0
@@ -614,7 +647,7 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 		opCancel()
 		releaseHW()
 		m.publishSnapshot(s)
-		return stillValid
+		return canCommitResult, shouldRecoverSlot
 	}
 	return s, opCtx, opGen, vt, cleanup, nil
 }
@@ -637,13 +670,16 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 		return esim.Overview{}, err
 	}
 	ov, opErr := m.esim.VerifiedOverview(opCtx, vt.Selector, vt.ISDRAID)
-	valid := cleanup()
-	if !valid {
+	canCommit, shouldRecover := cleanup()
+	if !canCommit {
 		if opErr == nil {
 			opErr = opCtx.Err()
 			if opErr == nil {
 				opErr = ErrTargetConflict
 			}
+		}
+		if shouldRecover {
+			m.reprobeAfterESIM(s)
 		}
 		return esim.Overview{}, opErr
 	}
@@ -656,7 +692,9 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 		}
 		s.stateMu.Unlock()
 	}
-	m.reprobeAfterESIM(s)
+	if shouldRecover {
+		m.reprobeAfterESIM(s)
+	}
 	return ov, opErr
 }
 
@@ -666,13 +704,16 @@ func (m *ReaderManager) ESIMDownload(ctx context.Context, readerID string, guard
 		return esim.ActionResult{}, err
 	}
 	res, opErr := m.esim.VerifiedDownload(opCtx, vt, req)
-	valid := cleanup()
-	if !valid {
+	canCommit, shouldRecover := cleanup()
+	if !canCommit {
 		if opErr == nil {
 			opErr = opCtx.Err()
 			if opErr == nil {
 				opErr = ErrTargetConflict
 			}
+		}
+		if shouldRecover {
+			m.reprobeAfterESIM(s)
 		}
 		return res, opErr
 	}
@@ -683,7 +724,9 @@ func (m *ReaderManager) ESIMDownload(ctx context.Context, readerID string, guard
 		}
 		s.stateMu.Unlock()
 	}
-	m.reprobeAfterESIM(s)
+	if shouldRecover {
+		m.reprobeAfterESIM(s)
+	}
 	return res, opErr
 }
 
@@ -696,17 +739,16 @@ func (m *ReaderManager) ESIMEnableProfile(ctx context.Context, readerID string, 
 		return esim.ActionResult{}, err
 	}
 	res, opErr := m.esim.VerifiedEnableProfile(opCtx, vt, profileID, refresh)
-	valid := cleanup()
-	if !valid {
+	canCommit, shouldRecover := cleanup()
+	if !canCommit && opErr == nil {
+		opErr = opCtx.Err()
 		if opErr == nil {
-			opErr = opCtx.Err()
-			if opErr == nil {
-				opErr = ErrTargetConflict
-			}
+			opErr = ErrTargetConflict
 		}
-		return res, opErr
 	}
-	m.reprobeAfterESIM(s)
+	if shouldRecover {
+		m.reprobeAfterESIM(s)
+	}
 	return res, opErr
 }
 
@@ -719,17 +761,16 @@ func (m *ReaderManager) ESIMDisableProfile(ctx context.Context, readerID string,
 		return esim.ActionResult{}, err
 	}
 	res, opErr := m.esim.VerifiedDisableProfile(opCtx, vt, profileID, refresh)
-	valid := cleanup()
-	if !valid {
+	canCommit, shouldRecover := cleanup()
+	if !canCommit && opErr == nil {
+		opErr = opCtx.Err()
 		if opErr == nil {
-			opErr = opCtx.Err()
-			if opErr == nil {
-				opErr = ErrTargetConflict
-			}
+			opErr = ErrTargetConflict
 		}
-		return res, opErr
 	}
-	m.reprobeAfterESIM(s)
+	if shouldRecover {
+		m.reprobeAfterESIM(s)
+	}
 	return res, opErr
 }
 
@@ -742,17 +783,16 @@ func (m *ReaderManager) ESIMDeleteProfile(ctx context.Context, readerID string, 
 		return esim.ActionResult{}, err
 	}
 	res, opErr := m.esim.VerifiedDeleteProfile(opCtx, vt, profileID, proxyID, autoProcessNotification)
-	valid := cleanup()
-	if !valid {
+	canCommit, shouldRecover := cleanup()
+	if !canCommit && opErr == nil {
+		opErr = opCtx.Err()
 		if opErr == nil {
-			opErr = opCtx.Err()
-			if opErr == nil {
-				opErr = ErrTargetConflict
-			}
+			opErr = ErrTargetConflict
 		}
-		return res, opErr
 	}
-	m.reprobeAfterESIM(s)
+	if shouldRecover {
+		m.reprobeAfterESIM(s)
+	}
 	return res, opErr
 }
 
@@ -765,17 +805,16 @@ func (m *ReaderManager) ESIMSetNickname(ctx context.Context, readerID string, gu
 		return esim.ActionResult{}, err
 	}
 	res, opErr := m.esim.VerifiedSetNickname(opCtx, vt, profileID, nickname)
-	valid := cleanup()
-	if !valid {
+	canCommit, shouldRecover := cleanup()
+	if !canCommit && opErr == nil {
+		opErr = opCtx.Err()
 		if opErr == nil {
-			opErr = opCtx.Err()
-			if opErr == nil {
-				opErr = ErrTargetConflict
-			}
+			opErr = ErrTargetConflict
 		}
-		return res, opErr
 	}
-	m.reprobeAfterESIM(s)
+	if shouldRecover {
+		m.reprobeAfterESIM(s)
+	}
 	return res, opErr
 }
 
@@ -785,17 +824,16 @@ func (m *ReaderManager) ESIMProcessNotifications(ctx context.Context, readerID s
 		return esim.ActionResult{}, err
 	}
 	res, opErr := m.esim.VerifiedProcessNotifications(opCtx, vt, seq, all, remove, proxyID)
-	valid := cleanup()
-	if !valid {
+	canCommit, shouldRecover := cleanup()
+	if !canCommit && opErr == nil {
+		opErr = opCtx.Err()
 		if opErr == nil {
-			opErr = opCtx.Err()
-			if opErr == nil {
-				opErr = ErrTargetConflict
-			}
+			opErr = ErrTargetConflict
 		}
-		return res, opErr
 	}
-	m.reprobeAfterESIM(s)
+	if shouldRecover {
+		m.reprobeAfterESIM(s)
+	}
 	return res, opErr
 }
 
@@ -805,16 +843,15 @@ func (m *ReaderManager) ESIMRemoveNotifications(ctx context.Context, readerID st
 		return esim.ActionResult{}, err
 	}
 	res, opErr := m.esim.VerifiedRemoveNotifications(opCtx, vt, seq, all)
-	valid := cleanup()
-	if !valid {
+	canCommit, shouldRecover := cleanup()
+	if !canCommit && opErr == nil {
+		opErr = opCtx.Err()
 		if opErr == nil {
-			opErr = opCtx.Err()
-			if opErr == nil {
-				opErr = ErrTargetConflict
-			}
+			opErr = ErrTargetConflict
 		}
-		return res, opErr
 	}
-	m.reprobeAfterESIM(s)
+	if shouldRecover {
+		m.reprobeAfterESIM(s)
+	}
 	return res, opErr
 }

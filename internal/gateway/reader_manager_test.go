@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1137,5 +1138,290 @@ func TestStartRollbackCallsEngineStopAtMostOnce(t *testing.T) {
 	}
 	if card, err := v2.GetSimCard(rmCardA); err != nil || card.AutoStart {
 		t.Fatalf("expected auto_start=false persisted, card=%+v err=%v", card, err)
+	}
+}
+
+type rmTeardownSignalEngine struct {
+	*rmFakeEngine
+	done chan struct{}
+}
+
+func (e *rmTeardownSignalEngine) TeardownDone() <-chan struct{} { return e.done }
+
+func TestStage2StartRollbackBarrierAndTeardownDone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	exitCh := make(chan struct{})
+	closed := false
+	defer func() {
+		if !closed {
+			close(exitCh)
+		}
+	}()
+	var starts, stops atomic.Int32
+	v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+		TeardownTimeout: 120 * time.Millisecond,
+		EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+			e := &rmFakeEngine{host: h}
+			e.startHook = func(string) error {
+				if starts.Add(1) == 1 {
+					cancel()
+				}
+				return nil
+			}
+			e.stopHook = func() error {
+				if stops.Add(1) == 1 {
+					return errors.New("VoWiFi teardown is still pending")
+				}
+				return nil
+			}
+			return &rmTeardownSignalEngine{rmFakeEngine: e, done: exitCh}
+		},
+	})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardB, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardA, mcc: "310", mnc: "280"}})
+	if err := rm.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchReaderAdded, Reader: b.readers[0]}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled first start, got %v", err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 3}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardB, mcc: "310", mnc: "280"}})
+	if err := rm.HandleWatchEvent(context.Background(), pcsc.WatchEvent{Type: pcsc.WatchCardSwapped, Reader: b.readers[0]}); !errors.Is(err, ErrTeardownPending) {
+		t.Fatalf("expected ErrTeardownPending before TeardownDone, got %v", err)
+	}
+	if snap, _ := rm.Snapshot(rid); snap.Registered || starts.Load() != 1 || stops.Load() != 1 {
+		t.Fatalf("expected B blocked before TeardownDone: snap=%+v starts=%d stops=%d", snap, starts.Load(), stops.Load())
+	}
+	close(exitCh)
+	closed = true
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, _ := rm.Snapshot(rid); snap.Registered && snap.ICCID == rmCardB && starts.Load() == 2 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("expected card B to start once after TeardownDone closed")
+}
+
+func TestStage2ManualStopLeaseReconfigBlocksESIM(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "reconfig.db")
+	v2, err := store.OpenV2(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+	lockDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockDB.Close()
+	lockDB.SetMaxOpenConns(1)
+
+	var stops, submits, tooEarly atomic.Int32
+	b := &rmBackend{}
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardA, mcc: "310", mnc: "280"}})
+	esimFake := &rmFakeESIM{enable: func(context.Context, esim.VerifiedTarget, string, bool) (esim.ActionResult, error) {
+		submits.Add(1)
+		if stops.Load() == 0 {
+			tooEarly.Add(1)
+		}
+		return esim.ActionResult{OK: true, EID: "89049032000000000000000000000001"}, nil
+	}}
+	rm := NewReaderManager(v2, pcsc.NewWithBackend(b), ReaderManagerOptions{
+		Proxies:         &rmFakeProxy{},
+		ESIM:            esimFake,
+		TeardownTimeout: 2 * time.Second,
+		EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+			return &rmFakeEngine{host: h, stopHook: func() error { stops.Add(1); return nil }}
+		},
+	})
+	defer rm.Close()
+	ctx := context.Background()
+	if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+		t.Fatal(err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+	slot, err := rm.getSlot(rid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockDB.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	locked := true
+	defer func() {
+		if locked {
+			_, _ = lockDB.Exec("ROLLBACK")
+		}
+	}()
+	stopDone := make(chan error, 1)
+	go func() { _, e := rm.ManualStop(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA}); stopDone <- e }()
+	var ver string
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		slot.stateMu.Lock()
+		if slot.runtime == nil {
+			ver = slot.slotVersionLocked()
+		}
+		slot.stateMu.Unlock()
+		if ver != "" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if ver == "" {
+		t.Fatal("expected ManualStop to reserve reconfig lease while DB locked")
+	}
+	_, esimErr := rm.ESIMEnableProfile(ctx, rid, ReaderTargetGuard{ExpectedSlotVersion: ver, ExpectedEID: "89049032000000000000000000000001", ExpectedProfileID: rmCardB}, "", rmCardB, true)
+	if !errors.Is(esimErr, ErrSlotBusy) {
+		t.Fatalf("expected ErrSlotBusy during ManualStop DB write, got %v", esimErr)
+	}
+	_, _ = lockDB.Exec("ROLLBACK")
+	locked = false
+	if err := <-stopDone; err != nil {
+		t.Fatal(err)
+	}
+	if tooEarly.Load() != 0 || submits.Load() != 0 || stops.Load() != 1 {
+		t.Fatalf("unexpected counts tooEarly=%d submits=%d stops=%d", tooEarly.Load(), submits.Load(), stops.Load())
+	}
+}
+
+func TestStage2MissedTerminalSupersedesSessionAndCDRs(t *testing.T) {
+	v2, b, rm, engMu, engines := newRMTestFixture(t, ReaderManagerOptions{})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardA, mcc: "310", mnc: "280"}})
+	if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+		t.Fatal(err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+	engMu.Lock()
+	eng := (*engines)[0]
+	engMu.Unlock()
+	sidA, err := rm.ManualDial(context.Background(), rid, ReaderTargetGuard{ExpectedICCID: rmCardA}, "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.host.OnEvent(`{"type":"status","phase":"ready","registered":true,"call_ready":true,"call":{"direction":"outgoing","state":"active","call_id":"call-1","peer":"100"}}`)
+	// Next snapshot jumps directly to incoming call-2 without terminal event for call-1.
+	eng.host.OnEvent(`{"type":"status","phase":"ready","registered":true,"call_ready":true,"call":{"direction":"incoming","state":"incoming","call_id":"call-2","peer":"200"}}`)
+	if err := rm.HangupSession(sidA); !errors.Is(err, ErrSessionEnded) {
+		t.Fatalf("expected old session rejected after supersede, got %v", err)
+	}
+	eng.host.OnEvent(`{"type":"status","phase":"ready","registered":true,"call_ready":true,"call":{"direction":"incoming","state":"ended","call_id":"call-2","peer":"200"}}`)
+	if snap, _ := rm.Snapshot(rid); snap.Lease != LeaseNone {
+		t.Fatalf("expected LeaseNone after call-2 ended, got %+v", snap)
+	}
+	calls, err := v2.ListCalls(rmCardA, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := 0
+	for _, c := range calls {
+		if c.EndedAt != nil {
+			ended++
+		}
+	}
+	if ended != 2 {
+		t.Fatalf("expected 2 finished CDRs, got %+v", calls)
+	}
+}
+
+func TestStage2DuplicateOwnerCannotMutateOrStart(t *testing.T) {
+	v2, b, rm, engMu, engines := newRMTestFixture(t, ReaderManagerOptions{})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+	r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true}
+	r2 := pcsc.RawReader{Name: "AK 01 00", USBPath: "1-12", SerialNo: "S2", CardPresent: true}
+	b.set([]pcsc.RawReader{r1, r2}, map[string]*rmSimCard{
+		r1.Name: {iccidHex: rmCardA, mcc: "310", mnc: "280"},
+		r2.Name: {iccidHex: rmCardA, mcc: "310", mnc: "280"},
+	})
+	if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+		t.Fatal(err)
+	}
+	ridSec := readerIDByKey(t, rm, "usb:1-12#0")
+	if _, err := rm.ManualStop(context.Background(), ridSec, ReaderTargetGuard{ExpectedICCID: rmCardA}); !errors.Is(err, ErrDuplicateICCID) {
+		t.Fatalf("expected ErrDuplicateICCID on secondary ManualStop, got %v", err)
+	}
+	if err := rm.ManualStart(context.Background(), ridSec, ReaderTargetGuard{ExpectedICCID: rmCardA}); !errors.Is(err, ErrDuplicateICCID) {
+		t.Fatalf("expected ErrDuplicateICCID on secondary ManualStart, got %v", err)
+	}
+	card, err := v2.GetSimCard(rmCardA)
+	if err != nil || !card.AutoStart {
+		t.Fatalf("owner auto_start modified by secondary slot: card=%+v err=%v", card, err)
+	}
+	engMu.Lock()
+	nEng := len(*engines)
+	engMu.Unlock()
+	if nEng != 1 {
+		t.Fatalf("expected single engine for owner slot only, got %d", nEng)
+	}
+}
+
+func TestStage2CanceledOverviewRecoversOnlineCard(t *testing.T) {
+	entered := make(chan struct{})
+	fakeESIM := &rmFakeESIM{overview: func(ctx context.Context, _ pcsc.Selector, _ string) (esim.Overview, error) {
+		close(entered)
+		<-ctx.Done()
+		return esim.Overview{}, ctx.Err()
+	}}
+	v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{ESIM: fakeESIM})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardA, mcc: "310", mnc: "280"}})
+	if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+		t.Fatal(err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := rm.ESIMOverview(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA}, "")
+		done <- err
+	}()
+	<-entered
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from canceled overview, got %v", err)
+	}
+	snap, _ := rm.Snapshot(rid)
+	if !snap.Registered || snap.ICCID != rmCardA || !snap.AutoStart {
+		t.Fatalf("expected online card recovered after canceled overview, got %+v", snap)
+	}
+}
+
+func TestStage2ClearedNeedsReviewAllowsManualStart(t *testing.T) {
+	v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+	b.set([]pcsc.RawReader{{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}},
+		map[string]*rmSimCard{"AK 00 00": {iccidHex: rmCardA, mcc: "310", mnc: "280"}})
+	if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+		t.Fatal(err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+	yes, no := true, false
+	c, _ := v2.GetSimCard(rmCardA)
+	c, err := rm.UpdateCardPolicy(context.Background(), rmCardA, c.PolicyVersion, store.SimCardPolicyPatch{NeedsReview: &yes, AutoStart: &no})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = rm.UpdateCardPolicy(context.Background(), rmCardA, c.PolicyVersion, store.SimCardPolicyPatch{NeedsReview: &no})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := rm.Snapshot(rid)
+	if snap.State != StateStandby {
+		t.Fatalf("expected standby after clearing needs_review, got %+v", snap)
+	}
+	if err := rm.ManualStart(context.Background(), rid, ReaderTargetGuard{ExpectedICCID: rmCardA, ExpectedSlotVersion: snap.SlotVersion, ExpectedPolicyVersion: &c.PolicyVersion}); err != nil {
+		t.Fatalf("expected ManualStart allowed after clearing needs_review, got %v", err)
+	}
+	if after, _ := rm.Snapshot(rid); !after.Registered {
+		t.Fatalf("expected card registered after ManualStart, got %+v", after)
 	}
 }

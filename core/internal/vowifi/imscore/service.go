@@ -347,6 +347,10 @@ func (s *Service) DialCall(ctx context.Context, peer string) error {
 }
 
 func (s *Service) AnswerCall(ctx context.Context) error {
+	return s.AnswerCallFor(ctx, "")
+}
+
+func (s *Service) AnswerCallFor(ctx context.Context, expectedCallID string) error {
 	op, release, ok := s.acquireOperation(false)
 	if !ok {
 		return fmt.Errorf("IMS voice service not ready")
@@ -357,10 +361,14 @@ func (s *Service) AnswerCall(ctx context.Context) error {
 	}
 	operationCtx, cancel := op.context(ctx)
 	defer cancel()
-	return op.calls.answer(operationCtx)
+	return op.calls.answerForCall(operationCtx, expectedCallID)
 }
 
 func (s *Service) RejectCall() error {
+	return s.RejectCallFor("")
+}
+
+func (s *Service) RejectCallFor(expectedCallID string) error {
 	op, release, ok := s.acquireOperation(false)
 	if !ok {
 		return fmt.Errorf("IMS voice service not ready")
@@ -369,10 +377,14 @@ func (s *Service) RejectCall() error {
 	if op.calls == nil {
 		return fmt.Errorf("IMS voice service not ready")
 	}
-	return op.calls.reject(486, "Busy Here")
+	return op.calls.rejectForCall(486, "Busy Here", expectedCallID)
 }
 
 func (s *Service) HangupCall(ctx context.Context) error {
+	return s.HangupCallFor(ctx, "")
+}
+
+func (s *Service) HangupCallFor(ctx context.Context, expectedCallID string) error {
 	op, release, ok := s.acquireOperation(false)
 	if !ok {
 		return nil
@@ -383,10 +395,14 @@ func (s *Service) HangupCall(ctx context.Context) error {
 	}
 	operationCtx, cancel := op.context(ctx)
 	defer cancel()
-	return op.calls.hangup(operationCtx)
+	return op.calls.hangupForCall(operationCtx, expectedCallID)
 }
 
 func (s *Service) SendCallDTMF(ctx context.Context, digit string) error {
+	return s.SendCallDTMFFor(ctx, "", digit)
+}
+
+func (s *Service) SendCallDTMFFor(ctx context.Context, expectedCallID, digit string) error {
 	op, release, ok := s.acquireOperation(false)
 	if !ok {
 		return fmt.Errorf("IMS voice service not ready")
@@ -397,7 +413,7 @@ func (s *Service) SendCallDTMF(ctx context.Context, digit string) error {
 	}
 	operationCtx, cancel := op.context(ctx)
 	defer cancel()
-	return op.calls.sendDTMF(operationCtx, digit)
+	return op.calls.sendDTMFForCall(operationCtx, expectedCallID, digit)
 }
 
 // DialFax 发起 T.38 传真 SIP INVITE（读卡器路径）。
