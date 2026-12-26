@@ -276,6 +276,8 @@ type readerSlot struct {
 	opCancel              context.CancelFunc
 	hwDone                chan struct{}
 	deferredProbe         bool
+	retryProbeGen         uint64 // consume only from a later full snapshot
+	verifySentGen         uint64
 	deferredReleaseICCIDs []string
 	manualHoldICCID       string
 	lease                 SlotLeaseKind
@@ -866,6 +868,11 @@ func (m *ReaderManager) notifyConflictedCardWaiters(releasedICCIDs []string) {
 }
 
 func (m *ReaderManager) upsertSlotForRaw(raw pcsc.RawReader) (*readerSlot, bool, error) {
+	if raw.IdentityAmbiguous && raw.SharedSlotSerial {
+		if err := m.store.MarkSerialConflict(raw.SerialNo, raw.SlotNo); err != nil {
+			return nil, false, err
+		}
+	}
 	if raw.IdentityAmbiguous || strings.TrimSpace(raw.ReaderKey) == "" {
 		return nil, false, pcsc.ErrAmbiguousReader
 	}
@@ -938,6 +945,7 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 	}
 	seen := make(map[string]bool, len(raw))
 	var toProbe []string
+	retries := make(map[string]uint64)
 	var firstErr error
 	for _, r := range pcsc.ReaderObservations(raw) {
 		if r.ReaderKey == "" && !r.IdentityAmbiguous {
@@ -957,6 +965,9 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 		seen[s.id] = true
 		s.stateMu.Lock()
 		prevPresent := s.present
+		if s.retryProbeGen != 0 && s.retryProbeGen == s.opGen && r.CardPresent && s.lease == LeaseNone {
+			retries[s.id] = s.opGen
+		}
 		prevObs := s.lastObs
 		s.lastObs = keepObservation(prevObs, r)
 		s.present = r.CardPresent
@@ -1023,6 +1034,11 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 	for _, s := range removed {
 		m.handleReaderRemoved(ctx, s)
 	}
+	for id, gen := range retries {
+		if err := m.probeSlot(ctx, id, gen); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	for _, id := range toProbe {
 		if err := m.ProbeSlot(ctx, id); err != nil && firstErr == nil && !errors.Is(err, context.Canceled) {
 			firstErr = err
@@ -1088,6 +1104,8 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		}
 	}
 	switch ev.Type {
+	case pcsc.WatchSerialConflict:
+		return m.store.MarkSerialConflict(r.SerialNo, r.SlotNo)
 	case pcsc.WatchReaderAdded, pcsc.WatchReaderEvidence:
 		s, isNew, err := m.upsertSlotForRaw(r)
 		if err != nil {
@@ -1405,6 +1423,7 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 	oldCancel := s.opCancel
 	opCtx, opCancel := context.WithCancel(ctx)
 	s.opCancel = opCancel
+	s.retryProbeGen = 0
 	rt := s.runtime
 	s.runtime = nil
 	s.lease = LeaseNone
@@ -1423,6 +1442,27 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 	}
 	s.stateMu.Unlock()
 
+	// Do not retry PIN submission or a superseded operation. A fresh
+	// authoritative snapshot may recover an interrupted read-only probe.
+	defer func() {
+		if opCtx.Err() == nil {
+			return
+		}
+		s.stateMu.Lock()
+		abandoned := s.opGen == opGen && s.state == StateProbing && s.present && s.runtime == nil && s.hwDone == nil
+		if abandoned {
+			s.state = StateCardIdentityUnknown
+			s.lastError = opCtx.Err().Error()
+			s.updatedAt = m.now()
+			if s.verifySentGen != opGen {
+				s.retryProbeGen = opGen
+			}
+		}
+		s.stateMu.Unlock()
+		if abandoned {
+			m.publishSnapshot(s)
+		}
+	}()
 	if oldCancel != nil {
 		oldCancel()
 	}
@@ -1743,9 +1783,19 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 		if s.opGen != opGen || !s.present || s.verifiedICCID != card.ICCID || s.isManualHoldForLocked(card.ICCID) || s.verifiedPolicyVersion > latest.PolicyVersion {
 			return ErrTargetConflict
 		}
-		return pCtx.Err()
+		if err := pCtx.Err(); err != nil {
+			return err
+		}
+		s.verifySentGen = opGen
+		return nil
 	}
 	probed, probeErr := m.pcsc.ProbeBoundReaderChecked(pCtx, sel, card.ICCID, card.PIN, beforePIN)
+	if probeErr == nil && strings.TrimSpace(probed.Error) != "" {
+		probeErr = errors.New(probed.Error)
+	}
+	if probeErr == nil && strings.TrimSpace(probed.IMSI) == "" {
+		probeErr = errors.New("gateway: missing live USIM identity")
+	}
 	if probeErr == nil && probed.PINEnabled != nil && *probed.PINEnabled {
 		probeErr = errors.New("gateway: SIM still requires PIN verification")
 	}
@@ -2243,6 +2293,7 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 	oldCancel := s.opCancel
 	opCtx, opCancel := context.WithCancel(ctx)
 	s.opCancel = opCancel
+	s.retryProbeGen = 0
 	rt := s.runtime
 	s.runtime = nil
 	var cdr *store.V2CallRecord
@@ -2460,7 +2511,7 @@ func (m *ReaderManager) UpdateCardPolicy(ctx context.Context, iccid string, expe
 // egress disappeared or changed under Strategy A.
 func (m *ReaderManager) OnProxyConfigChanged(ctx context.Context) []string {
 	// Invalidate lookups in StateProbing too, even if there is no runtime.
-	m.proxyRevision.Add(1)
+	changeRev := m.proxyRevision.Add(1)
 	if m.proxies == nil {
 		return nil
 	}
@@ -2481,7 +2532,7 @@ func (m *ReaderManager) OnProxyConfigChanged(ctx context.Context) []string {
 		iccid := s.verifiedICCID
 		oldAddr := s.proxyAddr
 		oldMode := s.proxyResolved
-		lease := s.lease
+		observedGen := s.opGen
 		manualHold := s.isManualHoldForLocked(iccid)
 		s.stateMu.Unlock()
 
@@ -2497,10 +2548,10 @@ func (m *ReaderManager) OnProxyConfigChanged(ctx context.Context) []string {
 		if st == StateWaitingProxy {
 			if pErr == nil {
 				touched = append(touched, s.id)
-				m.triggerCardStartAsync(ctx, s, card)
+				m.restartIfCurrent(ctx, s, card, observedGen, changeRev)
 			} else {
 				s.stateMu.Lock()
-				if s.state == StateWaitingProxy && s.verifiedICCID == iccid {
+				if s.state == StateWaitingProxy && s.verifiedICCID == iccid && s.opGen == observedGen && changeRev == m.proxyRevision.Load() {
 					s.waitingReason = reason
 					s.proxyName = newName
 					s.proxyResolved = newMode
@@ -2516,24 +2567,30 @@ func (m *ReaderManager) OnProxyConfigChanged(ctx context.Context) []string {
 				continue
 			}
 			touched = append(touched, s.id)
-			if lease == LeaseCall {
-				s.stateMu.Lock()
-				if s.verifiedICCID == iccid {
-					s.pendingReconnect = true
-					s.updatedAt = m.now()
-				}
-				s.stateMu.Unlock()
-				m.publishSnapshot(s)
-				continue
-			}
-			m.triggerCardStartAsync(ctx, s, card)
+			m.restartIfCurrent(ctx, s, card, observedGen, changeRev)
 		}
 	}
 	return touched
 }
 
 func (m *ReaderManager) triggerCardStartAsync(ctx context.Context, s *readerSlot, card store.SimCard) {
+	m.restartIfCurrent(ctx, s, card, 0, 0)
+}
+
+func (m *ReaderManager) restartIfCurrent(ctx context.Context, s *readerSlot, card store.SimCard, observedGen, changeRev uint64) {
 	s.stateMu.Lock()
+	if changeRev != 0 && (s.opGen != observedGen || changeRev != m.proxyRevision.Load()) {
+		s.stateMu.Unlock()
+		return
+	}
+	// Acquire the current lease in the same critical section as restart.
+	if s.lease == LeaseCall && s.verifiedICCID == card.ICCID && !s.isManualHoldForLocked(card.ICCID) {
+		s.pendingReconnect = true
+		s.updatedAt = m.now()
+		s.stateMu.Unlock()
+		m.publishSnapshot(s)
+		return
+	}
 	if s.verifiedICCID != card.ICCID || s.isManualHoldForLocked(card.ICCID) || s.state == StateTeardownPending || s.lease != LeaseNone {
 		s.stateMu.Unlock()
 		return
@@ -2543,6 +2600,7 @@ func (m *ReaderManager) triggerCardStartAsync(ctx context.Context, s *readerSlot
 	oldCancel := s.opCancel
 	opCtx, opCancel := context.WithCancel(ctx)
 	s.opCancel = opCancel
+	s.retryProbeGen = 0
 	rt := s.runtime
 	s.runtime = nil
 	s.pendingReconnect = false

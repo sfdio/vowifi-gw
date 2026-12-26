@@ -3535,3 +3535,561 @@ func TestStage2IBlockedCardRejectsStartAndProbeBoundReader(t *testing.T) {
 		}
 	})
 }
+
+func stage2jCard(t *testing.T, v *store.V2Store, id string) {
+	t.Helper()
+	_, err := v.UpsertSimCard(store.SimCard{ICCID: id, MCC: "310", ProxyMode: "direct", AutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stage2jReader(port string) pcsc.RawReader {
+	return pcsc.RawReader{Name: "Twin 00 00", SerialNo: "TWINS", CardPresent: true, USBPath: port, EventCounter: 1, ATR: []byte{0x3b, 0}}
+}
+
+func TestStage2JWeakSerialConflictPersistsWithoutUSBPath(t *testing.T) {
+	cases := []struct {
+		name     string
+		watch    bool
+		reopen   bool
+		cold     bool
+		strong   bool
+		lastPort string
+	}{
+		{name: "weak_sync", watch: false, reopen: false, cold: false, strong: false, lastPort: ""},
+		{name: "weak_watch", watch: true, reopen: false, cold: false, strong: false, lastPort: ""},
+		{name: "weak_restart", watch: true, reopen: true, cold: false, strong: false, lastPort: ""},
+		{name: "new_usb_restart", watch: false, reopen: true, cold: false, strong: false, lastPort: "1-18"},
+		{name: "new_usb_watch", watch: true, reopen: false, cold: false, strong: false, lastPort: "1-18"},
+		{name: "cold_watch", watch: true, reopen: false, cold: true, strong: false, lastPort: ""},
+		{name: "control_both_paths", watch: true, reopen: true, cold: false, strong: true, lastPort: ""},
+		{name: "control_fresh_port", watch: false, reopen: false, cold: false, strong: true, lastPort: "1-18"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "obs.db")
+			b := &rmBackend{}
+			var mgr *ReaderManager
+			var db *store.V2Store
+			var dials atomic.Int32
+			var onB atomic.Bool
+			open := func() {
+				var err error
+				db, err = store.OpenV2(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mgr = NewReaderManager(db, pcsc.NewWithBackend(b), ReaderManagerOptions{
+					Proxies: &rmFakeProxy{},
+					EngineFactory: func(host mobilecore.Host) VoWiFiEngine {
+						var which string
+						return &rmFakeEngine{
+							host: host,
+							startHook: func(raw string) error {
+								var cfg struct {
+									ICCID string `json:"iccid"`
+								}
+								err := json.Unmarshal([]byte(raw), &cfg)
+								which = cfg.ICCID
+								return err
+							},
+							cmdHook: func(raw string) (string, error) {
+								var msg struct {
+									Action string `json:"action"`
+								}
+								if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+									return "", err
+								}
+								if msg.Action == "dial" {
+									dials.Add(1)
+									onB.Store(which == rmCardB)
+								}
+								return `{"ok":true}`, nil
+							},
+						}
+					},
+				})
+			}
+			closeDB := func() {
+				if err := mgr.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			open()
+			defer closeDB()
+			stage2jCard(t, db, rmCardA)
+			stage2jCard(t, db, rmCardB)
+			a := stage2jReader("")
+			other := stage2jReader("1-12")
+			other.Name = "Twin 01 00"
+			other.Index = 1
+			var prev []pcsc.RawReader
+			apply := func(rows ...pcsc.RawReader) {
+				b.set(rows, map[string]*rmSimCard{a.Name: {iccidHex: rmCardA}, other.Name: {iccidHex: rmCardB}})
+				if tc.watch {
+					for _, ev := range pcsc.DiffReaderSnapshots(prev, rows) {
+						if err := mgr.HandleWatchEvent(ctx, ev); err != nil && !errors.Is(err, pcsc.ErrAmbiguousReader) {
+							t.Fatal(err)
+						}
+					}
+				} else if err := mgr.SyncSnapshot(ctx, rows); err != nil && !errors.Is(err, pcsc.ErrAmbiguousReader) {
+					t.Fatal(err)
+				}
+				prev = rows
+			}
+			apply(a)
+			first := mgr.Snapshots()[0]
+			if !first.Registered || first.ICCID != rmCardA {
+				t.Fatalf("control A not online: %+v", first)
+			}
+			ext, err := db.GetReaderDefaultSIPExtension(first.ReaderID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.strong {
+				a.USBPath = "1-9"
+			} else {
+				other.USBPath = ""
+			}
+			if tc.cold {
+				closeDB()
+				prev = nil
+				open()
+			}
+			apply(a, other)
+			old, oldErr := mgr.Snapshot(first.ReaderID)
+			if !tc.cold {
+				if oldErr != nil {
+					t.Fatal(oldErr)
+				}
+				if old.Registered || old.State != StateDisconnected {
+					t.Fatalf("serial row not isolated: %+v", old)
+				}
+			}
+			if _, err = mgr.DialSession(ctx, ext.ID, "control", "15550123"); err == nil || dials.Load() != 0 {
+				t.Fatalf("old reader extension should already be offline: dials=%d err=%v", dials.Load(), err)
+			}
+			if tc.reopen {
+				closeDB()
+				prev = nil
+				open()
+			}
+			other.USBPath = tc.lastPort
+			other.Index = 0
+			apply(other)
+			_, err = mgr.DialSession(ctx, ext.ID, "synthetic", "15550123")
+			r, rErr := db.GetReader(first.ReaderID)
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			onlineB := false
+			for _, s := range mgr.Snapshots() {
+				if s.ICCID == rmCardB && s.Registered {
+					onlineB = true
+				}
+			}
+			if err == nil || dials.Load() != 0 || r.ReaderKey != first.ReaderKey || onB.Load() {
+				t.Fatalf("previously isolated extension reached other reader: key=%s want=%s dials=%d onB=%v err=%v", r.ReaderKey, first.ReaderKey, dials.Load(), onB.Load(), err)
+			}
+			if tc.lastPort != "" && !onlineB {
+				t.Fatalf("unambiguous USB port lost service: port=%s snaps=%+v", tc.lastPort, mgr.Snapshots())
+			}
+		})
+	}
+}
+
+func TestStage2JProxyChangeRevalidatesCallLeaseAtomically(t *testing.T) {
+	cases := []struct {
+		name   string
+		before bool
+		after  bool
+	}{
+		{name: "call_starts_during_change", before: false, after: true},
+		{name: "call_ends_during_change", before: true, after: false},
+		{name: "control_call_entire_lookup", before: true, after: true},
+		{name: "control_no_call", before: false, after: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var withdrawn, paused atomic.Bool
+			entered, release := make(chan struct{}), make(chan struct{})
+			px := &rmFakeProxy{resolve: func(store.SimCard) (string, string, string, string, error) {
+				if !withdrawn.Load() {
+					return "127.0.0.1:20014", "test", "auto", "", nil
+				}
+				if paused.CompareAndSwap(false, true) {
+					close(entered)
+					select {
+					case <-release:
+					case <-time.After(6 * time.Second):
+						return "", "", "", "timeout", errors.New("timeout")
+					}
+				}
+				return "", "", "auto", "mapping removed", errors.New("missing")
+			}}
+			v, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{Proxies: px})
+			if _, err := v.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "auto"}); err != nil {
+				t.Fatal(err)
+			}
+			r := stage2jReader("1-9")
+			b.set([]pcsc.RawReader{r}, map[string]*rmSimCard{r.Name: {iccidHex: rmCardA}})
+			if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			sn := m.Snapshots()[0]
+			if !sn.Registered {
+				t.Fatalf("not online: %+v", sn)
+			}
+			var sid string
+			start := func() {
+				var err error
+				sid, err = m.ManualDial(ctx, sn.ReaderID, ReaderTargetGuard{ExpectedICCID: rmCardA}, "15550123")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.before {
+				start()
+			}
+			withdrawn.Store(true)
+			done := make(chan struct{})
+			go func() { m.OnProxyConfigChanged(ctx); close(done) }()
+			select {
+			case <-entered:
+			case <-time.After(6 * time.Second):
+				t.Fatal("lookup not reached")
+			}
+			if !tc.before && tc.after {
+				start()
+			}
+			if tc.before && !tc.after {
+				if err := m.HangupSession(sid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(release)
+			<-done
+			mid := m.Snapshots()[0]
+			if tc.after {
+				if mid.Lease != LeaseCall || !mid.Registered || !mid.PendingReconnect {
+					t.Fatalf("call must stay up with deferred reconnect: %+v", mid)
+				}
+				if err := m.HangupSession(sid); err != nil {
+					t.Fatal(err)
+				}
+				stage2cWait(t, func() bool { return m.Snapshots()[0].State == StateWaitingProxy })
+			}
+			if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			end := m.Snapshots()[0]
+			if end.Registered || end.PendingReconnect || end.State != StateWaitingProxy || end.Lease != LeaseNone {
+				t.Fatalf("withdrawn proxy still in service after call: %+v", end)
+			}
+		})
+	}
+}
+
+type stage2jRescanBackend struct {
+	*rmBackend
+	count  atomic.Int32
+	stopAt int32
+	cancel context.CancelFunc
+}
+
+func (b *stage2jRescanBackend) Open(ctx context.Context, name string) (pcsc.Card, error) {
+	if b.count.Add(1) == b.stopAt {
+		b.cancel()
+		return nil, context.Canceled
+	}
+	return b.rmBackend.Open(ctx, name)
+}
+
+type stage2jVerifyCard struct {
+	*rmSimCard
+	fn     context.CancelFunc
+	writes atomic.Int32
+}
+
+func (c *stage2jVerifyCard) Transmit(cmd []byte) ([]byte, error) {
+	if cmd[1] == 0x20 && c.fn != nil {
+		if len(cmd) == 5 {
+			return []byte{0x63, 0xc3}, nil
+		}
+		c.writes.Add(1)
+		c.fn()
+		return nil, context.Canceled
+	}
+	return c.rmSimCard.Transmit(cmd)
+}
+
+type stage2jVerifyBackend struct {
+	*rmBackend
+	card *stage2jVerifyCard
+}
+
+func (b *stage2jVerifyBackend) Open(context.Context, string) (pcsc.Card, error) { return b.card, nil }
+
+func TestStage2JInterruptedRescanRecoversWithoutReplayingPIN(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		at   int32
+	}{
+		{name: "cancel_identity", at: 3},
+		{name: "cancel_bound", at: 4},
+		{name: "control_before", at: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			op, cancel := context.WithCancel(ctx)
+			defer cancel()
+			v, err := store.OpenV2(filepath.Join(t.TempDir(), "r.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			stage2jCard(t, v, rmCardA)
+			b := &stage2jRescanBackend{rmBackend: &rmBackend{}, cancel: cancel, stopAt: tc.at}
+			r := stage2jReader("1-9")
+			b.set([]pcsc.RawReader{r}, map[string]*rmSimCard{r.Name: {iccidHex: rmCardA}})
+			var starts, stops atomic.Int32
+			m := NewReaderManager(v, pcsc.NewWithBackend(b), ReaderManagerOptions{
+				Proxies: &rmFakeProxy{},
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{
+						host:      h,
+						startHook: func(string) error { starts.Add(1); return nil },
+						stopHook:  func() error { stops.Add(1); return nil },
+					}
+				},
+			})
+			defer m.Close()
+			if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			s := m.Snapshots()[0]
+			if !s.Registered || b.count.Load() != 2 {
+				t.Fatalf("setup failed: snap=%+v opens=%d", s, b.count.Load())
+			}
+			if tc.at == 0 {
+				cancel()
+			}
+			if err := m.Rescan(op, s.ReaderID); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+			for i := 0; i < 3; i++ {
+				if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+					t.Fatal(err)
+				}
+			}
+			end := m.Snapshots()[0]
+			if !end.Registered || end.ICCID != rmCardA || end.State != StateReady {
+				t.Fatalf("interrupted probe did not recover: %+v", end)
+			}
+			if tc.at == 0 && stops.Load() != 0 {
+				t.Fatalf("pre-cancel stopped online card: stops=%d", stops.Load())
+			}
+			if tc.at != 0 && (starts.Load() != 2 || stops.Load() != 1) {
+				t.Fatalf("expected single recovery: starts=%d stops=%d", starts.Load(), stops.Load())
+			}
+		})
+	}
+
+	t.Run("no_replay_after_pin_verify", func(t *testing.T) {
+		v, err := store.OpenV2(filepath.Join(t.TempDir(), "pin.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		if _, err := v.UpsertSimCard(store.SimCard{ICCID: rmCardA, AutoStart: true, ProxyMode: "direct", MCC: "310", PIN: "1234"}); err != nil {
+			t.Fatal(err)
+		}
+		b := &stage2jVerifyBackend{
+			rmBackend: &rmBackend{readers: []pcsc.RawReader{stage2jReader("1-9")}},
+			card:      &stage2jVerifyCard{rmSimCard: &rmSimCard{iccidHex: rmCardA}},
+		}
+		m := NewReaderManager(v, pcsc.NewWithBackend(b), ReaderManagerOptions{
+			Proxies:       &rmFakeProxy{},
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine { return &rmFakeEngine{host: h} },
+		})
+		defer m.Close()
+		ctx := context.Background()
+		if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+			t.Fatal(err)
+		}
+		snap := m.Snapshots()[0]
+		if !snap.Registered {
+			t.Fatalf("setup failed: %+v", snap)
+		}
+		op, cancel := context.WithCancel(ctx)
+		defer cancel()
+		b.card.fn = cancel
+		if err := m.Rescan(op, snap.ReaderID); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancellation missed: %v", err)
+		}
+		for i := 0; i < 3; i++ {
+			if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+		}
+		end := m.Snapshots()[0]
+		if b.card.writes.Load() != 1 || end.Registered || end.State != StateCardIdentityUnknown {
+			t.Fatalf("unexpected PIN replay or state: writes=%d snap=%+v", b.card.writes.Load(), end)
+		}
+	})
+}
+
+type stage2jSim struct {
+	*rmSimCard
+	mode string
+}
+
+func (c *stage2jSim) Transmit(p []byte) ([]byte, error) {
+	if c.mode == "dir" && p[1] == 0xb2 && c.selEF == 0x2f00 {
+		return []byte{0x6a, 0x83}, nil
+	}
+	if c.mode == "aid" && p[1] == 0xa4 && p[2] == 4 {
+		return []byte{0x6a, 0x82}, nil
+	}
+	if c.mode == "imsi" && p[1] == 0xb0 && c.selEF == 0x6f07 {
+		return []byte{0x69, 0x82}, nil
+	}
+	if c.mode == "blocked" && p[1] == 0x20 {
+		return []byte{0x69, 0x83}, nil
+	}
+	return c.rmSimCard.Transmit(p)
+}
+
+type stage2jBackend struct {
+	*rmBackend
+	sim *stage2jSim
+}
+
+func (b *stage2jBackend) Open(context.Context, string) (pcsc.Card, error) { return b.sim, nil }
+
+func TestStage2JMissingLiveUSIMIdentityRejectsCachedStart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{name: "no_usim_dir", mode: "dir"},
+		{name: "select_usim_failed", mode: "aid"},
+		{name: "read_imsi_failed", mode: "imsi"},
+		{name: "control_readable", mode: "ok"},
+		{name: "control_chv_blocked", mode: "blocked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := store.OpenV2(filepath.Join(t.TempDir(), "id.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			const cached = "310280111111111"
+			if _, err := v.UpsertSimCard(store.SimCard{ICCID: rmCardA, IMSI: cached, MCC: "310", MNC: "280", AutoStart: true, ProxyMode: "direct"}); err != nil {
+				t.Fatal(err)
+			}
+			b := &stage2jBackend{&rmBackend{readers: []pcsc.RawReader{stage2jReader("1-9")}}, &stage2jSim{&rmSimCard{iccidHex: rmCardA}, tc.mode}}
+			var starts atomic.Int32
+			var stale atomic.Bool
+			m := NewReaderManager(v, pcsc.NewWithBackend(b), ReaderManagerOptions{
+				Proxies: &rmFakeProxy{},
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{
+						host: h,
+						startHook: func(raw string) error {
+							var cfg struct {
+								IMSI string `json:"imsi"`
+							}
+							err := json.Unmarshal([]byte(raw), &cfg)
+							starts.Add(1)
+							stale.Store(cfg.IMSI == cached)
+							return err
+						},
+					}
+				},
+			})
+			defer m.Close()
+			err = m.SyncSnapshot(context.Background(), b.readers)
+			s := m.Snapshots()[0]
+			if tc.mode == "ok" {
+				if err != nil || starts.Load() != 1 || !s.Registered || stale.Load() {
+					t.Fatalf("healthy card should start with fresh IMSI: snap=%+v starts=%d stale=%v err=%v", s, starts.Load(), stale.Load(), err)
+				}
+				return
+			}
+			if starts.Load() != 0 || s.Registered || s.State == StateProbing || s.LastError == "" {
+				t.Fatalf("invalid USIM or missing current identity forwarded: snap=%+v starts=%d err=%v", s, starts.Load(), err)
+			}
+		})
+	}
+}
+
+func TestStage2JPreCanceledOutboundCommandsDoNotDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     string
+		canceled bool
+	}{
+		{name: "canceled_sip_dial", kind: "dial", canceled: true},
+		{name: "canceled_manual_dial", kind: "manual", canceled: true},
+		{name: "canceled_sms", kind: "sms", canceled: true},
+		{name: "control_sip_dial", kind: "dial", canceled: false},
+		{name: "control_manual_dial", kind: "manual", canceled: false},
+		{name: "control_sms", kind: "sms", canceled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			v, b, m, mu, engines := newRMTestFixture(t, ReaderManagerOptions{})
+			stage2jCard(t, v, rmCardA)
+			r := stage2jReader("1-9")
+			b.set([]pcsc.RawReader{r}, map[string]*rmSimCard{r.Name: {iccidHex: rmCardA}})
+			if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			sn := m.Snapshots()[0]
+			ext, err := v.GetReaderDefaultSIPExtension(sn.ReaderID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sn.Registered {
+				t.Fatalf("not online: %+v", sn)
+			}
+			mu.Lock()
+			engine := (*engines)[0]
+			mu.Unlock()
+			guard := ReaderTargetGuard{ExpectedSlotVersion: sn.SlotVersion, ExpectedICCID: sn.ICCID}
+			if tc.canceled {
+				cancel()
+			}
+			status := ""
+			switch tc.kind {
+			case "dial":
+				_, err = m.DialSession(ctx, ext.ID, "synthetic", "15550123")
+			case "manual":
+				_, err = m.ManualDial(ctx, sn.ReaderID, guard, "15550123")
+			case "sms":
+				var msg store.V2Message
+				msg, err = m.SendSMS(ctx, sn.ReaderID, guard, "15550123", "synthetic")
+				status = msg.Status
+			}
+			engine.mu.Lock()
+			n := len(engine.commands)
+			engine.mu.Unlock()
+			s := m.Snapshots()[0]
+			if tc.canceled {
+				if !errors.Is(err, context.Canceled) || n != 0 || s.Lease != LeaseNone || status != "" {
+					t.Fatalf("pre-cancel reached engine: cmds=%d status=%q lease=%s err=%v", n, status, s.Lease, err)
+				}
+			} else if err != nil || n != 1 {
+				t.Fatalf("valid command rejected: cmds=%d err=%v", n, err)
+			}
+		})
+	}
+}

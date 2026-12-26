@@ -146,27 +146,43 @@ func (m *ReaderManager) Dial(ctx context.Context, extID, destination string) (si
 	return res.Stream, res.Events, nil
 }
 
-func (m *ReaderManager) DialSession(_ context.Context, extID, sipCallID, destination string) (sipbridge.DialResult, error) {
+func (m *ReaderManager) DialSession(ctx context.Context, extID, sipCallID, destination string) (sipbridge.DialResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return sipbridge.DialResult{}, err
+	}
 	s, err := m.resolveSlotForExtension(extID)
 	if err != nil {
 		return sipbridge.DialResult{}, err
 	}
-	return m.dialOnSlot(s, extID, sipCallID, destination, ReaderTargetGuard{})
+	return m.dialOnSlot(s, extID, sipCallID, destination, ReaderTargetGuard{}, ctx)
 }
 
-func (m *ReaderManager) ManualDial(_ context.Context, readerID string, guard ReaderTargetGuard, destination string) (string, error) {
+func (m *ReaderManager) ManualDial(ctx context.Context, readerID string, guard ReaderTargetGuard, destination string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	s, err := m.getSlot(readerID)
 	if err != nil {
 		return "", err
 	}
-	res, err := m.dialOnSlot(s, "", "", destination, guard)
+	res, err := m.dialOnSlot(s, "", "", destination, guard, ctx)
 	if err != nil {
 		return "", err
 	}
 	return res.SessionID, nil
 }
 
-func (m *ReaderManager) dialOnSlot(s *readerSlot, extID, sipCallID, destination string, guard ReaderTargetGuard) (sipbridge.DialResult, error) {
+func (m *ReaderManager) dialOnSlot(s *readerSlot, extID, sipCallID, destination string, guard ReaderTargetGuard, callers ...context.Context) (sipbridge.DialResult, error) {
+	ctx := context.Background()
+	if len(callers) > 0 && callers[0] != nil {
+		ctx = callers[0]
+	}
 	// A slot can now host a different card than it did during SIP lookup.
 	// Resolve the expected binding before taking the slot mutex, with no SQL
 	// inside the critical section. Reader extensions intentionally follow the slot.
@@ -252,7 +268,11 @@ func (m *ReaderManager) dialOnSlot(s *readerSlot, extID, sipCallID, destination 
 
 	m.registerSession(handle)
 	req, _ := json.Marshal(map[string]any{"action": "dial", "peer": strings.TrimSpace(destination)})
-	if _, err := eng.Command(string(req)); err != nil {
+	err := ctx.Err()
+	if err == nil {
+		_, err = eng.Command(string(req))
+	}
+	if err != nil {
 		m.deleteSession(handle.SessionID)
 		var triggerReconnect bool
 		s.stateMu.Lock()
@@ -476,7 +496,13 @@ var ErrSMSHistory = errors.New("gateway: outgoing SMS history write failed")
 
 // SendSMS checks expected ICCID and slot_version both on entry and right before
 // invoking engine.Command("sms") so stale pages never send from a new card.
-func (m *ReaderManager) SendSMS(_ context.Context, readerID string, guard ReaderTargetGuard, recipient, text string) (store.V2Message, error) {
+func (m *ReaderManager) SendSMS(ctx context.Context, readerID string, guard ReaderTargetGuard, recipient, text string) (store.V2Message, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return store.V2Message{}, err
+	}
 	s, err := m.getSlot(readerID)
 	if err != nil {
 		return store.V2Message{}, err
@@ -511,6 +537,9 @@ func (m *ReaderManager) SendSMS(_ context.Context, readerID string, guard Reader
 		"recipient": strings.TrimSpace(recipient),
 		"text":      text,
 	})
+	if err := ctx.Err(); err != nil {
+		return store.V2Message{}, err
+	}
 	_, sendErr := eng.Command(string(req))
 	status := "sent"
 	if sendErr != nil {

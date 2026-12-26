@@ -1085,6 +1085,32 @@ func (s *V2Store) UpsertObservedReader(r Reader) (Reader, error) {
 	return s.UpsertReaderObservation(r, false)
 }
 
+// MarkSerialConflict is independent of whether any USB slot is usable.
+// The marker has no SIP extension of its own. Preserve existing reader IDs.
+func (s *V2Store) MarkSerialConflict(serial string, slot int) error {
+	sn := strings.TrimSpace(serial)
+	if sn == "" || slot < 0 {
+		return ErrAmbiguousReader
+	}
+	now := time.Now().UnixMilli()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec(`UPDATE readers SET identity_ambiguous=1, updated_at=?
+		WHERE usb_path='' AND serial_no=? COLLATE NOCASE AND slot_no=? AND identity_ambiguous=0`, now, sn, slot); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`INSERT INTO readers (id,reader_key,serial_no,slot_no,default_imei,identity_ambiguous,created_at,updated_at)
+		SELECT ?,?,?,?,?,1,?,? WHERE NOT EXISTS (SELECT 1 FROM readers
+			WHERE usb_path='' AND serial_no=? COLLATE NOCASE AND slot_no=?)`,
+		"rdr-"+uuid.NewString()[:8], fmt.Sprintf("serial:%s#%d", sn, slot), sn, slot, generateValidIMEI(), now, now, sn, slot); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // UpsertReaderObservation keeps the old serial ID and extension offline
 // after a proven collision. A fresh USB path gets its own identity.
 func (s *V2Store) UpsertReaderObservation(r Reader, shared bool) (Reader, error) {
@@ -1134,6 +1160,9 @@ func (s *V2Store) UpsertReaderObservation(r Reader, shared bool) (Reader, error)
 			}
 		}
 		if shared && r.USBPath == "" {
+			if err := tx.Commit(); err != nil {
+				return Reader{}, err
+			}
 			return Reader{}, ErrAmbiguousReader
 		}
 	}

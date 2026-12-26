@@ -98,6 +98,8 @@ const (
 	// A previously absent observation is available again. The consumer
 	// compares it with the last non-empty value for this occupancy.
 	WatchReaderEvidence WatchEventType = "reader_evidence"
+	// Persist conflict evidence without offering a usable slot or probing a card.
+	WatchSerialConflict WatchEventType = "serial_conflict"
 	WatchReaderRemoved  WatchEventType = "reader_removed"
 	WatchCardInserted   WatchEventType = "card_inserted"
 	WatchCardRemoved    WatchEventType = "card_removed"
@@ -720,8 +722,18 @@ func ReaderObservations(raw []RawReader) []RawReader {
 // Readers marked IdentityAmbiguous are skipped so colliding keys never overwrite
 // each other or generate spurious cross-device events.
 func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
+	conflicts := make(map[string]bool)
+	conflictKey := func(r RawReader) string {
+		if !r.SharedSlotSerial || !r.IdentityAmbiguous || r.SerialNo == "" {
+			return ""
+		}
+		return fmt.Sprintf("%s#%d", strings.ToLower(strings.TrimSpace(r.SerialNo)), r.SlotNo)
+	}
 	pMap := make(map[string]RawReader, len(prev))
 	for _, r := range ReaderObservations(prev) {
+		if k := conflictKey(r); k != "" {
+			conflicts[k] = true
+		}
 		if r.IdentityAmbiguous || r.ReaderKey == "" {
 			continue
 		}
@@ -730,6 +742,10 @@ func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
 	cMap := make(map[string]RawReader, len(cur))
 	var events []WatchEvent
 	for _, r := range ReaderObservations(cur) {
+		if k := conflictKey(r); k != "" && !conflicts[k] {
+			conflicts[k] = true
+			events = append(events, WatchEvent{Type: WatchSerialConflict, Reader: r})
+		}
 		if r.IdentityAmbiguous || r.ReaderKey == "" {
 			continue
 		}
