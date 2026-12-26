@@ -76,6 +76,7 @@ type Card interface {
 }
 
 type RawReader struct {
+	SharedSlotSerial        bool // snapshot evidence only; never use a repeated serial to promote a reader
 	Name                    string
 	Index                   int
 	USBPath                 string
@@ -700,13 +701,27 @@ func CardSwapDetected(old, cur RawReader) bool {
 	return changedDevice || changedCounter || changedATR
 }
 
+// ReaderObservations preserves the full snapshot's serial ambiguity when
+// splitting it into single-reader events. Distinct USB slots remain usable.
+func ReaderObservations(raw []RawReader) []RawReader {
+	out := normalizeReaders(raw)
+	for i, r := range out {
+		shared := repeatedSlotSerial(out, slotIdentity{serialNo: strings.TrimSpace(r.SerialNo), slotNo: r.SlotNo})
+		out[i].SharedSlotSerial = shared
+		if raw[i].IdentityAmbiguous || (shared && strings.TrimSpace(r.USBPath) == "") {
+			out[i].IdentityAmbiguous = true
+		}
+	}
+	return out
+}
+
 // DiffReaderSnapshots compares consecutive PC/SC snapshots to emit hotplug and
 // quick card-swap events (via EventCounter or ATR change) without issuing APDUs.
 // Readers marked IdentityAmbiguous are skipped so colliding keys never overwrite
 // each other or generate spurious cross-device events.
 func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
 	pMap := make(map[string]RawReader, len(prev))
-	for _, r := range normalizeReaders(prev) {
+	for _, r := range ReaderObservations(prev) {
 		if r.IdentityAmbiguous || r.ReaderKey == "" {
 			continue
 		}
@@ -714,7 +729,7 @@ func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
 	}
 	cMap := make(map[string]RawReader, len(cur))
 	var events []WatchEvent
-	for _, r := range normalizeReaders(cur) {
+	for _, r := range ReaderObservations(cur) {
 		if r.IdentityAmbiguous || r.ReaderKey == "" {
 			continue
 		}
@@ -1094,6 +1109,12 @@ func (s *Service) CheckTargetContinuity(ctx context.Context, sel Selector, basel
 // ProbeBoundReader verifies EF.ICCID read-only before sending any PIN or
 // reading USIM/ISIM files when expectedICCID is non-empty.
 func (s *Service) ProbeBoundReader(ctx context.Context, sel Selector, expectedICCID, pin string) (ReaderInfo, error) {
+	return s.ProbeBoundReaderChecked(ctx, sel, expectedICCID, pin, nil)
+}
+
+// ProbeBoundReaderChecked lets the policy owner veto a PIN submission after
+// the read-only status query. Never retry a refused submission.
+func (s *Service) ProbeBoundReaderChecked(ctx context.Context, sel Selector, expectedICCID, pin string, beforePIN func() error) (ReaderInfo, error) {
 	if s == nil || s.backend == nil {
 		return ReaderInfo{}, ErrUnavailable
 	}
@@ -1128,8 +1149,8 @@ func (s *Service) ProbeBoundReader(ctx context.Context, sel Selector, expectedIC
 			return info, fmt.Errorf("%w: got %s expected %s", ErrCardChanged, info.ICCID, expected)
 		}
 	}
-	probeCardIdentity(card, pin, &info, false)
-	return info, nil
+	err = probeCardIdentity(card, pin, &info, false, beforePIN)
+	return info, err
 }
 
 // ReadICCID reads EF.ICCID read-only from the selected reader without sending PIN.
@@ -1298,14 +1319,14 @@ func apduWithLe(apdu []byte, le byte) []byte {
 	return out
 }
 
-func probeCardIdentity(card Card, pin string, info *ReaderInfo, readICCIDFirst bool) {
+func probeCardIdentity(card Card, pin string, info *ReaderInfo, readICCIDFirst bool, beforePIN func() error) error {
 	if readICCIDFirst {
 		info.ICCID = readICCID(card)
 	}
 	usimAID, isimAID := findAIDsInDir(card)
 	if usimAID == "" {
 		info.Error = "no USIM application in EF.DIR"
-		return
+		return nil
 	}
 	defer func() {
 		_, _, _, _ = TransmitNormalized(card, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, 0x3F, 0x00, 0x00})
@@ -1314,7 +1335,7 @@ func probeCardIdentity(card Card, pin string, info *ReaderInfo, readICCIDFirst b
 
 	if !selectAID(card, usimAID) {
 		info.Error = "failed to select ADF.USIM"
-		return
+		return nil
 	}
 
 	// Check CHV1 status without burning a retry.
@@ -1332,6 +1353,11 @@ func probeCardIdentity(card Card, pin string, info *ReaderInfo, readICCIDFirst b
 				}
 				copy(body, []byte(pin))
 				cmd := append([]byte{0x00, 0x20, 0x00, 0x01, 0x08}, body...)
+				if beforePIN != nil {
+					if guardErr := beforePIN(); guardErr != nil {
+						return guardErr
+					}
+				}
 				_, v1, v2, _ := TransmitNormalized(card, cmd)
 				if v1 == 0x90 && v2 == 0x00 {
 					enabled = false
@@ -1390,6 +1416,7 @@ func probeCardIdentity(card Card, pin string, info *ReaderInfo, readICCIDFirst b
 			}
 		}
 	}
+	return nil
 }
 
 func isValidPIN(pin string) bool {

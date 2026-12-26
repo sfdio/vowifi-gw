@@ -2770,3 +2770,364 @@ func TestStage2GPolicyEditBeforeEngineStartReconcilesWithoutStranding(t *testing
 		})
 	}
 }
+
+func stage2hReader() pcsc.RawReader {
+	return pcsc.RawReader{Name: "Twin 00 00", SerialNo: "SHARED", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 0}}
+}
+
+func stage2hUpsertCard(t *testing.T, v *store.V2Store, id string) store.SimCard {
+	t.Helper()
+	c, err := v.UpsertSimCard(store.SimCard{ICCID: id, MCC: "310", ProxyMode: "direct", AutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func stage2hAwait(t *testing.T, entered chan struct{}) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("test barrier not reached")
+	}
+}
+
+func TestStage2HSharedSerialPromotionKeepsOriginalReaderOffline(t *testing.T) {
+	cases := []struct {
+		name             string
+		watch            bool
+		reverse          bool
+		shared           bool
+		differentCounter bool
+	}{
+		{name: "unique_watch", watch: true, reverse: true, shared: false},
+		{name: "unique_sync", watch: false, reverse: true, shared: false},
+		{name: "a_first_watch", watch: true, reverse: false, shared: true},
+		{name: "b_first_watch", watch: true, reverse: true, shared: true},
+		{name: "b_first_sync", watch: false, reverse: true, shared: true},
+		{name: "extension_watch", watch: true, reverse: true, shared: true, differentCounter: true},
+		{name: "extension_sync", watch: false, reverse: true, shared: true, differentCounter: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var oldCommands atomic.Int32
+			v, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{
+						host:    h,
+						cmdHook: func(string) (string, error) { oldCommands.Add(1); return "{}", nil },
+					}
+				},
+			})
+			stage2hUpsertCard(t, v, rmCardA)
+			stage2hUpsertCard(t, v, rmCardB)
+			a := stage2hReader()
+			other := a
+			other.Name = "Twin 01 00"
+			other.USBPath = "1-12"
+			other.Index = 1
+			if !tc.shared {
+				other.SerialNo = "UNIQUE"
+			}
+			if tc.differentCounter {
+				other.EventCounter = 3
+			}
+			var prev []pcsc.RawReader
+			apply := func(rows []pcsc.RawReader) {
+				b.set(rows, map[string]*rmSimCard{a.Name: {iccidHex: rmCardA}, other.Name: {iccidHex: rmCardB}})
+				if tc.watch {
+					for _, ev := range pcsc.DiffReaderSnapshots(prev, rows) {
+						if err := m.HandleWatchEvent(ctx, ev); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else {
+					if err := m.SyncSnapshot(ctx, rows); err != nil {
+						t.Fatal(err)
+					}
+				}
+				prev = rows
+			}
+			apply([]pcsc.RawReader{a})
+			old := m.Snapshots()[0]
+			if old.ICCID != rmCardA || !old.Registered {
+				t.Fatalf("missing original A: %+v", old)
+			}
+			ext, err := v.GetReaderDefaultSIPExtension(old.ReaderID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.USBPath = "1-9"
+			if tc.reverse {
+				other.Index = 0
+				a.Index = 1
+				apply([]pcsc.RawReader{other, a})
+			} else {
+				apply([]pcsc.RawReader{a, other})
+			}
+			if !tc.watch {
+				apply(prev)
+			}
+			var aOK, bOK bool
+			for _, sn := range m.Snapshots() {
+				if sn.USBPath == "1-9" {
+					aOK = sn.ICCID == rmCardA && sn.Registered
+				}
+				if sn.USBPath == "1-12" {
+					bOK = sn.ICCID == rmCardB && sn.Registered
+				}
+			}
+			oldNow, err := m.Snapshot(old.ReaderID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldExt, err := v.GetSIPExtension(ext.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			misbound := oldNow.USBPath == "1-12" && oldExt.ReaderID == oldNow.ReaderID
+			if misbound {
+				_, _ = m.SendSMS(ctx, old.ReaderID, ReaderTargetGuard{ExpectedSlotVersion: old.SlotVersion, ExpectedICCID: rmCardA}, "+15550123", "mock only")
+			}
+			if !aOK || !bOK || misbound || oldCommands.Load() != 0 {
+				t.Fatalf("ambiguous serial promotion failed: aOK=%v bOK=%v oldKey=%s misbound=%v oldCommands=%d", aOK, bOK, oldNow.ReaderKey, misbound, oldCommands.Load())
+			}
+			if !tc.shared && oldNow.USBPath != "1-9" {
+				t.Fatalf("unambiguous promotion lost original reader: %+v", oldNow)
+			}
+		})
+	}
+}
+
+type stage2hCounterCard struct {
+	*rmSimCard
+	submissions atomic.Int32
+	status      chan struct{}
+	release     chan struct{}
+	paused      atomic.Bool
+}
+
+func (c *stage2hCounterCard) Transmit(p []byte) ([]byte, error) {
+	if len(p) >= 5 && p[1] == 0x20 {
+		if len(p) == 5 {
+			if c.status != nil && c.paused.CompareAndSwap(false, true) {
+				close(c.status)
+				select {
+				case <-c.release:
+				case <-time.After(6 * time.Second):
+					return nil, errors.New("timeout")
+				}
+			}
+			return []byte{0x63, 0xc3}, nil
+		}
+		c.submissions.Add(1)
+		return []byte{0x90, 0}, nil
+	}
+	return c.rmSimCard.Transmit(p)
+}
+
+type stage2hBackend struct {
+	*rmBackend
+	card *stage2hCounterCard
+}
+
+func (b *stage2hBackend) Open(context.Context, string) (pcsc.Card, error) { return b.card, nil }
+
+func TestStage2HPINAndFirstProxyPolicyReconciliation(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{name: "no_proxy_control", mode: "wait"},
+		{name: "keep_policy_control", mode: "label"},
+		{name: "locked_card_no_pin", mode: "noPIN"},
+		{name: "clear_before_probe", mode: "clear"},
+		{name: "clear_inside_probe", mode: "clearInside"},
+		{name: "disable_before_probe", mode: "off"},
+		{name: "waiting_to_direct", mode: "direct"},
+		{name: "waiting_to_disabled", mode: "offWaiting"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			v, err := store.OpenV2(filepath.Join(t.TempDir(), "db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			r := stage2hReader()
+			r.USBPath = "1-9"
+			card := &stage2hCounterCard{rmSimCard: &rmSimCard{iccidHex: rmCardA}}
+			b := &stage2hBackend{rmBackend: &rmBackend{readers: []pcsc.RawReader{r}}, card: card}
+			waiting := tc.mode == "direct" || tc.mode == "offWaiting" || tc.mode == "wait"
+			during := tc.mode == "clearInside"
+			initial := "direct"
+			if waiting {
+				initial = "auto"
+			}
+			initialPIN := "0000"
+			if tc.mode == "noPIN" {
+				initialPIN = ""
+			}
+			entry, err := v.UpsertSimCard(store.SimCard{ICCID: rmCardA, AutoStart: true, MCC: "310", ProxyMode: initial, PIN: initialPIN})
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered, resume := make(chan struct{}), make(chan struct{})
+			if during {
+				card.status = entered
+				card.release = resume
+			}
+			var lookups, starts atomic.Int32
+			px := &rmFakeProxy{resolve: func(c store.SimCard) (string, string, string, string, error) {
+				if lookups.Add(1) == 1 && !during {
+					close(entered)
+					select {
+					case <-resume:
+					case <-time.After(6 * time.Second):
+						return "", "", "", "timeout", errors.New("timeout")
+					}
+				}
+				if c.ProxyMode == "auto" {
+					return "", "", "auto", "missing mapping", errors.New("no mapping")
+				}
+				return "", "direct", "direct", "", nil
+			}}
+			m := NewReaderManager(v, pcsc.NewWithBackend(b), ReaderManagerOptions{
+				Proxies:         px,
+				TeardownTimeout: time.Second,
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{host: h, startHook: func(string) error { starts.Add(1); return nil }}
+				},
+			})
+			defer m.Close()
+			done := make(chan error, 1)
+			go func() { done <- m.SyncSnapshot(ctx, b.readers) }()
+			stage2hAwait(t, entered)
+			patch := store.SimCardPolicyPatch{}
+			empty, label, direct, off := "", "display", "direct", false
+			switch tc.mode {
+			case "clear", "clearInside":
+				patch.PIN = &empty
+			case "off", "offWaiting":
+				patch.AutoStart = &off
+			case "direct":
+				patch.ProxyMode = &direct
+			default:
+				patch.Name = &label
+			}
+			updated, editErr := m.UpdateCardPolicy(ctx, rmCardA, entry.PolicyVersion, patch)
+			close(resume)
+			if editErr != nil {
+				t.Fatal(editErr)
+			}
+			_ = <-done
+			if updated.PolicyVersion != entry.PolicyVersion+1 {
+				t.Fatalf("edit not committed: %+v", updated)
+			}
+			if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			s := m.Snapshots()[0]
+			switch tc.mode {
+			case "noPIN":
+				if card.submissions.Load() != 0 || starts.Load() != 0 || s.Registered || s.State != StateError {
+					t.Fatalf("still PIN-locked card started: snap=%+v starts=%d verify=%d", s, starts.Load(), card.submissions.Load())
+				}
+			case "clear", "clearInside":
+				if card.submissions.Load() != 0 || starts.Load() != 0 || s.State != StateError {
+					t.Fatalf("removed PIN was submitted: snap=%+v starts=%d verify=%d", s, starts.Load(), card.submissions.Load())
+				}
+			case "off", "offWaiting":
+				if card.submissions.Load() != 0 || s.State != StateStandby || starts.Load() != 0 {
+					t.Fatalf("disabled card not reconciled to standby: snap=%+v starts=%d verify=%d", s, starts.Load(), card.submissions.Load())
+				}
+			case "direct", "label":
+				if starts.Load() != 1 || card.submissions.Load() != 1 || !s.Registered {
+					t.Fatalf("latest policy not active: snap=%+v starts=%d verify=%d", s, starts.Load(), card.submissions.Load())
+				}
+			case "wait":
+				if starts.Load() != 0 || card.submissions.Load() != 0 || s.State != StateWaitingProxy {
+					t.Fatalf("unmapped card not blocked: snap=%+v starts=%d verify=%d", s, starts.Load(), card.submissions.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestStage2HCloseBlocksLateFirstObservation(t *testing.T) {
+	cases := []struct {
+		name    string
+		watch   bool
+		delayed bool
+	}{
+		{name: "close_normal", watch: false, delayed: false},
+		{name: "close_during_snapshot", watch: false, delayed: true},
+		{name: "close_during_watch", watch: true, delayed: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			arrived, resume := make(chan struct{}), make(chan struct{})
+			var blocked atomic.Bool
+			var starts, stops atomic.Int32
+			v, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				Now: func() time.Time {
+					if tc.delayed && blocked.CompareAndSwap(false, true) {
+						close(arrived)
+						select {
+						case <-resume:
+						case <-time.After(6 * time.Second):
+						}
+					}
+					return time.Now().UTC()
+				},
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{
+						host:      h,
+						startHook: func(string) error { starts.Add(1); return nil },
+						stopHook:  func() error { stops.Add(1); return nil },
+					}
+				},
+			})
+			stage2hUpsertCard(t, v, rmCardA)
+			r := stage2hReader()
+			r.USBPath = "1-9"
+			b.set([]pcsc.RawReader{r}, map[string]*rmSimCard{r.Name: {iccidHex: rmCardA}})
+			run := func() error {
+				if tc.watch {
+					return m.HandleWatchEvent(ctx, pcsc.DiffReaderSnapshots(nil, b.readers)[0])
+				}
+				return m.SyncSnapshot(ctx, b.readers)
+			}
+			if tc.delayed {
+				done := make(chan error, 1)
+				go func() { done <- run() }()
+				stage2hAwait(t, arrived)
+				if err := m.Close(); err != nil {
+					t.Fatal(err)
+				}
+				close(resume)
+				<-done
+			} else {
+				if err := run(); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			live := 0
+			for _, s := range m.Snapshots() {
+				if s.Registered {
+					live++
+				}
+			}
+			if live != 0 || starts.Load() != stops.Load() || (tc.delayed && starts.Load() != 0) {
+				t.Fatalf("late observation started engine after Close: live=%d starts=%d stops=%d", live, starts.Load(), stops.Load())
+			}
+		})
+	}
+}

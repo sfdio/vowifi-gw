@@ -752,6 +752,9 @@ func (m *ReaderManager) claimCardOwnership(readerID, iccid string) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
 	if owner, exists := m.activeCardOwner[iccid]; exists && owner != readerID {
 		return false
 	}
@@ -866,7 +869,19 @@ func (m *ReaderManager) upsertSlotForRaw(raw pcsc.RawReader) (*readerSlot, bool,
 		return nil, false, pcsc.ErrAmbiguousReader
 	}
 	now := m.now()
-	dbReader, err := m.store.UpsertObservedReader(store.Reader{
+	if m.isClosed() {
+		return nil, false, context.Canceled
+	}
+	upsert := m.store.UpsertObservedReader
+	if raw.SharedSlotSerial {
+		if strings.TrimSpace(raw.USBPath) == "" {
+			return nil, false, pcsc.ErrAmbiguousReader
+		}
+		// Keep the old serial-only ID, settings and extension offline until
+		// the mapping is confirmed. Do not let enumeration order pick a winner.
+		upsert = m.store.UpsertReader
+	}
+	dbReader, err := upsert(store.Reader{
 		ReaderKey:         raw.ReaderKey,
 		USBPath:           strings.TrimSpace(raw.USBPath),
 		SerialNo:          strings.TrimSpace(raw.SerialNo),
@@ -884,6 +899,10 @@ func (m *ReaderManager) upsertSlotForRaw(raw pcsc.RawReader) (*readerSlot, bool,
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Close snapshots the slot map under this same lock.
+	if m.closed {
+		return nil, false, context.Canceled
+	}
 	if existing, ok := m.slots[dbReader.ID]; ok {
 		oldKey := existing.reader.ReaderKey
 		existing.stateMu.Lock()
@@ -919,10 +938,13 @@ func (m *ReaderManager) upsertSlotForRaw(raw pcsc.RawReader) (*readerSlot, bool,
 // detecting quick swaps via EventCounter/ATR, probing inserted/swapped cards,
 // and disconnecting removed readers).
 func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) error {
+	if m.isClosed() {
+		return context.Canceled
+	}
 	seen := make(map[string]bool, len(raw))
 	var toProbe []string
 	var firstErr error
-	for _, r := range raw {
+	for _, r := range pcsc.ReaderObservations(raw) {
 		if r.ReaderKey == "" && !r.IdentityAmbiguous {
 			if k, amb := store.BuildReaderKey(r.USBPath, r.SerialNo, r.SlotNo); !amb {
 				r.ReaderKey = k
@@ -1059,6 +1081,9 @@ func (m *ReaderManager) handleCardSwap(ctx context.Context, s *readerSlot) error
 
 // HandleWatchEvent processes one incremental PC/SC hotplug or card-swap event.
 func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent) error {
+	if m.isClosed() {
+		return context.Canceled
+	}
 	r := ev.Reader
 	if r.ReaderKey == "" && !r.IdentityAmbiguous {
 		if k, amb := store.BuildReaderKey(r.USBPath, r.SerialNo, r.SlotNo); !amb {
@@ -1341,6 +1366,9 @@ func (m *ReaderManager) ProbeSlot(ctx context.Context, readerID string) error {
 }
 
 func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expectedOpGen uint64) error {
+	if m.isClosed() {
+		return context.Canceled
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1624,17 +1652,57 @@ func sameStartPolicy(a, b store.SimCard) bool {
 }
 
 func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, opGen uint64, card store.SimCard, sel pcsc.Selector) error {
+	if m.isClosed() {
+		return context.Canceled
+	}
 	if m.proxies == nil {
 		s.setWaitingProxy(opGen, "", "", "proxy resolver unavailable")
 		return nil
 	}
 	// Only short-circuit to waiting_proxy before probing when MCC is already
 	// known or an explicit proxy node was selected; otherwise read MCC first.
-	if strings.TrimSpace(card.MCC) != "" || strings.EqualFold(card.ProxyMode, "proxy") {
-		if _, proxyName, resolvedMode, reason, pErr := m.proxies.ResolveForCard(card); pErr != nil {
-			s.setWaitingProxy(opGen, proxyName, resolvedMode, reason)
-			return nil
+	for strings.TrimSpace(card.MCC) != "" || strings.EqualFold(card.ProxyMode, "proxy") {
+		if err := opCtx.Err(); err != nil {
+			return err
 		}
+		_, proxyName, resolvedMode, reason, pErr := m.proxies.ResolveForCard(card)
+		s.stateMu.Lock()
+		if s.opGen != opGen || !s.present || s.verifiedICCID != card.ICCID || s.isManualHoldForLocked(card.ICCID) || opCtx.Err() != nil {
+			s.stateMu.Unlock()
+			return context.Canceled
+		}
+		if s.verifiedPolicyVersion > card.PolicyVersion {
+			s.stateMu.Unlock()
+			latest, getErr := m.store.GetSimCard(card.ICCID)
+			if getErr != nil {
+				s.setStateIfOpGen(opGen, StateError, getErr.Error())
+				return getErr
+			}
+			if latest.PolicyVersion <= card.PolicyVersion {
+				return context.Canceled
+			}
+			card = latest
+			if card.NeedsReview {
+				s.setStateIfOpGen(opGen, StateNeedsReview, ErrCardNeedsReview.Error())
+				return nil
+			}
+			if !card.AutoStart {
+				s.setStateIfOpGen(opGen, StateStandby, "")
+				return nil
+			}
+			continue
+		}
+		if pErr == nil {
+			s.stateMu.Unlock()
+			break
+		}
+		s.state = StateWaitingProxy
+		s.proxyName, s.proxyResolved, s.waitingReason = proxyName, resolvedMode, reason
+		s.proxyAddr, s.lastError = "", ""
+		s.updatedAt = m.now()
+		s.stateMu.Unlock()
+		m.publishSnapshot(s)
+		return nil
 	}
 
 	releaseHW, err := s.acquireHWBarrier(opCtx, m.teardownTimeout)
@@ -1652,12 +1720,45 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 		return opCtx.Err()
 	}
 	pCtx, pCancel := context.WithTimeout(opCtx, m.probeTimeout)
-	probed, probeErr := m.pcsc.ProbeBoundReader(pCtx, sel, card.ICCID, card.PIN)
+	beforePIN := func() error {
+		if err := pCtx.Err(); err != nil {
+			return err
+		}
+		latest, err := m.store.GetSimCard(card.ICCID)
+		if err != nil {
+			return err
+		}
+		if latest.NeedsReview || latest.ArchivedUnassigned || !latest.AutoStart || latest.PIN != card.PIN || !m.isCardOwner(s.id, card.ICCID) || m.isClosed() {
+			return ErrTargetConflict
+		}
+		s.stateMu.Lock()
+		defer s.stateMu.Unlock()
+		if s.opGen != opGen || !s.present || s.verifiedICCID != card.ICCID || s.isManualHoldForLocked(card.ICCID) || s.verifiedPolicyVersion > latest.PolicyVersion {
+			return ErrTargetConflict
+		}
+		return pCtx.Err()
+	}
+	probed, probeErr := m.pcsc.ProbeBoundReaderChecked(pCtx, sel, card.ICCID, card.PIN, beforePIN)
+	if probeErr == nil && probed.PINEnabled != nil && *probed.PINEnabled {
+		probeErr = errors.New("gateway: SIM still requires PIN verification")
+	}
 	pCancel()
 	if opCtx.Err() != nil {
 		return opCtx.Err()
 	}
 	if probeErr != nil {
+		if errors.Is(probeErr, ErrTargetConflict) {
+			if latest, e := m.store.GetSimCard(card.ICCID); e == nil {
+				if latest.NeedsReview {
+					s.setStateIfOpGen(opGen, StateNeedsReview, ErrCardNeedsReview.Error())
+					return nil
+				}
+				if !latest.AutoStart {
+					s.setStateIfOpGen(opGen, StateStandby, "")
+					return nil
+				}
+			}
+		}
 		s.setStateIfOpGen(opGen, StateError, probeErr.Error())
 		return probeErr
 	}
