@@ -88,6 +88,7 @@ type Engine struct {
 	apduMu                   sync.Mutex
 	audioReadMu              sync.Mutex
 	run                      *runningSession
+	lastDone                 chan struct{}
 	phase                    string
 	lastError                string
 	carrierID                string
@@ -148,7 +149,7 @@ func (e *Engine) Start(configJSON string) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	run := &runningSession{ctx: ctx, cancel: cancel, done: make(chan struct{}), config: config}
-	e.run, e.phase, e.lastError, e.generation = run, "sim", "", config.Generation
+	e.run, e.lastDone, e.phase, e.lastError, e.generation = run, run.done, "sim", "", config.Generation
 	e.errorKind = ""
 	e.retrying, e.terminal = false, false
 	e.ikeStage, e.attempt = "", 0
@@ -182,6 +183,23 @@ func (e *Engine) Stop() error {
 		}
 	}
 	return nil
+}
+
+// TeardownDone returns a channel closed once the active or most recent engine
+// session goroutine has exited. If no session has started, it returns a closed channel.
+func (e *Engine) TeardownDone() <-chan struct{} {
+	closedCh := make(chan struct{})
+	close(closedCh)
+	if e == nil {
+		return closedCh
+	}
+	e.mu.Lock()
+	ch := e.lastDone
+	e.mu.Unlock()
+	if ch == nil {
+		return closedCh
+	}
+	return ch
 }
 
 func (e *Engine) Status() string {

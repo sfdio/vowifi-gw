@@ -199,13 +199,18 @@ func (m *Manager) readerLock(key string) *sync.Mutex {
 type lpacEnvelope struct {
 	Type    string `json:"type"`
 	Payload struct {
-		Code    int             `json:"code"`
+		Code    *int            `json:"code"`
 		Message string          `json:"message"`
 		Data    json.RawMessage `json:"data"`
 	} `json:"payload"`
 }
 
 func parseLPACOutput(stdout, stderr []byte, execErr error) (json.RawMessage, []string, error) {
+	data, progress, _, _, err := parseLPACOutputDetailed(stdout, stderr, execErr)
+	return data, progress, err
+}
+
+func parseLPACOutputDetailed(stdout, stderr []byte, execErr error) (json.RawMessage, []string, bool, int, error) {
 	var progress []string
 	var lastLPA *lpacEnvelope
 
@@ -252,10 +257,15 @@ func parseLPACOutput(stdout, stderr []byte, execErr error) (json.RawMessage, []s
 		if msg == "" {
 			msg = "lpac produced no JSON result"
 		}
-		return nil, progress, errors.New(msg)
+		return nil, progress, false, 0, errors.New(msg)
 	}
 
-	if lastLPA.Payload.Code != 0 {
+	if lastLPA.Payload.Code == nil {
+		return nil, progress, false, 0, errors.New("lpac output missing payload.code")
+	}
+
+	code := *lastLPA.Payload.Code
+	if code != 0 {
 		detail := strings.TrimSpace(string(lastLPA.Payload.Data))
 		if detail == "" || detail == "null" {
 			detail = strings.TrimSpace(string(stderr))
@@ -271,10 +281,10 @@ func parseLPACOutput(stdout, stderr []byte, execErr error) (json.RawMessage, []s
 		if lastLPA.Payload.Message == "euicc_init" {
 			errMsg += " — 该卡片可能不是可写 eUICC 白卡，或读卡器正被其他进程占用"
 		}
-		return nil, progress, fmt.Errorf("lpac error: %s", errMsg)
+		return nil, progress, true, code, fmt.Errorf("lpac error: %s", errMsg)
 	}
 
-	return lastLPA.Payload.Data, progress, nil
+	return lastLPA.Payload.Data, progress, true, 0, nil
 }
 
 func cleanEnv(base []string, extra map[string]string) []string {

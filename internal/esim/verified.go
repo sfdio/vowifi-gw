@@ -22,10 +22,11 @@ var (
 )
 
 type VerifiedTarget struct {
-	Selector          pcsc.Selector
-	ExpectedEID       string
-	ExpectedProfileID string
-	ISDRAID           string
+	Selector             pcsc.Selector
+	ExpectedEID          string
+	ExpectedProfileID    string
+	ISDRAID              string
+	ValidateBeforeMutate func() error
 }
 
 func readerInfoFromRaw(matched pcsc.RawReader) pcsc.ReaderInfo {
@@ -40,20 +41,6 @@ func readerInfoFromRaw(matched pcsc.RawReader) pcsc.ReaderInfo {
 		CardPresent:       matched.CardPresent,
 		EventCounter:      matched.EventCounter,
 	}
-}
-
-func hasLPAEnvelope(stdout []byte) bool {
-	for _, rawLine := range strings.Split(string(stdout), "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || line[0] != '{' {
-			continue
-		}
-		var env lpacEnvelope
-		if json.Unmarshal([]byte(line), &env) == nil && env.Type == "lpa" {
-			return true
-		}
-	}
-	return false
 }
 
 func (m *Manager) execLPACLocked(
@@ -106,13 +93,24 @@ func (m *Manager) execLPACLocked(
 	runErr := cmd.Run()
 
 	if stdout.Len() == 0 && stderr.Len() == 0 && runErr != nil {
-		uncertain := cctx.Err() != nil || !errors.Is(runErr, exec.ErrNotFound)
+		uncertain := cctx.Err() != nil || ctx.Err() != nil || !errors.Is(runErr, exec.ErrNotFound)
 		return nil, nil, uncertain, runErr
 	}
-	data, progress, pErr := parseLPACOutput(stdout.Bytes(), stderr.Bytes(), runErr)
+	data, progress, explicitCode, code, pErr := parseLPACOutputDetailed(stdout.Bytes(), stderr.Bytes(), runErr)
+	if cctx.Err() != nil || ctx.Err() != nil {
+		err := cctx.Err()
+		if err == nil {
+			err = ctx.Err()
+		}
+		return nil, progress, true, err
+	}
 	if pErr != nil {
-		uncertain := cctx.Err() != nil || !hasLPAEnvelope(stdout.Bytes())
+		uncertain := !explicitCode || code == 0
 		return nil, progress, uncertain, pErr
+	}
+	if runErr != nil {
+		// Contradictory completion evidence: stdout claimed code=0, but process exited non-zero.
+		return nil, progress, true, runErr
 	}
 	return data, progress, false, nil
 }
@@ -275,6 +273,14 @@ func (m *Manager) VerifiedDownload(ctx context.Context, vt VerifiedTarget, req D
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if vt.ValidateBeforeMutate != nil {
+			if err := vt.ValidateBeforeMutate(); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, req.ProxyID, vt.ISDRAID, 120*time.Second, args...)
 		res.Progress = progress
 		if runErr != nil {
@@ -333,6 +339,14 @@ func (m *Manager) verifiedProfileAction(
 			return err
 		}
 		res.EID = chip.EID
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if vt.ValidateBeforeMutate != nil {
+			if err := vt.ValidateBeforeMutate(); err != nil {
+				return err
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -432,6 +446,14 @@ func (m *Manager) VerifiedProcessNotifications(ctx context.Context, vt VerifiedT
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if vt.ValidateBeforeMutate != nil {
+			if err := vt.ValidateBeforeMutate(); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		data, progress, uncertain, runErr := m.execLPACLocked(ctx, reader, ifid, proxyID, vt.ISDRAID, 90*time.Second, args...)
 		res.Progress = progress
 		if runErr != nil {
@@ -465,6 +487,14 @@ func (m *Manager) VerifiedRemoveNotifications(ctx context.Context, vt VerifiedTa
 			return err
 		}
 		res.EID = chip.EID
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if vt.ValidateBeforeMutate != nil {
+			if err := vt.ValidateBeforeMutate(); err != nil {
+				return err
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
