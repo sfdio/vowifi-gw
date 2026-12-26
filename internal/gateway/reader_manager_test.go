@@ -1425,3 +1425,242 @@ func TestStage2ClearedNeedsReviewAllowsManualStart(t *testing.T) {
 		t.Fatalf("expected card registered after ManualStart, got %+v", after)
 	}
 }
+
+type stage2cPendingTeardownEngine struct {
+	*rmFakeEngine
+	exit <-chan struct{}
+}
+
+func (e *stage2cPendingTeardownEngine) TeardownDone() <-chan struct{} { return e.exit }
+
+func stage2cWait(t *testing.T, fn func() bool) bool {
+	t.Helper()
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return fn()
+}
+
+func TestStage2CMoveSameCardWaitsForTeardownDone(t *testing.T) {
+	for _, same := range []bool{false, true} {
+		name := "other_card"
+		if same {
+			name = "same_card"
+		}
+		t.Run(name, func(t *testing.T) {
+			exit := make(chan struct{})
+			released := false
+			defer func() {
+				if !released {
+					close(exit)
+				}
+			}()
+			var starts, stops atomic.Int32
+			v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{EngineFactory: func(host mobilecore.Host) VoWiFiEngine {
+				e := &rmFakeEngine{host: host}
+				e.startHook = func(string) error { starts.Add(1); return nil }
+				e.stopHook = func() error {
+					if stops.Add(1) == 1 {
+						return errors.New("teardown pending")
+					}
+					return nil
+				}
+				return &stage2cPendingTeardownEngine{rmFakeEngine: e, exit: exit}
+			}})
+			ctx := context.Background()
+			_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+			_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardB, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+			r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+			b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789", mnc: "280"}})
+			if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			firstID := readerIDByKey(t, rm, "usb:1-9#0")
+			r1Empty := r1
+			r1Empty.CardPresent = false
+			r1Empty.EventCounter = 2
+			b.set([]pcsc.RawReader{r1Empty}, map[string]*rmSimCard{})
+			if err := rm.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardRemoved, Reader: r1Empty}); err != nil {
+				t.Fatal(err)
+			}
+			if old, _ := rm.Snapshot(firstID); old.State != StateTeardownPending {
+				t.Fatalf("expected StateTeardownPending on first slot, got %+v", old)
+			}
+			dest := rmCardB
+			if same {
+				dest = rmCardA
+			}
+			r2 := pcsc.RawReader{Name: "AK 01 00", Index: 1, USBPath: "1-12", SerialNo: "S2", CardPresent: true, EventCounter: 1}
+			b.set([]pcsc.RawReader{r1Empty, r2}, map[string]*rmSimCard{r2.Name: {iccidHex: dest}})
+			if err := rm.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchReaderAdded, Reader: r2}); err != nil {
+				t.Fatal(err)
+			}
+			secondID := readerIDByKey(t, rm, "usb:1-12#0")
+			next, _ := rm.Snapshot(secondID)
+			beforeStarts := starts.Load()
+			close(exit)
+			released = true
+			if same && (beforeStarts != 1 || next.Registered || next.State != StateDuplicateICCIDConflict) {
+				t.Fatalf("expected same card held in conflict until TeardownDone, starts=%d snap=%+v", beforeStarts, next)
+			}
+			if !same && (beforeStarts != 2 || !next.Registered) {
+				t.Fatalf("expected independent card started immediately, starts=%d snap=%+v", beforeStarts, next)
+			}
+			if !stage2cWait(t, func() bool {
+				s, _ := rm.Snapshot(secondID)
+				return s.Registered && starts.Load() == 2
+			}) {
+				t.Fatalf("expected second card recovered exactly once, starts=%d", starts.Load())
+			}
+		})
+	}
+}
+
+func TestStage2CESIMCancelPreEntryAndDuringStopRecovers(t *testing.T) {
+	for _, mode := range []string{"pre", "during"} {
+		t.Run(mode, func(t *testing.T) {
+			v2, b, rm, _, engines := newRMTestFixture(t, ReaderManagerOptions{ESIM: &rmFakeESIM{}})
+			_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+			r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+			b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789", mnc: "280"}})
+			if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+				t.Fatal(err)
+			}
+			rid := readerIDByKey(t, rm, "usb:1-9#0")
+			eng := (*engines)[0]
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var stops atomic.Int32
+			release := make(chan struct{})
+			stopped := make(chan struct{})
+			eng.stopHook = func() error {
+				stops.Add(1)
+				close(stopped)
+				<-release
+				return nil
+			}
+			if mode == "pre" {
+				cancel()
+				close(release)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := rm.ESIMOverview(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA}, "")
+				done <- err
+			}()
+			if mode == "during" {
+				select {
+				case <-stopped:
+					cancel()
+				case <-time.After(2 * time.Second):
+					close(release)
+					t.Fatal("stopHook not entered")
+				}
+				select {
+				case err := <-done:
+					done <- err
+				case <-time.After(150 * time.Millisecond):
+					close(release)
+					t.Fatal("ESIMOverview did not return promptly on cancel during stop")
+				}
+				close(release)
+			}
+			err := <-done
+			if err == nil {
+				t.Fatalf("mode=%s expected non-nil error", mode)
+			}
+			if mode == "pre" && stops.Load() != 0 {
+				t.Fatalf("expected 0 stops for pre-canceled ctx, got %d", stops.Load())
+			}
+			slot, _ := rm.getSlot(rid)
+			if !stage2cWait(t, func() bool {
+				slot.stateMu.Lock()
+				defer slot.stateMu.Unlock()
+				return slot.hwDone == nil
+			}) {
+				t.Fatal("hwDone remained busy")
+			}
+			if !stage2cWait(t, func() bool {
+				s, _ := rm.Snapshot(rid)
+				return s.Registered && s.ICCID == rmCardA && s.AutoStart
+			}) {
+				s, _ := rm.Snapshot(rid)
+				t.Fatalf("mode=%s expected card recovered online, got %+v", mode, s)
+			}
+		})
+	}
+}
+
+func TestStage2CClearNeedsReviewDuringReconfigStopTakesEffect(t *testing.T) {
+	v2, b, rm, _, engines := newRMTestFixture(t, ReaderManagerOptions{})
+	_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+	r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+	b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789", mnc: "280"}})
+	ctx := context.Background()
+	if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+		t.Fatal(err)
+	}
+	rid := readerIDByKey(t, rm, "usb:1-9#0")
+	eng := (*engines)[0]
+
+	card, err := v2.GetSimCard(rmCardA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes, no := true, false
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	eng.stopHook = func() error {
+		close(reached)
+		<-release
+		return nil
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := rm.UpdateCardPolicy(ctx, rmCardA, card.PolicyVersion, store.SimCardPolicyPatch{NeedsReview: &yes, AutoStart: &no})
+		firstDone <- err
+	}()
+	select {
+	case <-reached:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("stopHook not entered")
+	}
+	cur, err := v2.GetSimCard(rmCardA)
+	if err != nil || !cur.NeedsReview {
+		close(release)
+		t.Fatalf("expected NeedsReview committed first, cur=%+v err=%v", cur, err)
+	}
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := rm.UpdateCardPolicy(ctx, rmCardA, cur.PolicyVersion, store.SimCardPolicyPatch{NeedsReview: &no})
+		secondDone <- err
+	}()
+	if err := <-secondDone; err != nil {
+		close(release)
+		t.Fatalf("second UpdateCardPolicy failed: %v", err)
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first UpdateCardPolicy failed: %v", err)
+	}
+	updated, err := v2.GetSimCard(rmCardA)
+	if err != nil || updated.NeedsReview {
+		t.Fatalf("expected NeedsReview=false persisted, got %+v err=%v", updated, err)
+	}
+	snap, _ := rm.Snapshot(rid)
+	if snap.State != StateStandby || snap.Lease != LeaseNone {
+		t.Fatalf("expected slot reconciled to standby/none, got %+v", snap)
+	}
+	if err := rm.ManualStart(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA, ExpectedSlotVersion: snap.SlotVersion, ExpectedPolicyVersion: &updated.PolicyVersion}); err != nil {
+		t.Fatalf("expected ManualStart allowed after overlapping review clearance, got %v", err)
+	}
+	if after, _ := rm.Snapshot(rid); !after.Registered {
+		t.Fatalf("expected card registered after ManualStart, got %+v", after)
+	}
+}

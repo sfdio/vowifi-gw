@@ -302,3 +302,109 @@ esac
 		})
 	}
 }
+
+type stage2cRemapBackend struct {
+	marker string
+	mode   string
+}
+
+func (b *stage2cRemapBackend) Available() bool { return true }
+
+func (b *stage2cRemapBackend) ListReaders(context.Context) ([]pcsc.RawReader, error) {
+	a := pcsc.RawReader{Name: "AK 00 00", Index: 0, USBPath: "1-9", SerialNo: "X1", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 0x11}}
+	d := pcsc.RawReader{Name: "AK 01 00", Index: 1, USBPath: "1-12", SerialNo: "X2", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 0x12}}
+	if _, err := os.Stat(b.marker); err == nil {
+		if b.mode == "overview" {
+			a.EventCounter = 3
+			a.ATR = d.ATR
+		} else {
+			a.Name, d.Name = d.Name, a.Name
+			a.Index, d.Index = d.Index, a.Index
+			return []pcsc.RawReader{d, a}, nil
+		}
+	}
+	if b.mode == "overview" {
+		return []pcsc.RawReader{a}, nil
+	}
+	return []pcsc.RawReader{a, d}, nil
+}
+
+func (b *stage2cRemapBackend) Open(context.Context, string) (pcsc.Card, error) {
+	return nil, pcsc.ErrNoCard
+}
+
+func TestStage2CRemapIFIDAfterChipReadRefusesWrite(t *testing.T) {
+	const aid = "A0000005591010FFFFFFFF8900001000"
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "moved")
+	traceFile := filepath.Join(dir, "trace.log")
+	bin := filepath.Join(dir, "lpac")
+	t.Setenv("STAGE2C_DIR", dir)
+	script := `#!/bin/sh
+cd "$STAGE2C_DIR" || exit 1
+id="$LPAC_APDU_PCSC_DRV_IFID"
+dev=A
+if [ "$id" = 1 ]; then dev=B; fi
+if [ -f moved ]; then
+  if [ "$id" = 1 ]; then dev=A; else dev=B; fi
+fi
+echo "$dev $1 $2 ifid=$id name=$LPAC_APDU_PCSC_DRV_NAME" >> trace.log
+case "$1 $2" in
+  "version ") data='"2.3.0"' ;;
+  "driver apdu") data='[{"name":"AK 00 00","env":"0"},{"name":"AK 01 00","env":"1"}]' ;;
+  "chip info")
+    if [ "$dev" = A ]; then data='{"eidValue":"89049032000000000000000000000001"}'; else data='{"eidValue":"89049032000000000000000000000002"}'; fi
+    if [ -f listed ]; then touch moved; fi ;;
+  "profile list")
+    if [ "$dev" = A ]; then data='[{"iccid":"89012804332291776571","profileState":"enabled"},{"iccid":"89012804332291776581","isdpAid":"` + aid + `","profileState":"disabled"}]'; else data='[{"iccid":"89012804332291776572","profileState":"enabled"}]'; fi
+    touch listed ;;
+  *) data='[]' ;;
+esac
+printf '{"type":"lpa","payload":{"code":0,"data":%s}}\n' "$data"
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(pcsc.NewWithBackend(&stage2cRemapBackend{marker: marker, mode: "remap"}), nil, nil, bin, nil)
+	vt := VerifiedTarget{
+		Selector:          pcsc.Selector{USBPath: "1-9"},
+		ExpectedEID:       "89049032000000000000000000000001",
+		ExpectedProfileID: aid,
+	}
+	res, err := m.VerifiedDeleteProfile(context.Background(), vt, aid, "", false)
+	trace, _ := os.ReadFile(traceFile)
+	if !errors.Is(err, pcsc.ErrReaderChanged) || res.OK || strings.Contains(string(trace), "profile delete") {
+		t.Fatalf("expected ErrReaderChanged with no delete after remap, res=%+v err=%v trace=%s", res, err, string(trace))
+	}
+}
+
+func TestStage2CMixedOverviewRejectedBeforeReturn(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "moved")
+	bin := filepath.Join(dir, "lpac")
+	t.Setenv("STAGE2C_DIR", dir)
+	script := `#!/bin/sh
+cd "$STAGE2C_DIR" || exit 1
+dev=A
+if [ -f moved ]; then dev=B; fi
+case "$1 $2" in
+  "version ") data='"2.3.0"' ;;
+  "driver apdu") data='[{"name":"AK 00 00","env":"0"}]' ;;
+  "chip info")
+    if [ "$dev" = A ]; then data='{"eidValue":"89049032000000000000000000000001"}'; else data='{"eidValue":"89049032000000000000000000000002"}'; fi
+    touch moved ;;
+  "profile list")
+    data='[{"iccid":"89012804332291776572","profileState":"enabled"}]' ;;
+  *) data='[]' ;;
+esac
+printf '{"type":"lpa","payload":{"code":0,"data":%s}}\n' "$data"
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(pcsc.NewWithBackend(&stage2cRemapBackend{marker: marker, mode: "overview"}), nil, nil, bin, nil)
+	ov, err := m.VerifiedOverview(context.Background(), pcsc.Selector{USBPath: "1-9"}, "")
+	if err == nil || ov.Chip.EID != "" || len(ov.Profiles) != 0 {
+		t.Fatalf("expected mixed overview rejected with empty result, ov=%+v err=%v", ov, err)
+	}
+}

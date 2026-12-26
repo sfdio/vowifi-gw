@@ -257,6 +257,7 @@ type readerSlot struct {
 	opCancel              context.CancelFunc
 	hwDone                chan struct{}
 	deferredProbe         bool
+	deferredReleaseICCIDs []string
 	manualHoldICCID       string
 	lease                 SlotLeaseKind
 	leaseOpGen            uint64
@@ -475,11 +476,14 @@ func (s *readerSlot) acquireHWBarrier(ctx context.Context, timeout time.Duration
 			release := func() {
 				once.Do(func() {
 					var shouldReprobe bool
+					var wasPending bool
+					var releaseICCIDs []string
 					s.stateMu.Lock()
 					if s.hwDone == ch {
 						s.hwDone = nil
 					}
 					if s.state == StateTeardownPending {
+						wasPending = true
 						if s.present {
 							s.state = StateStandby
 						} else {
@@ -487,12 +491,34 @@ func (s *readerSlot) acquireHWBarrier(ctx context.Context, timeout time.Duration
 						}
 						s.updatedAt = s.mgr.now()
 					}
+					if len(s.deferredReleaseICCIDs) > 0 {
+						for _, id := range s.deferredReleaseICCIDs {
+							if id != "" && !strings.EqualFold(id, strings.TrimSpace(s.verifiedICCID)) {
+								releaseICCIDs = append(releaseICCIDs, id)
+							}
+						}
+						s.deferredReleaseICCIDs = nil
+					}
 					if s.deferredProbe && s.present && s.lease == LeaseNone {
 						s.deferredProbe = false
 						shouldReprobe = true
 					}
 					s.stateMu.Unlock()
 					close(ch)
+					if len(releaseICCIDs) > 0 || wasPending {
+						s.mgr.spawnBG(func() {
+							var released []string
+							for _, id := range releaseICCIDs {
+								if s.mgr.releaseCardOwnershipIfOwned(s.id, id) {
+									released = append(released, id)
+								}
+							}
+							s.mgr.notifyConflictedCardWaiters(released)
+							if wasPending {
+								s.mgr.publishSnapshot(s)
+							}
+						})
+					}
 					if shouldReprobe {
 						s.mgr.spawnBG(func() {
 							_ = s.mgr.ProbeSlot(context.Background(), s.id)
@@ -716,15 +742,51 @@ func (m *ReaderManager) claimCardOwnership(readerID, iccid string) bool {
 }
 
 func (m *ReaderManager) releaseCardOwnership(readerID, iccid string) {
+	_ = m.releaseCardOwnershipIfOwned(readerID, iccid)
+}
+
+func (m *ReaderManager) releaseCardOwnershipIfOwned(readerID, iccid string) bool {
 	iccid = strings.TrimSpace(iccid)
 	if iccid == "" {
-		return
+		return false
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.activeCardOwner[iccid] == readerID {
 		delete(m.activeCardOwner, iccid)
+		return true
 	}
-	m.mu.Unlock()
+	return false
+}
+
+func (m *ReaderManager) deferOrReleaseCardOwnership(s *readerSlot, iccid string) {
+	iccid = strings.TrimSpace(iccid)
+	s.stateMu.Lock()
+	if s.hwDone != nil {
+		if iccid != "" {
+			exists := false
+			for _, cur := range s.deferredReleaseICCIDs {
+				if strings.EqualFold(cur, iccid) {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				s.deferredReleaseICCIDs = append(s.deferredReleaseICCIDs, iccid)
+			}
+		}
+		s.stateMu.Unlock()
+		return
+	}
+	s.stateMu.Unlock()
+	if iccid != "" {
+		if m.releaseCardOwnershipIfOwned(s.id, iccid) {
+			m.notifyConflictedCardWaiters([]string{iccid})
+		}
+		return
+	}
+	released := m.releaseAllOwnedBy(s.id)
+	m.notifyConflictedCardWaiters(released)
 }
 
 func (m *ReaderManager) releaseAllOwnedBy(readerID string) []string {
@@ -877,6 +939,9 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 				}
 			}
 			if stopErr := m.stopRuntimeWithBarrier(ctx, s, rt); stopErr != nil {
+				if rt != nil {
+					m.deferOrReleaseCardOwnership(s, rt.cardICCID)
+				}
 				s.stateMu.Lock()
 				if s.present {
 					s.deferredProbe = true
@@ -947,6 +1012,9 @@ func (m *ReaderManager) handleCardSwap(ctx context.Context, s *readerSlot) error
 		}
 	}
 	if stopErr := m.stopRuntimeWithBarrier(ctx, s, rt); stopErr != nil {
+		if rt != nil {
+			m.deferOrReleaseCardOwnership(s, rt.cardICCID)
+		}
 		s.stateMu.Lock()
 		if s.present {
 			s.deferredProbe = true
@@ -1053,26 +1121,58 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 }
 
 func (m *ReaderManager) handleReaderRemoved(ctx context.Context, s *readerSlot) {
+	s.stateMu.Lock()
+	prevICCID := s.verifiedICCID
+	s.stateMu.Unlock()
 	rt, cancel, cdr := s.invalidateAndDetachLocked(false, StateDisconnected, "reader removed")
+	if rt != nil && strings.TrimSpace(rt.cardICCID) != "" {
+		prevICCID = rt.cardICCID
+	}
 	if cancel != nil {
 		cancel()
 	}
 	m.finalizeDetachedCall(cdr)
-	_ = m.stopRuntimeWithBarrier(ctx, s, rt)
-	released := m.releaseAllOwnedBy(s.id)
-	m.notifyConflictedCardWaiters(released)
+	stopErr := m.stopRuntimeWithBarrier(ctx, s, rt)
+	hwBusy := false
+	if stopErr == nil && rt == nil {
+		s.stateMu.Lock()
+		hwBusy = s.hwDone != nil
+		s.stateMu.Unlock()
+	}
+	if stopErr != nil || hwBusy {
+		m.deferOrReleaseCardOwnership(s, prevICCID)
+	} else {
+		released := m.releaseAllOwnedBy(s.id)
+		m.notifyConflictedCardWaiters(released)
+	}
 	m.publishSnapshot(s)
 }
 
 func (m *ReaderManager) handleCardRemoved(ctx context.Context, s *readerSlot) {
+	s.stateMu.Lock()
+	prevICCID := s.verifiedICCID
+	s.stateMu.Unlock()
 	rt, cancel, cdr := s.invalidateAndDetachLocked(false, StateEmpty, "card removed")
+	if rt != nil && strings.TrimSpace(rt.cardICCID) != "" {
+		prevICCID = rt.cardICCID
+	}
 	if cancel != nil {
 		cancel()
 	}
 	m.finalizeDetachedCall(cdr)
-	_ = m.stopRuntimeWithBarrier(ctx, s, rt)
-	released := m.releaseAllOwnedBy(s.id)
-	m.notifyConflictedCardWaiters(released)
+	stopErr := m.stopRuntimeWithBarrier(ctx, s, rt)
+	hwBusy := false
+	if stopErr == nil && rt == nil {
+		s.stateMu.Lock()
+		hwBusy = s.hwDone != nil
+		s.stateMu.Unlock()
+	}
+	if stopErr != nil || hwBusy {
+		m.deferOrReleaseCardOwnership(s, prevICCID)
+	} else {
+		released := m.releaseAllOwnedBy(s.id)
+		m.notifyConflictedCardWaiters(released)
+	}
 	m.publishSnapshot(s)
 }
 
@@ -1249,6 +1349,7 @@ func (m *ReaderManager) ProbeSlot(ctx context.Context, readerID string) error {
 	if rt != nil {
 		m.terminateRuntimeSessions(rt, "re-probing slot")
 		if err := m.stopRuntimeWithBarrier(opCtx, s, rt); err != nil {
+			m.deferOrReleaseCardOwnership(s, rt.cardICCID)
 			return err
 		}
 	}
@@ -1407,7 +1508,7 @@ func (m *ReaderManager) persistEUICCOverview(readerID string, ov esim.Overview) 
 		return
 	}
 	now := m.now()
-	_, _ = m.store.UpsertEUICC(store.EUICC{
+	euicc := store.EUICC{
 		EID:             ov.Chip.EID,
 		LastReaderID:    readerID,
 		DefaultSMDP:     ov.Chip.DefaultSMDP,
@@ -1417,9 +1518,10 @@ func (m *ReaderManager) persistEUICCOverview(readerID string, ov esim.Overview) 
 		FreeNVMem:       ov.Chip.FreeNonVolatile,
 		FreeVolMem:      ov.Chip.FreeVolatile,
 		LastSyncedAt:    &now,
-	})
+	}
+	var profs []store.ESIMProfile
 	if ov.ProfileListOK {
-		profs := make([]store.ESIMProfile, 0, len(ov.Profiles))
+		profs = make([]store.ESIMProfile, 0, len(ov.Profiles))
 		for _, p := range ov.Profiles {
 			profs = append(profs, store.ESIMProfile{
 				EID:          ov.Chip.EID,
@@ -1432,13 +1534,8 @@ func (m *ReaderManager) persistEUICCOverview(readerID string, ov esim.Overview) 
 				ProfileClass: p.ProfileClass,
 			})
 		}
-		_ = m.store.ReplaceESIMProfiles(ov.Chip.EID, profs)
-		for _, p := range ov.Profiles {
-			if strings.TrimSpace(p.ICCID) != "" {
-				_ = m.store.LinkCardEID(p.ICCID, ov.Chip.EID)
-			}
-		}
 	}
+	_ = m.store.SaveEUICCOverview(euicc, ov.ProfileListOK, profs)
 }
 
 func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, opGen uint64, card store.SimCard, sel pcsc.Selector) error {
@@ -1723,13 +1820,7 @@ func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard R
 	s.stateMu.Unlock()
 
 	defer func() {
-		s.stateMu.Lock()
-		if s.lease == LeaseReconfig && s.leaseOpGen == opGen {
-			s.lease = LeaseNone
-			s.leaseOpGen = 0
-		}
-		s.stateMu.Unlock()
-		m.publishSnapshot(s)
+		m.reconcileSlotAfterReconfig(s, opGen)
 	}()
 
 	if cancel != nil {
@@ -1981,13 +2072,7 @@ func (m *ReaderManager) stopSlotWithoutPersist(ctx context.Context, s *readerSlo
 	s.stateMu.Unlock()
 
 	defer func() {
-		s.stateMu.Lock()
-		if s.lease == LeaseReconfig && s.leaseOpGen == opGen {
-			s.lease = LeaseNone
-			s.leaseOpGen = 0
-		}
-		s.stateMu.Unlock()
-		m.publishSnapshot(s)
+		m.reconcileSlotAfterReconfig(s, opGen)
 	}()
 
 	if oldCancel != nil {
@@ -2004,6 +2089,64 @@ func (m *ReaderManager) stopSlotWithoutPersist(ctx context.Context, s *readerSlo
 		}
 	}
 	return stopErr
+}
+
+func (m *ReaderManager) reconcileSlotAfterReconfig(s *readerSlot, opGen uint64) {
+	for {
+		s.stateMu.Lock()
+		iccid := s.verifiedICCID
+		present := s.present
+		st := s.state
+		curOpGen := s.opGen
+		s.stateMu.Unlock()
+
+		var latest store.SimCard
+		var hasLatest bool
+		if m.store != nil && iccid != "" && present && curOpGen == opGen && (st == StateNeedsReview || st == StateStandby) {
+			if c, err := m.store.GetSimCard(iccid); err == nil {
+				latest = c
+				hasLatest = true
+			}
+		}
+
+		var cardToWake *store.SimCard
+		s.stateMu.Lock()
+		if hasLatest && s.opGen == opGen && s.verifiedICCID == iccid && s.present && s.verifiedPolicyVersion > latest.PolicyVersion {
+			s.stateMu.Unlock()
+			continue
+		}
+		if s.lease == LeaseReconfig && s.leaseOpGen == opGen {
+			s.lease = LeaseNone
+			s.leaseOpGen = 0
+		}
+		if hasLatest && s.opGen == opGen && s.verifiedICCID == iccid && s.present && s.lease == LeaseNone {
+			if latest.PolicyVersion > s.verifiedPolicyVersion {
+				s.verifiedPolicyVersion = latest.PolicyVersion
+			}
+			if latest.NeedsReview && s.state == StateStandby {
+				s.state = StateNeedsReview
+				s.lastError = ErrCardNeedsReview.Error()
+				s.updatedAt = m.now()
+			} else if !latest.NeedsReview && s.state == StateNeedsReview {
+				s.state = StateStandby
+				s.lastError = ""
+				s.updatedAt = m.now()
+				if latest.AutoStart && !s.isManualHoldForLocked(iccid) {
+					cp := latest
+					cardToWake = &cp
+				}
+			}
+		}
+		s.stateMu.Unlock()
+
+		m.publishSnapshot(s)
+		if cardToWake != nil {
+			m.spawnBG(func() {
+				m.triggerCardStartAsync(context.Background(), s, *cardToWake)
+			})
+		}
+		return
+	}
 }
 
 // UpdateCardPolicy applies a CAS-checked policy patch. If the card is currently
@@ -2027,6 +2170,10 @@ func (m *ReaderManager) UpdateCardPolicy(ctx context.Context, iccid string, expe
 
 	s.stateMu.Lock()
 	if s.verifiedICCID != updated.ICCID {
+		s.stateMu.Unlock()
+		return updated, nil
+	}
+	if updated.PolicyVersion < s.verifiedPolicyVersion {
 		s.stateMu.Unlock()
 		return updated, nil
 	}

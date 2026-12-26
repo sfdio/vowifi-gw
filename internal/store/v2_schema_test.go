@@ -170,3 +170,60 @@ func TestV2StoreOperationalCRUD(t *testing.T) {
 		t.Fatalf("expected conflict marked resolved, got %+v err=%v", confs, err)
 	}
 }
+
+func TestStage2CSaveEUICCOverviewAtomicAndNoEIDOverwrite(t *testing.T) {
+	v2, err := OpenV2(filepath.Join(t.TempDir(), "eid.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+
+	const (
+		eidA   = "89049032000000000000000000000001"
+		eidB   = "89049032000000000000000000000002"
+		cardNo = "89012804332291776571"
+		cardB  = "89012804332291776572"
+		stubID = "89012804332291776573"
+	)
+	if _, err := v2.UpsertSimCard(SimCard{ICCID: cardNo, MCC: "310", ProxyMode: "direct"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2.UpsertSimCard(SimCard{ICCID: cardB, MCC: "310", ProxyMode: "direct"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.LinkCardEID(cardB, eidB); err != nil {
+		t.Fatal(err)
+	}
+	// Direct LinkCardEID must not overwrite an existing non-empty EID.
+	if err := v2.LinkCardEID(cardB, eidA); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := v2.GetSimCard(cardB); err != nil || c.EID != eidB {
+		t.Fatalf("expected cardB EID preserved as %s, got %+v err=%v", eidB, c, err)
+	}
+
+	now := time.Now().UTC()
+	if err := v2.SaveEUICCOverview(EUICC{EID: eidA, FreeNVMem: 4096, LastSyncedAt: &now}, true, []ESIMProfile{
+		{ICCID: cardNo, State: "ENABLED", Nickname: "FillMe"},
+		{ICCID: cardB, State: "disabled", Nickname: "DifferentChip"},
+		{ICCID: stubID, State: "disabled", Nickname: "Unseen"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if eu, err := v2.GetEUICC(eidA); err != nil || eu.FreeNVMem != 4096 {
+		t.Fatalf("expected euicc saved, got %+v err=%v", eu, err)
+	}
+	profs, err := v2.ListESIMProfiles(eidA)
+	if err != nil || len(profs) != 3 {
+		t.Fatalf("expected 3 cached profiles, got %+v err=%v", profs, err)
+	}
+	if c, err := v2.GetSimCard(cardNo); err != nil || c.EID != eidA {
+		t.Fatalf("expected empty card EID filled with %s, got %+v err=%v", eidA, c, err)
+	}
+	if c, err := v2.GetSimCard(cardB); err != nil || c.EID != eidB {
+		t.Fatalf("expected SaveEUICCOverview not to overwrite cardB EID %s, got %+v err=%v", eidB, c, err)
+	}
+	if _, err := v2.GetSimCard(stubID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected no stub sim_cards row inserted for unseen profile, got err=%v", err)
+	}
+}

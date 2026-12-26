@@ -413,9 +413,9 @@ func (c *callRuntime) watchInvite(ctx context.Context, peer, callID string, cseq
 			cancelRequested := c.cancelRequested
 			c.mu.Unlock()
 			if cancelRequested {
-				c.finish("ended", nil)
+				c.finishForCallID(callID, "ended", nil)
 			} else {
-				c.finish("failed", fmt.Errorf("IMS INVITE timed out"))
+				c.finishForCallID(callID, "failed", fmt.Errorf("IMS INVITE timed out"))
 			}
 			return
 		case response, ok := <-responses:
@@ -426,9 +426,9 @@ func (c *callRuntime) watchInvite(ctx context.Context, peer, callID string, cseq
 				c.mu.Unlock()
 				if current {
 					if cancelRequested {
-						c.finish("ended", nil)
+						c.finishForCallID(callID, "ended", nil)
 					} else {
-						c.finish("failed", fmt.Errorf("IMS INVITE response stream closed"))
+						c.finishForCallID(callID, "failed", fmt.Errorf("IMS INVITE response stream closed"))
 					}
 				}
 				return
@@ -512,7 +512,7 @@ func (c *callRuntime) watchInvite(ctx context.Context, peer, callID string, cseq
 					err = c.service.transportRuntime.enqueueWrite(ctx, ack)
 				}
 				if err != nil {
-					c.finish("failed", err)
+					c.finishForCallID(callID, "failed", err)
 					return
 				}
 				if wasCancelling {
@@ -523,7 +523,7 @@ func (c *callRuntime) watchInvite(ctx context.Context, peer, callID string, cseq
 					if bye, buildErr := c.buildRequest(sip.BYE, peer, callID, byeCSeq, nil); buildErr == nil {
 						_ = c.service.transportRuntime.enqueueWrite(ctx, bye)
 					}
-					c.finish("ended", nil)
+					c.finishForCallID(callID, "ended", nil)
 					return
 				}
 				if mediaErr != nil {
@@ -536,7 +536,7 @@ func (c *callRuntime) watchInvite(ctx context.Context, peer, callID string, cseq
 					if bye, buildErr := c.buildRequest(sip.BYE, peer, callID, byeCSeq, nil); buildErr == nil {
 						_ = c.service.transportRuntime.enqueueWrite(ctx, bye)
 					}
-					c.finish("failed", mediaErr)
+					c.finishForCallID(callID, "failed", mediaErr)
 					return
 				}
 				c.mu.Lock()
@@ -559,7 +559,7 @@ func (c *callRuntime) watchInvite(ctx context.Context, peer, callID string, cseq
 					_ = c.service.transportRuntime.enqueueWrite(ctx, ack)
 				}
 				if wasCancelling {
-					c.finish("ended", nil)
+					c.finishForCallID(callID, "ended", nil)
 					return
 				}
 				if response.StatusCode == 422 && sessionRetries < 2 {
@@ -578,7 +578,7 @@ func (c *callRuntime) watchInvite(ctx context.Context, peer, callID string, cseq
 						continue
 					}
 				}
-				c.finish("failed", callRejectionErrorWithFallback(response, lastInviteReason))
+				c.finishForCallID(callID, "failed", callRejectionErrorWithFallback(response, lastInviteReason))
 				c.service.requestInviteRegistrationRecovery(response)
 				return
 			}
@@ -671,7 +671,7 @@ func (c *callRuntime) handleRequest(req *sip.Request, responder SIPResponder) {
 			return
 		}
 		_ = responder(newIncomingDialogResponse(req, 200, "OK", nil, toTag))
-		c.finish("ended", nil)
+		c.finishForCallID(callID, "ended", nil)
 	case "PRACK", "UPDATE":
 		c.handleInDialogUpdate(req, responder)
 	case "INFO":
@@ -870,7 +870,7 @@ func (c *callRuntime) sendDeferredIncomingRingingLocked(req *sip.Request, toTag 
 	err := responder(ringing)
 	c.emitIncomingResponseSent(callID, req, ringing, err)
 	if err != nil {
-		c.finish("failed", fmt.Errorf("imscore: write deferred incoming INVITE Ringing: %w", err))
+		c.finishForCallID(callID, "failed", fmt.Errorf("imscore: write deferred incoming INVITE Ringing: %w", err))
 		return
 	}
 	if reliable && stopCh != nil {
@@ -1101,7 +1101,7 @@ func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 		allocation, allocErr := c.allocateIncomingMedia(mediaCtx)
 		if allocErr != nil {
 			_ = responder(newIncomingDialogResponse(req, 500, "Server Internal Error", nil, toTag))
-			c.finish("failed", fmt.Errorf("imscore: allocate early incoming media: %w", allocErr))
+			c.finishForCallID(callID, "failed", fmt.Errorf("imscore: allocate early incoming media: %w", allocErr))
 			return
 		}
 		earlySDP := c.localSDP(allocation.port)
@@ -1136,7 +1136,7 @@ func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 		err := responder(resp183)
 		c.emitIncomingResponseSent(callID, req, resp183, err)
 		if err != nil {
-			c.finish("failed", fmt.Errorf("imscore: write incoming INVITE 183: %w", err))
+			c.finishForCallID(callID, "failed", fmt.Errorf("imscore: write incoming INVITE 183: %w", err))
 			return
 		}
 		go c.retransmitReliableProvisional(req, toTag, 1, 183, "Session Progress", earlySDP, requirePrecond, stopCh)
@@ -1169,7 +1169,7 @@ func (c *callRuntime) handleInvite(req *sip.Request, responder SIPResponder) {
 		// applyRemoteSDP may already have recorded the remote RTP parameters.
 		// finish clears those partial fields (and any future media allocation)
 		// before another INVITE is admitted.
-		c.finish("failed", fmt.Errorf("imscore: write incoming INVITE Ringing: %w", err))
+		c.finishForCallID(callID, "failed", fmt.Errorf("imscore: write incoming INVITE Ringing: %w", err))
 		return
 	}
 	if require100rel && stopCh != nil {
@@ -1280,7 +1280,7 @@ func (c *callRuntime) answerForCall(ctx context.Context, expectedCallID string) 
 	err := responder(response)
 	c.emitIncomingResponseSent(callID, req, response, err)
 	if err != nil {
-		c.finish("failed", err)
+		c.finishForCallID(callID, "failed", err)
 		c.incomingFinalMu.Unlock()
 		return err
 	}
@@ -1396,7 +1396,7 @@ func (c *callRuntime) rejectPendingLockedForCall(code int, reason, expectedCallI
 	}
 	err := responder(resp)
 	c.emitIncomingResponseSent(callID, req, resp, err)
-	c.finish("ended", err)
+	c.finishForCallID(callID, "ended", err)
 	return err
 }
 
@@ -1440,12 +1440,23 @@ func (c *callRuntime) hangupForCall(ctx context.Context, expectedCallID string) 
 		// final 487 (or a raced 2xx). The final response still requires ACK.
 		return nil
 	}
-	c.finish("ended", err)
+	c.finishForCallID(callID, "ended", err)
 	return err
 }
 
 func (c *callRuntime) finish(state string, err error) {
+	c.finishForCallID("", state, err)
+}
+
+// finishForCallID checks expected call identity and detaches dialog resources
+// in a single critical section so delayed transport completions cannot clear a
+// newer call that replaced the original one.
+func (c *callRuntime) finishForCallID(expected, state string, err error) {
 	c.mu.Lock()
+	if expected != "" && c.state.CallID != expected {
+		c.mu.Unlock()
+		return
+	}
 	prevState := c.state.State
 	prevCallID := c.state.CallID
 	prevDir := c.state.Direction

@@ -2017,3 +2017,70 @@ func TestCallMediaStatsEmittedOnFinish(t *testing.T) {
 		t.Fatalf("unexpected call_media_stats downlink diag: %+v", stats)
 	}
 }
+
+func TestStage2CInFlightBYEDoesNotFinishNewerCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	writeTasks := make(chan sipWriteTask)
+	c := newCallRuntime(&Service{
+		cfg: Config{
+			LocalIP:    net.ParseIP("127.0.0.1"),
+			HomeDomain: "ims.example.test",
+			Realm:      "ims.example.test",
+			PublicURI:  "sip:100@ims.example.test",
+		},
+		lifecycleCtx: ctx,
+		network:      localMediaIMSNetwork{},
+		transportRuntime: &transportRuntime{
+			tcpWriteCh: writeTasks,
+			policy:     ipsec3gpp.Policy{LocalPortC: 5064, LocalPortS: 5063},
+			responses:  make(map[string]map[uint64]chan *sip.Response),
+		},
+	})
+	defer c.finish("ended", nil)
+	c.state = CallState{CallID: "call-a@test", State: "active", Direction: "outgoing", Peer: "+100"}
+	c.localTag = "local"
+	c.remoteTag = "remote"
+
+	done := make(chan error, 1)
+	go func() { done <- c.hangupForCall(ctx, "call-a@test") }()
+
+	var task sipWriteTask
+	select {
+	case task = <-writeTasks:
+	case err := <-done:
+		t.Fatalf("expected BYE write queued, returned early: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for BYE write")
+	}
+	if !strings.HasPrefix(string(task.payload), "BYE ") || !strings.Contains(string(task.payload), "call-a@test") {
+		t.Fatalf("unexpected SIP payload: %q", string(task.payload))
+	}
+
+	responder := func(*sip.Response) error { return nil }
+	remoteBye := sip.NewRequest(sip.BYE, sip.Uri{User: "100", Host: "ims.example.test"})
+	remoteBye.AppendHeader(sip.NewHeader("Call-ID", "call-a@test"))
+	remoteBye.AppendHeader(sip.NewHeader("CSeq", "2 BYE"))
+	remoteBye.AppendHeader(sip.NewHeader("From", "<sip:peer@ims.example.test>;tag=remote"))
+	remoteBye.AppendHeader(sip.NewHeader("To", "<sip:100@ims.example.test>;tag=local"))
+	c.handleRequest(remoteBye, responder)
+	if got := c.snapshot(); got.State != "ended" {
+		t.Fatalf("expected call-a ended after remote BYE, got %+v", got)
+	}
+
+	c.handleRequest(testIncomingInvite("call-b@test", 3), responder)
+	if got := c.snapshot(); got.State != "incoming" || got.CallID != "call-b@test" {
+		t.Fatalf("expected call-b incoming before stale BYE finishes, got %+v", got)
+	}
+	if err := c.hangupForCall(ctx, "call-a@test"); !errors.Is(err, ErrCallIDMismatch) {
+		t.Fatalf("expected ErrCallIDMismatch for stale hangupForCall, got %v", err)
+	}
+
+	task.done <- nil
+	if err := <-done; err != nil {
+		t.Fatalf("unexpected error from completed BYE: %v", err)
+	}
+	if after := c.snapshot(); after.State != "incoming" || after.CallID != "call-b@test" {
+		t.Fatalf("stale BYE completion clobbered newer call: %+v", after)
+	}
+}

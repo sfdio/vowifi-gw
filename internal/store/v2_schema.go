@@ -692,8 +692,8 @@ func (s *V2Store) UpsertSimCard(c SimCard) (SimCard, error) {
 	return s.GetSimCard(c.ICCID)
 }
 
-// LinkCardEID updates the cached EID on an existing sim_cards row only; it
-// never inserts stub card records for disabled profiles.
+// LinkCardEID fills an empty cached EID on an existing sim_cards row only; it
+// never inserts stub card records and never overwrites a different non-empty EID.
 func (s *V2Store) LinkCardEID(iccid, eid string) error {
 	iccid = strings.TrimSpace(iccid)
 	eid = strings.TrimSpace(eid)
@@ -701,8 +701,8 @@ func (s *V2Store) LinkCardEID(iccid, eid string) error {
 		return nil
 	}
 	_, err := s.db.Exec(
-		`UPDATE sim_cards SET eid = ?, updated_at = ? WHERE iccid = ? AND (eid = '' OR eid != ?)`,
-		eid, time.Now().UTC().UnixMilli(), iccid, eid,
+		`UPDATE sim_cards SET eid = ?, updated_at = ? WHERE iccid = ? AND eid = ''`,
+		eid, time.Now().UTC().UnixMilli(), iccid,
 	)
 	return err
 }
@@ -1266,6 +1266,78 @@ func (s *V2Store) ReplaceESIMProfiles(eid string, profiles []ESIMProfile) error 
 			eid, iccid, strings.TrimSpace(p.ISDPAID), state, p.Nickname, p.Provider, p.ProfileName, p.ProfileClass, nowMs,
 		); err != nil {
 			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// SaveEUICCOverview atomically persists the eUICC row, optional profile cache
+// replacement, and non-overwriting EID links on existing sim_cards rows in one
+// SQLite transaction.
+func (s *V2Store) SaveEUICCOverview(e EUICC, replaceProfiles bool, profiles []ESIMProfile) error {
+	e.EID = strings.TrimSpace(e.EID)
+	if e.EID == "" {
+		return errors.New("store: euicc eid is required")
+	}
+	now := time.Now().UTC()
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = now
+	}
+	e.UpdatedAt = now
+	nowMs := now.UnixMilli()
+	var synced any
+	if e.LastSyncedAt != nil {
+		synced = e.LastSyncedAt.UnixMilli()
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`INSERT INTO euiccs
+		(eid, last_reader_id, default_smdp, root_smds, profile_version, firmware_version, free_nv_mem, free_vol_mem, last_synced_at, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(eid) DO UPDATE SET
+			last_reader_id=CASE WHEN excluded.last_reader_id!='' THEN excluded.last_reader_id ELSE euiccs.last_reader_id END,
+			default_smdp=CASE WHEN excluded.default_smdp!='' THEN excluded.default_smdp ELSE euiccs.default_smdp END,
+			root_smds=CASE WHEN excluded.root_smds!='' THEN excluded.root_smds ELSE euiccs.root_smds END,
+			profile_version=CASE WHEN excluded.profile_version!='' THEN excluded.profile_version ELSE euiccs.profile_version END,
+			firmware_version=CASE WHEN excluded.firmware_version!='' THEN excluded.firmware_version ELSE euiccs.firmware_version END,
+			free_nv_mem=excluded.free_nv_mem,
+			free_vol_mem=excluded.free_vol_mem,
+			last_synced_at=COALESCE(excluded.last_synced_at, euiccs.last_synced_at),
+			updated_at=excluded.updated_at`,
+		e.EID, e.LastReaderID, e.DefaultSMDP, e.RootSMDS, e.ProfileVersion, e.FirmwareVersion,
+		e.FreeNVMem, e.FreeVolMem, synced, e.CreatedAt.UnixMilli(), e.UpdatedAt.UnixMilli(),
+	); err != nil {
+		return err
+	}
+	if replaceProfiles {
+		if _, err := tx.Exec(`DELETE FROM esim_profiles WHERE eid=?`, e.EID); err != nil {
+			return err
+		}
+		for _, p := range profiles {
+			iccid := strings.TrimSpace(p.ICCID)
+			if iccid == "" {
+				continue
+			}
+			state := strings.ToLower(strings.TrimSpace(p.State))
+			if state != "enabled" {
+				state = "disabled"
+			}
+			if _, err := tx.Exec(`INSERT INTO esim_profiles
+				(eid, iccid, isdp_aid, state, nickname, provider, profile_name, profile_class, updated_at)
+				VALUES (?,?,?,?,?,?,?,?,?)`,
+				e.EID, iccid, strings.TrimSpace(p.ISDPAID), state, p.Nickname, p.Provider, p.ProfileName, p.ProfileClass, nowMs,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(
+				`UPDATE sim_cards SET eid = ?, updated_at = ? WHERE iccid = ? AND eid = ''`,
+				e.EID, nowMs, iccid,
+			); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()

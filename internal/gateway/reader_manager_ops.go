@@ -505,6 +505,9 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, 0, esim.VerifiedTarget{}, nil, err
+	}
 	if m.esim == nil {
 		return nil, nil, 0, esim.VerifiedTarget{}, nil, errors.New("gateway: eSIM manager unavailable")
 	}
@@ -514,6 +517,11 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 	}
 	opCtx, opCancel := context.WithCancel(ctx)
 	s.stateMu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.stateMu.Unlock()
+		opCancel()
+		return nil, nil, 0, esim.VerifiedTarget{}, nil, err
+	}
 	if s.state == StateTeardownPending && s.hwDone != nil {
 		s.stateMu.Unlock()
 		opCancel()
@@ -571,7 +579,10 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 	}
 	m.finalizeDetachedCall(cdr)
 	rollbackLease := func() {
+		closed := m.isClosed()
+		var shouldReprobeNow bool
 		s.stateMu.Lock()
+		slotStillOwned := s.opGen == opGen && s.lease == LeaseESIM && s.leaseOpGen == opGen && s.present && !closed
 		if s.lease == LeaseESIM && s.leaseOpGen == opGen {
 			s.lease = LeaseNone
 			s.leaseOpGen = 0
@@ -585,8 +596,21 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 			}
 			s.updatedAt = m.now()
 		}
+		if slotStillOwned {
+			if s.hwDone != nil {
+				s.deferredProbe = true
+			} else {
+				shouldReprobeNow = true
+			}
+		}
 		s.stateMu.Unlock()
 		opCancel()
+		m.publishSnapshot(s)
+		if shouldReprobeNow {
+			m.spawnBG(func() {
+				m.reprobeAfterESIM(s)
+			})
+		}
 	}
 	if rt != nil {
 		m.terminateRuntimeSessions(rt, "eSIM exclusive operation")
@@ -684,6 +708,11 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 		return esim.Overview{}, opErr
 	}
 	if opErr == nil {
+		if exp := strings.TrimSpace(guard.ExpectedEID); exp != "" && !strings.EqualFold(strings.TrimSpace(ov.Chip.EID), exp) {
+			opErr = fmt.Errorf("%w: expected eid %s got %s", esim.ErrEIDMismatch, exp, ov.Chip.EID)
+		}
+	}
+	if opErr == nil {
 		m.persistEUICCOverview(s.id, ov)
 		s.stateMu.Lock()
 		if s.opGen == opGen && s.present {
@@ -695,7 +724,10 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 	if shouldRecover {
 		m.reprobeAfterESIM(s)
 	}
-	return ov, opErr
+	if opErr != nil {
+		return esim.Overview{}, opErr
+	}
+	return ov, nil
 }
 
 func (m *ReaderManager) ESIMDownload(ctx context.Context, readerID string, guard ReaderTargetGuard, req esim.DownloadRequest) (esim.ActionResult, error) {

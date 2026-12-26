@@ -152,6 +152,24 @@ func (m *Manager) withVerifiedLock(
 	})
 }
 
+func (m *Manager) checkLPACBindingLocked(ctx context.Context, vt VerifiedTarget, reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader) error {
+	current, err := m.pcsc.CheckTargetContinuity(ctx, vt.Selector, baseline)
+	if err != nil {
+		return err
+	}
+	if current.Name != baseline.Name || current.Index != baseline.Index {
+		return fmt.Errorf("%w: PC/SC enumeration changed (name %q->%q index %d->%d)", pcsc.ErrReaderChanged, baseline.Name, current.Name, baseline.Index, current.Index)
+	}
+	actual, err := m.resolveLPACReaderIFID(ctx, reader)
+	if err != nil {
+		return err
+	}
+	if actual != ifid {
+		return fmt.Errorf("%w: lpac IFID changed (%q->%q)", pcsc.ErrReaderChanged, ifid, actual)
+	}
+	return nil
+}
+
 func (m *Manager) reverifyTargetBeforeWriteLocked(
 	ctx context.Context,
 	vt VerifiedTarget,
@@ -169,7 +187,7 @@ func (m *Manager) reverifyTargetBeforeWriteLocked(
 			return err
 		}
 	}
-	if _, err := m.pcsc.CheckTargetContinuity(ctx, vt.Selector, baseline); err != nil {
+	if err := m.checkLPACBindingLocked(ctx, vt, reader, ifid, baseline); err != nil {
 		return err
 	}
 	chipRaw, _, _, err := m.execLPACLocked(ctx, reader, ifid, "", vt.ISDRAID, 30*time.Second, "chip", "info")
@@ -204,7 +222,7 @@ func (m *Manager) reverifyTargetBeforeWriteLocked(
 			return fmt.Errorf("%w: %s", ErrProfileNotFound, requireProfileID)
 		}
 	}
-	if _, err := m.pcsc.CheckTargetContinuity(ctx, vt.Selector, baseline); err != nil {
+	if err := m.checkLPACBindingLocked(ctx, vt, reader, ifid, baseline); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -263,7 +281,7 @@ func (m *Manager) verifyChipAndProfileLocked(
 func (m *Manager) VerifiedOverview(ctx context.Context, sel pcsc.Selector, isdrAID string) (Overview, error) {
 	var ov Overview
 	vt := VerifiedTarget{Selector: sel, ISDRAID: isdrAID}
-	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string, _ pcsc.RawReader) error {
+	err := m.withVerifiedLock(ctx, vt, func(reader pcsc.ReaderInfo, ifid string, baseline pcsc.RawReader) error {
 		chipRaw, _, _, err := m.execLPACLocked(ctx, reader, ifid, "", isdrAID, 30*time.Second, "chip", "info")
 		if err != nil {
 			return err
@@ -294,7 +312,10 @@ func (m *Manager) VerifiedOverview(ctx context.Context, sel pcsc.Selector, isdrA
 				ov.Notifications = list
 			}
 		}
-		return nil
+		if strings.TrimSpace(chip.EID) == "" {
+			return fmt.Errorf("%w: empty chip EID on overview", ErrEIDMismatch)
+		}
+		return m.reverifyTargetBeforeWriteLocked(ctx, vt, reader, ifid, baseline, chip.EID, "")
 	})
 	if err != nil {
 		return Overview{}, err
