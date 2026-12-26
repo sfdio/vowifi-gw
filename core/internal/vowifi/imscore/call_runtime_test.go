@@ -2351,3 +2351,196 @@ func TestStage2ERearmedUpdateStillACKsRefreshReinvite(t *testing.T) {
 		})
 	}
 }
+
+func TestStage2FRefreshACKRouteAndNewContact(t *testing.T) {
+	cases := []struct {
+		name           string
+		status         int
+		rearmUpdate    bool
+		contact        string
+		wantTarget     string
+		wantACKURI     string
+		wantOrigRoutes bool
+	}{
+		{
+			name:           "non2xx_488_preserves_route_and_ruri",
+			status:         488,
+			rearmUpdate:    true,
+			wantTarget:     "sip:mutated@192.0.2.50:5060",
+			wantOrigRoutes: true,
+		},
+		{
+			name:       "2xx_updates_remote_target_contact",
+			status:     200,
+			contact:    "<sip:peer-new@192.0.2.77:5062;transport=udp>",
+			wantTarget: "sip:peer-new@192.0.2.77:5062;transport=udp",
+			wantACKURI: "sip:peer-new@192.0.2.77:5062;transport=udp",
+		},
+		{
+			name:        "2xx_stale_gen_keeps_remote_target",
+			status:      200,
+			rearmUpdate: true,
+			contact:     "<sip:peer-new@192.0.2.77:5062;transport=udp>",
+			wantTarget:  "sip:peer-old@192.0.2.10:5060;transport=udp",
+			wantACKURI:  "sip:peer-old@192.0.2.10:5060;transport=udp",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, wt := stage2dNewCallRuntime(t)
+			origRoutes := []string{"<sip:r1.example.test;lr>", "<sip:r2.example.test;lr>"}
+			c.mu.Lock()
+			c.remoteTarget = "sip:peer-old@192.0.2.10:5060;transport=udp"
+			c.routeSet = append([]string(nil), origRoutes...)
+			c.mu.Unlock()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.refreshSession("call-a@test", 8, 0)
+			}()
+			var invTask sipWriteTask
+			select {
+			case invTask = <-wt:
+			case <-done:
+				t.Fatal("expected refresh re-INVITE")
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for re-INVITE")
+			}
+			parsedInv, err := sip.ParseMessage(invTask.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inv := parsedInv.(*sip.Request)
+			invTask.done <- nil
+
+			if tc.status >= 300 {
+				c.mu.Lock()
+				c.remoteTarget = "sip:mutated@192.0.2.50:5060"
+				c.routeSet = []string{"<sip:mutated.example.test;lr>"}
+				c.mu.Unlock()
+			}
+			if tc.rearmUpdate {
+				upd := sip.NewRequest(sip.UPDATE, sip.Uri{User: "100", Host: "ims.example.test"})
+				for _, h := range [][2]string{
+					{"Call-ID", "call-a@test"},
+					{"CSeq", "30 UPDATE"},
+					{"From", "<sip:peer@ims.example.test>;tag=remote"},
+					{"To", "<sip:100@ims.example.test>;tag=local"},
+					{"Supported", "timer"},
+					{"Session-Expires", "1800;refresher=uac"},
+				} {
+					upd.AppendHeader(sip.NewHeader(h[0], h[1]))
+				}
+				updStatus := 0
+				c.handleRequest(upd, func(r *sip.Response) error { updStatus = r.StatusCode; return nil })
+				if updStatus != 200 {
+					t.Fatalf("expected UPDATE 200, got %d", updStatus)
+				}
+			}
+
+			resp := sip.NewResponseFromRequest(inv, tc.status, "Final", nil)
+			if tc.contact != "" {
+				resp.AppendHeader(sip.NewHeader("Contact", tc.contact))
+			}
+			if tc.status == 200 {
+				resp.SetBody(pcmaSDP("192.0.2.99", 49000, ""))
+			}
+			c.service.transportRuntime.publishResponse(resp)
+
+			var ack *sip.Request
+		drain:
+			for {
+				select {
+				case task := <-wt:
+					parsed, pErr := sip.ParseMessage(task.payload)
+					if pErr != nil {
+						t.Fatal(pErr)
+					}
+					ack = parsed.(*sip.Request)
+					task.done <- nil
+				case <-done:
+					break drain
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for ACK/completion")
+				}
+			}
+			if ack == nil || ack.Method != sip.ACK {
+				t.Fatalf("expected ACK request, got %v", ack)
+			}
+			if tc.wantOrigRoutes {
+				if ack.Recipient.String() != inv.Recipient.String() {
+					t.Fatalf("488 ACK R-URI=%q want %q", ack.Recipient.String(), inv.Recipient.String())
+				}
+				if ack.Via().Params.GetOr("branch", "") != inv.Via().Params.GetOr("branch", "") {
+					t.Fatal("488 ACK branch mismatch")
+				}
+				gotRoutes := ack.GetHeaders("Route")
+				if len(gotRoutes) != len(origRoutes) {
+					t.Fatalf("488 ACK routes=%v want %v", gotRoutes, origRoutes)
+				}
+				for i, want := range origRoutes {
+					if gotRoutes[i].Value() != want {
+						t.Fatalf("488 ACK route[%d]=%q want %q", i, gotRoutes[i].Value(), want)
+					}
+				}
+			} else if ack.Recipient.String() != tc.wantACKURI {
+				t.Fatalf("2xx ACK R-URI=%q want %q", ack.Recipient.String(), tc.wantACKURI)
+			}
+			c.mu.Lock()
+			gotTarget := c.remoteTarget
+			c.mu.Unlock()
+			if gotTarget != tc.wantTarget {
+				t.Fatalf("remoteTarget=%q want %q", gotTarget, tc.wantTarget)
+			}
+		})
+	}
+}
+
+func TestStage2FOfferlessReinviteACKValidation(t *testing.T) {
+	c, _ := stage2dNewCallRuntime(t)
+	c.mu.Lock()
+	c.reinviteAwaitACK = true
+	c.reinviteCSeq = 50
+	c.mu.Unlock()
+
+	buildACK := func(cseq, fromTag, toTag string) *sip.Request {
+		ack := sip.NewRequest(sip.ACK, sip.Uri{User: "100", Host: "ims.example.test"})
+		ack.AppendHeader(sip.NewHeader("Call-ID", "call-a@test"))
+		ack.AppendHeader(sip.NewHeader("CSeq", cseq+" ACK"))
+		ack.AppendHeader(sip.NewHeader("From", "<sip:peer@ims.example.test>;tag="+fromTag))
+		ack.AppendHeader(sip.NewHeader("To", "<sip:100@ims.example.test>;tag="+toTag))
+		ack.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		ack.SetBody(pcmaSDP("192.0.2.88", 48000, ""))
+		return ack
+	}
+
+	for _, bad := range []struct {
+		name    string
+		cseq    string
+		fromTag string
+		toTag   string
+	}{
+		{name: "stale_cseq", cseq: "49", fromTag: "remote", toTag: "local"},
+		{name: "wrong_from_tag", cseq: "50", fromTag: "other", toTag: "local"},
+		{name: "wrong_to_tag", cseq: "50", fromTag: "remote", toTag: "other"},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			c.handleRequest(buildACK(bad.cseq, bad.fromTag, bad.toTag), func(*sip.Response) error { return nil })
+			c.mu.Lock()
+			awaiting, rtp := c.reinviteAwaitACK, c.remoteRTP.String()
+			c.mu.Unlock()
+			if !awaiting || rtp != "192.0.2.10:41000" {
+				t.Fatalf("bad ACK %s mutated offerless re-INVITE state: awaiting=%v rtp=%s", bad.name, awaiting, rtp)
+			}
+		})
+	}
+
+	c.handleRequest(buildACK("50", "remote", "local"), func(*sip.Response) error { return nil })
+	c.mu.Lock()
+	awaiting, rtp := c.reinviteAwaitACK, c.remoteRTP.String()
+	c.mu.Unlock()
+	if awaiting || rtp != "192.0.2.88:48000" {
+		t.Fatalf("matching ACK did not apply SDP answer: awaiting=%v rtp=%s", awaiting, rtp)
+	}
+}

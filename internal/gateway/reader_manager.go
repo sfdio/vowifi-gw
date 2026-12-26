@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -88,9 +87,7 @@ func copyRawReader(r pcsc.RawReader) *pcsc.RawReader {
 }
 
 func rawSwapDetected(prev, cur pcsc.RawReader) bool {
-	evChanged := !prev.EventCounterUnsupported && !cur.EventCounterUnsupported && cur.EventCounter != prev.EventCounter
-	atrChanged := len(cur.ATR) > 0 && len(prev.ATR) > 0 && !bytes.Equal(prev.ATR, cur.ATR)
-	return evChanged || atrChanged
+	return pcsc.CardSwapDetected(prev, cur)
 }
 
 type VoWiFiEngine interface {
@@ -1058,6 +1055,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		}
 		s.stateMu.Lock()
 		prevObs := s.lastObs
+		lostCard := !isNew && s.present && !r.CardPresent
 		s.lastObs = copyRawReader(r)
 		s.present = r.CardPresent
 		teardown := s.state == StateTeardownPending
@@ -1069,6 +1067,12 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		s.stateMu.Unlock()
 		if swapped {
 			return m.handleCardSwap(ctx, s)
+		}
+		// Serial -> USB promotion may have removed the previous key. In
+		// that case WatchReaderRemoved for the old key cannot clean up.
+		if lostCard {
+			m.handleCardRemoved(ctx, s)
+			return nil
 		}
 		if shouldProbe && !teardown {
 			return m.ProbeSlot(ctx, s.id)
@@ -1583,6 +1587,19 @@ func (m *ReaderManager) persistEUICCOverview(s *readerSlot, gen uint64, ov esim.
 	return m.store.SaveEUICCOverview(euicc, replaceProfiles, profs)
 }
 
+// A display name or incoming SIP fallback edit changes policy_version
+// without changing the running engine configuration. Preserve CAS for edits.
+func sameStartPolicy(a, b store.SimCard) bool {
+	return a.ICCID == b.ICCID && a.PIN == b.PIN &&
+		a.IMEI == b.IMEI && a.UserAgent == b.UserAgent &&
+		a.EPDGOverride == b.EPDGOverride && a.APNOverride == b.APNOverride &&
+		a.EPDGSkipCertVerify == b.EPDGSkipCertVerify &&
+		a.CarrierOverridesYAML == b.CarrierOverridesYAML &&
+		a.ProxyMode == b.ProxyMode && a.ProxyID == b.ProxyID &&
+		a.AutoStart == b.AutoStart && a.NeedsReview == b.NeedsReview &&
+		a.ArchivedUnassigned == b.ArchivedUnassigned
+}
+
 func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, opGen uint64, card store.SimCard, sel pcsc.Selector) error {
 	if m.proxies == nil {
 		s.setWaitingProxy(opGen, "", "", "proxy resolver unavailable")
@@ -1664,6 +1681,15 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 
 	// Pre-Start check under stateMu before launching Engine.Start without locks.
 	s.stateMu.Lock()
+	for s.opGen == opGen && s.verifiedPolicyVersion > card.PolicyVersion {
+		s.stateMu.Unlock()
+		latest, err := m.store.GetSimCard(card.ICCID)
+		if err != nil || latest.PolicyVersion <= card.PolicyVersion || !sameStartPolicy(card, latest) {
+			return context.Canceled
+		}
+		card = latest
+		s.stateMu.Lock()
+	}
 	if s.opGen != opGen || s.verifiedPolicyVersion != card.PolicyVersion || s.isManualHoldForLocked(card.ICCID) {
 		s.stateMu.Unlock()
 		return context.Canceled
@@ -1734,7 +1760,7 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 	// Post-Start re-verification: if opGen/policyVersion changed or ManualStop ran
 	// during Engine.Start(), stop immediately before releasing hwDone.
 	latestCard, gErr := m.store.GetSimCard(card.ICCID)
-	stillWanted := gErr == nil && latestCard.AutoStart && !latestCard.NeedsReview && latestCard.PolicyVersion == card.PolicyVersion
+	stillWanted := gErr == nil && latestCard.AutoStart && !latestCard.NeedsReview && (latestCard.PolicyVersion == card.PolicyVersion || sameStartPolicy(card, latestCard))
 	s.stateMu.Lock()
 	valid := startErr == nil && s.opGen == opGen && s.runtime == rt && !s.isManualHoldForLocked(card.ICCID) && opCtx.Err() == nil && stillWanted
 	var cdr *store.V2CallRecord

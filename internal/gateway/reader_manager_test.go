@@ -2192,3 +2192,285 @@ func TestStage2ELateOverviewDoesNotOverwriteCacheOrRestartNewCard(t *testing.T) 
 		})
 	}
 }
+
+type stage2fProxy struct {
+	fn func(store.SimCard) (string, string, string, string, error)
+}
+
+func (p *stage2fProxy) ResolveForCard(card store.SimCard) (string, string, string, string, error) {
+	return p.fn(card)
+}
+
+func TestStage2FSerialChangeAndEmptyUpgradeInvalidateOldCard(t *testing.T) {
+	t.Run("serial_snapshot", func(t *testing.T) {
+		r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 0x01}}
+		r2 := r1
+		r2.SerialNo = "S2"
+		evs := pcsc.DiffReaderSnapshots([]pcsc.RawReader{r1}, []pcsc.RawReader{r2})
+		if len(evs) != 1 || evs[0].Type != pcsc.WatchCardSwapped {
+			t.Fatalf("expected WatchCardSwapped on serial change, got %+v", evs)
+		}
+		sameCase := r1
+		sameCase.SerialNo = "s1"
+		if evs := pcsc.DiffReaderSnapshots([]pcsc.RawReader{r1}, []pcsc.RawReader{sameCase}); len(evs) != 0 {
+			t.Fatalf("expected no event on case-only serial match, got %+v", evs)
+		}
+	})
+
+	t.Run("serial_watch", func(t *testing.T) {
+		var starts, stops atomic.Int32
+		v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+				e := &rmFakeEngine{host: h}
+				e.startHook = func(string) error { starts.Add(1); return nil }
+				e.stopHook = func() error { stops.Add(1); return nil }
+				return e
+			},
+		})
+		ctx := context.Background()
+		_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct", AutoStart: true})
+		r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 0x01}}
+		b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+		if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+			t.Fatal(err)
+		}
+		rid := readerIDByKey(t, rm, "usb:1-9#0")
+		if s, _ := rm.Snapshot(rid); s.ICCID != rmCardA || !s.Registered {
+			t.Fatalf("expected card A online, got %+v", s)
+		}
+		r2 := r1
+		r2.SerialNo = "S2"
+		b.set([]pcsc.RawReader{r2}, map[string]*rmSimCard{r2.Name: {iccidHex: rmCardB, imsi: "310280987654321"}})
+		if err := rm.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchReaderAdded, Reader: r2}); err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := rm.Snapshot(rid); s.ICCID != rmCardB || s.State != StateStandby || s.Registered || stops.Load() != 1 || starts.Load() != 1 {
+			t.Fatalf("expected card A stopped and card B in standby after serial swap, snap=%+v starts=%d stops=%d", s, starts.Load(), stops.Load())
+		}
+	})
+
+	t.Run("empty_upgrade", func(t *testing.T) {
+		var smsCalls, stops atomic.Int32
+		v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+				e := &rmFakeEngine{host: h}
+				e.stopHook = func() error { stops.Add(1); return nil }
+				e.cmdHook = func(cmd string) (string, error) {
+					if strings.Contains(cmd, `"sms"`) {
+						smsCalls.Add(1)
+					}
+					return "{}", nil
+				}
+				return e
+			},
+		})
+		ctx := context.Background()
+		_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct", AutoStart: true})
+		r1 := pcsc.RawReader{Name: "AK 00 00", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+		b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+		if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+			t.Fatal(err)
+		}
+		rid := readerIDByKey(t, rm, "serial:S1#0")
+		snBefore, _ := rm.Snapshot(rid)
+		if !snBefore.Registered || snBefore.ICCID != rmCardA {
+			t.Fatalf("expected card A ready before upgrade, got %+v", snBefore)
+		}
+		promoted := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: false, EventCounter: 2}
+		b.set([]pcsc.RawReader{promoted}, map[string]*rmSimCard{})
+		if err := rm.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchReaderAdded, Reader: promoted}); err != nil {
+			t.Fatal(err)
+		}
+		snAfter, _ := rm.Snapshot(rid)
+		if snAfter.State != StateEmpty || snAfter.Registered || stops.Load() != 1 {
+			t.Fatalf("expected empty slot and stopped runtime after empty upgrade, snap=%+v stops=%d", snAfter, stops.Load())
+		}
+		if _, err := rm.SendSMS(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA}, "+18005550100", "hi"); !errors.Is(err, ErrNoActiveCard) && !errors.Is(err, ErrTargetConflict) {
+			t.Fatalf("expected SendSMS rejected after empty upgrade, got %v", err)
+		}
+		if smsCalls.Load() != 0 {
+			t.Fatalf("expected 0 SMS sent after empty upgrade, got %d", smsCalls.Load())
+		}
+	})
+}
+
+func TestStage2FMetadataEditDuringRestartKeepsOnline(t *testing.T) {
+	cases := []struct {
+		name      string
+		wantReady bool
+		wantStops int32
+	}{
+		{name: "name_before_start", wantReady: true, wantStops: 0},
+		{name: "fallback_during_start", wantReady: true, wantStops: 0},
+		{name: "proxy_change_stops", wantReady: false, wantStops: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var starts, stops atomic.Int32
+			var hookOnce sync.Once
+			var v2 *store.V2Store
+			var rm *ReaderManager
+			var cardVer int64
+			inStart, releaseStart := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseStart) }) }
+			defer release()
+
+			px := &stage2fProxy{fn: func(c store.SimCard) (string, string, string, string, error) {
+				if tc.name == "name_before_start" && c.MCC != "" {
+					// Run after probe has populated MCC and before pre-Start check.
+					hookOnce.Do(func() {
+						name := "Renamed Card"
+						if _, err := rm.UpdateCardPolicy(context.Background(), rmCardA, c.PolicyVersion, store.SimCardPolicyPatch{Name: &name}); err != nil {
+							t.Errorf("UpdateCardPolicy(name) failed: %v", err)
+						}
+					})
+				}
+				return "", "direct", "direct", "", nil
+			}}
+			var b *rmBackend
+			v2, b, rm, _, _ = newRMTestFixture(t, ReaderManagerOptions{
+				Proxies: px,
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					e := &rmFakeEngine{host: h}
+					e.startHook = func(string) error {
+						starts.Add(1)
+						if tc.name == "fallback_during_start" || tc.name == "proxy_change_stops" {
+							hookOnce.Do(func() { close(inStart) })
+							<-releaseStart
+						}
+						return nil
+					}
+					e.stopHook = func() error { stops.Add(1); return nil }
+					return e
+				},
+			})
+			ctx := context.Background()
+			card, err := v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct", AutoStart: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cardVer = card.PolicyVersion
+			r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+			b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+
+			syncDone := make(chan error, 1)
+			go func() {
+				syncDone <- rm.SyncSnapshot(ctx, b.readers)
+			}()
+			if tc.name == "fallback_during_start" || tc.name == "proxy_change_stops" {
+				select {
+				case <-inStart:
+				case <-time.After(3 * time.Second):
+					t.Fatal("Engine.Start not reached")
+				}
+				cur, err := v2.GetSimCard(rmCardA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cardVer = cur.PolicyVersion
+				var patch store.SimCardPolicyPatch
+				if tc.name == "fallback_during_start" {
+					no := false
+					patch.FallbackToReaderExt = &no
+					if _, err := rm.UpdateCardPolicy(ctx, rmCardA, cardVer, patch); err != nil {
+						t.Fatalf("UpdateCardPolicy failed: %v", err)
+					}
+				} else {
+					auto := "auto"
+					patch.ProxyMode = &auto
+					if _, err := v2.UpdateSimCardPolicy(rmCardA, cardVer, patch); err != nil {
+						t.Fatalf("UpdateSimCardPolicy failed: %v", err)
+					}
+				}
+				release()
+			}
+			_ = <-syncDone
+			rid := readerIDByKey(t, rm, "usb:1-9#0")
+			sn, _ := rm.Snapshot(rid)
+			if tc.wantReady {
+				if !sn.Registered || sn.State != StateReady || starts.Load() != 1 || stops.Load() != tc.wantStops {
+					t.Fatalf("expected card kept online, snap=%+v starts=%d stops=%d", sn, starts.Load(), stops.Load())
+				}
+			} else {
+				if sn.Registered || sn.State != StateStandby || starts.Load() != 1 || stops.Load() != tc.wantStops {
+					t.Fatalf("expected proxy change to stop card, snap=%+v starts=%d stops=%d", sn, starts.Load(), stops.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestStage2FSendSMSHistoryFailurePreservesSendResult(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sendErr    error
+		wantStatus string
+	}{
+		{name: "sent_history_error", sendErr: nil, wantStatus: "sent"},
+		{name: "failed_history_error", sendErr: errors.New("ims 500"), wantStatus: "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sms.db")
+			v2, err := store.OpenV2(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v2.Close()
+			b := &rmBackend{}
+			rm := NewReaderManager(v2, pcsc.NewWithBackend(b), ReaderManagerOptions{
+				Proxies: &rmFakeProxy{},
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					e := &rmFakeEngine{host: h}
+					e.cmdHook = func(cmd string) (string, error) {
+						if strings.Contains(cmd, `"sms"`) && tc.sendErr != nil {
+							return "", tc.sendErr
+						}
+						return "{}", nil
+					}
+					return e
+				},
+			})
+			defer rm.Close()
+			ctx := context.Background()
+			_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct", AutoStart: true})
+			r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+			b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+			if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+				t.Fatal(err)
+			}
+			rid := readerIDByKey(t, rm, "usb:1-9#0")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(`CREATE TRIGGER stage2f_block_msg BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+				t.Fatal(err)
+			}
+			evCh, unsub := rm.Subscribe()
+			defer unsub()
+
+			msg, sendErr := rm.SendSMS(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA}, "+18005550100", "hello")
+			if !errors.Is(sendErr, ErrSMSHistory) {
+				t.Fatalf("expected ErrSMSHistory, got %v", sendErr)
+			}
+			if tc.sendErr != nil && !errors.Is(sendErr, tc.sendErr) {
+				t.Fatalf("expected wrapped send error %v, got %v", tc.sendErr, sendErr)
+			}
+			if msg.Status != tc.wantStatus || msg.CardICCID != rmCardA || msg.Body != "hello" {
+				t.Fatalf("unexpected returned msg: %+v", msg)
+			}
+			for {
+				select {
+				case ev := <-evCh:
+					if ev.Type == "sms" {
+						t.Fatalf("must not publish sms event when history save fails: %+v", ev)
+					}
+				default:
+					return
+				}
+			}
+		})
+	}
+}

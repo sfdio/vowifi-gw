@@ -443,6 +443,10 @@ func (m *ReaderManager) SendDTMFSession(sessionID, digit string) error {
 	return err
 }
 
+// ErrSMSHistory is a local storage error. A returned status of "sent"
+// means the command already succeeded and must not be retried.
+var ErrSMSHistory = errors.New("gateway: outgoing SMS history write failed")
+
 // SendSMS checks expected ICCID and slot_version both on entry and right before
 // invoking engine.Command("sms") so stale pages never send from a new card.
 func (m *ReaderManager) SendSMS(_ context.Context, readerID string, guard ReaderTargetGuard, recipient, text string) (store.V2Message, error) {
@@ -464,7 +468,7 @@ func (m *ReaderManager) SendSMS(_ context.Context, readerID string, guard Reader
 		return store.V2Message{}, ErrSlotBusyESIM
 	}
 	rt := s.runtime
-	if s.state != StateReady || rt == nil {
+	if !s.present || s.state != StateReady || rt == nil {
 		s.stateMu.Unlock()
 		return store.V2Message{}, ErrNoActiveCard
 	}
@@ -485,7 +489,7 @@ func (m *ReaderManager) SendSMS(_ context.Context, readerID string, guard Reader
 	if sendErr != nil {
 		status = "failed"
 	}
-	msg, _, _ := m.store.SaveMessage(store.V2Message{
+	out := store.V2Message{
 		CardICCID: cardICCID,
 		ReaderID:  readerID,
 		Direction: "out",
@@ -494,7 +498,12 @@ func (m *ReaderManager) SendSMS(_ context.Context, readerID string, guard Reader
 		Status:    status,
 		Read:      true,
 		CreatedAt: m.now(),
-	})
+	}
+	msg, _, saveErr := m.store.SaveMessage(out)
+	if saveErr != nil {
+		historyErr := fmt.Errorf("%w (send status=%s, do not replay): %w", ErrSMSHistory, status, saveErr)
+		return out, errors.Join(sendErr, historyErr)
+	}
 	m.publish(ReaderEvent{Type: "sms", ReaderID: readerID, CardICCID: cardICCID, Payload: msg})
 	return msg, sendErr
 }

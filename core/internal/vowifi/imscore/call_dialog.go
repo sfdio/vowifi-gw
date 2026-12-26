@@ -530,8 +530,15 @@ func (c *callRuntime) refreshSession(callID string, gen uint64, attempt int) {
 			if method == sip.INVITE {
 				// ACK the matching transaction even if an inbound UPDATE rearmed
 				// the timer. Keep the generation check below for all state changes.
-				non2xx := response.StatusCode >= 300
-				if ack, buildErr := c.buildDialogRequest(sip.ACK, peer, callID, seq, nil, &non2xx); buildErr == nil {
+				ackInfo := &refreshACKInfo{non2xx: response.StatusCode >= 300, gen: gen}
+				if ackInfo.non2xx {
+					if parsed, parseErr := sip.ParseMessage(payload); parseErr == nil {
+						ackInfo.original, _ = parsed.(*sip.Request)
+					}
+				} else if h := response.GetHeader("Contact"); h != nil {
+					ackInfo.contact = headerAddressURI(h.Value())
+				}
+				if ack, buildErr := c.buildDialogRequest(sip.ACK, peer, callID, seq, nil, ackInfo); buildErr == nil {
 					_ = rt.enqueueWrite(ctx, ack)
 				}
 			}
@@ -859,11 +866,19 @@ func (c *callRuntime) handleReinvite(req *sip.Request, responder SIPResponder) {
 	c.applySessionTimer(callID, decision)
 }
 
+// A delayed ACK for an earlier transaction cannot answer the pending offer.
+func (c *callRuntime) pendingOfferACKLocked(req *sip.Request) bool {
+	return c.reinviteAwaitACK && c.state.State == "active" && c.matchesActiveCallLocked(req) &&
+		req.CSeq() != nil && req.CSeq().MethodName == sip.ACK && requestCSeqNo(req) == c.reinviteCSeq &&
+		(c.localTag == "" || requestToTag(req) == c.localTag) &&
+		(c.remoteTag == "" || requestFromTag(req) == c.remoteTag)
+}
+
 // handleReinviteACK applies the SDP answer carried by the ACK for an
 // offerless re-INVITE.
 func (c *callRuntime) handleReinviteACK(req *sip.Request) {
 	c.mu.Lock()
-	if !c.reinviteAwaitACK {
+	if !c.pendingOfferACKLocked(req) {
 		c.mu.Unlock()
 		return
 	}

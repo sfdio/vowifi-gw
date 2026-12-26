@@ -1566,6 +1566,12 @@ func (s *Server) sendIncomingInvite(lineID, sessionID string, target Registratio
 						_ = s.controller.SendDTMF(s.ctx, lineID, digit)
 					})
 					s.mu.Lock()
+					// A BYE can win while the IMS answer is in flight.
+					if ac.closed || s.calls[callID] != ac || invCtx.Err() != nil {
+						s.mu.Unlock()
+						bridge.cancel()
+						return
+					}
 					ac.bridge = bridge
 					ac.rtpConn = nil
 					ac.sdpSessionID = sessID

@@ -687,6 +687,16 @@ func (s *Service) ListReaders(ctx context.Context) ([]ReaderInfo, error) {
 	return out, nil
 }
 
+// CardSwapDetected compares observations of an occupied slot. Counters may
+// restart when a different reader is attached at the same USB location.
+func CardSwapDetected(old, cur RawReader) bool {
+	a, b := strings.TrimSpace(old.SerialNo), strings.TrimSpace(cur.SerialNo)
+	changedDevice := a != "" && b != "" && !strings.EqualFold(a, b)
+	changedCounter := !old.EventCounterUnsupported && !cur.EventCounterUnsupported && cur.EventCounter != old.EventCounter
+	changedATR := len(cur.ATR) > 0 && len(old.ATR) > 0 && !bytes.Equal(old.ATR, cur.ATR)
+	return changedDevice || changedCounter || changedATR
+}
+
 // DiffReaderSnapshots compares consecutive PC/SC snapshots to emit hotplug and
 // quick card-swap events (via EventCounter or ATR change) without issuing APDUs.
 // Readers marked IdentityAmbiguous are skipped so colliding keys never overwrite
@@ -722,11 +732,7 @@ func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
 		case old.CardPresent && !r.CardPresent:
 			events = append(events, WatchEvent{Type: WatchCardRemoved, Reader: r, Prev: &oldCopy})
 		case old.CardPresent && r.CardPresent:
-			// Compare EventCounter even on uint16 wraparound (e.g. 65534 -> 0),
-			// ignoring readers explicitly marked EventCounterUnsupported.
-			evChanged := !old.EventCounterUnsupported && !r.EventCounterUnsupported && r.EventCounter != old.EventCounter
-			atrChanged := len(r.ATR) > 0 && len(old.ATR) > 0 && !bytes.Equal(old.ATR, r.ATR)
-			if evChanged || atrChanged {
+			if CardSwapDetected(old, r) {
 				events = append(events, WatchEvent{Type: WatchCardSwapped, Reader: r, Prev: &oldCopy})
 			}
 		}

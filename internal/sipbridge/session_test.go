@@ -179,3 +179,75 @@ func TestNotifyIncomingSessionPriorityAndNoReg(t *testing.T) {
 		t.Fatalf("expected activeCall pinned to sess-in/ext-2, got %+v", ac)
 	}
 }
+
+type stage2fDrainStream struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *stage2fDrainStream) ReadPCM() []byte {
+	time.Sleep(5 * time.Millisecond)
+	return nil
+}
+func (*stage2fDrainStream) WritePCM([]byte) error { return nil }
+func (s *stage2fDrainStream) DrainPCM() {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+}
+
+func TestStage2FRTPBridgeCloseBeforeStartAndDuringDrain(t *testing.T) {
+	t.Run("close_before_start", func(t *testing.T) {
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := NewRTPBridge(conn, 0, nil, nil, PayloadPCMA, DefaultDTMFPT, &mockPCMStream{}, nil)
+		b.Close()
+		b.Start()
+		b.Start()
+		b.mu.RLock()
+		closed, ul, dl := b.closed, b.ulJB, b.dlJB
+		b.mu.RUnlock()
+		if !closed || ul != nil || dl != nil {
+			t.Fatalf("expected closed bridge with no jitter buffers, closed=%v ul=%v dl=%v", closed, ul, dl)
+		}
+	})
+
+	t.Run("close_during_drain", func(t *testing.T) {
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := &stage2fDrainStream{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		b := NewRTPBridge(conn, 0, nil, nil, PayloadPCMA, DefaultDTMFPT, st, nil)
+		started := make(chan struct{})
+		go func() {
+			defer close(started)
+			b.Start()
+		}()
+		select {
+		case <-st.entered:
+		case <-time.After(2 * time.Second):
+			close(st.release)
+			t.Fatal("DrainPCM was not entered")
+		}
+		b.Close()
+		close(st.release)
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Start did not return after Close during DrainPCM")
+		}
+		b.Start()
+		b.mu.RLock()
+		closed, ul, dl := b.closed, b.ulJB, b.dlJB
+		b.mu.RUnlock()
+		if !closed || ul != nil || dl != nil {
+			t.Fatalf("expected closed bridge without workers after Close during drain, closed=%v ul=%v dl=%v", closed, ul, dl)
+		}
+	})
+}

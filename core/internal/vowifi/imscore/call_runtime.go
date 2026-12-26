@@ -620,7 +620,7 @@ func (c *callRuntime) handleRequest(req *sip.Request, responder SIPResponder) {
 			c.state.StartedAt = time.Now().UTC().Format(time.RFC3339)
 			c.state.MediaReady = c.remoteRTP != nil
 		}
-		reinviteACK := !matched && c.state.CallID != "" && c.state.CallID == callID && state == "active" && c.reinviteAwaitACK
+		reinviteACK := !matched && c.pendingOfferACKLocked(req)
 		c.mu.Unlock()
 		c.emitCallSignaling("incoming_ack", map[string]string{
 			"call_id":  callID,
@@ -1564,9 +1564,17 @@ func (c *callRuntime) buildRequest(method sip.RequestMethod, peer, callID string
 	return c.buildDialogRequest(method, peer, callID, cseq, body, nil)
 }
 
+// Keep the sent re-INVITE as the source of non-2xx ACK routing.
+type refreshACKInfo struct {
+	non2xx   bool
+	original *sip.Request
+	contact  string
+	gen      uint64
+}
+
 // buildDialogRequest separates transaction confirmation (matching Call-ID,
 // active state, and invite CSeq) from session timer generation checks.
-func (c *callRuntime) buildDialogRequest(method sip.RequestMethod, peer, callID string, cseq uint32, body []byte, refreshNon2xx *bool) ([]byte, error) {
+func (c *callRuntime) buildDialogRequest(method sip.RequestMethod, peer, callID string, cseq uint32, body []byte, refresh *refreshACKInfo) ([]byte, error) {
 	phoneContext := strings.TrimSpace(c.service.cfg.CallPhoneContext)
 	if phoneContext == "" {
 		phoneContext = c.service.cfg.HomeDomain
@@ -1578,12 +1586,15 @@ func (c *callRuntime) buildDialogRequest(method sip.RequestMethod, peer, callID 
 	toTarget := target
 	localPort := c.service.transportRuntime.policy.LocalPortC
 	c.mu.Lock()
-	if refreshNon2xx != nil {
+	if refresh != nil {
 		if method != sip.ACK || c.state.CallID != callID || c.state.State != "active" || c.inviteCSeq != cseq {
 			c.mu.Unlock()
 			return nil, ErrCallIDMismatch
 		}
-		c.non2xxACK = *refreshNon2xx
+		if !refresh.non2xx && refresh.contact != "" && c.sessionCurrentLocked(callID, refresh.gen) {
+			c.remoteTarget = refresh.contact
+		}
+		c.non2xxACK = refresh.non2xx
 	}
 	if c.localTag == "" {
 		c.localTag = sip.GenerateTagN(16)
@@ -1611,7 +1622,15 @@ func (c *callRuntime) buildDialogRequest(method sip.RequestMethod, peer, callID 
 	dialogLocalURI, dialogRemoteURI := c.dialogLocalURI, c.dialogRemoteURI
 	sessionHeader, minSEHeader := c.sessionHeadersLocked(method, reinvite)
 	c.mu.Unlock()
-	if inDialog && remoteTarget != "" {
+	if refresh != nil && refresh.non2xx && refresh.original != nil {
+		// Use the exact request URI and ordered Route set of this transaction.
+		target = refresh.original.Recipient.String()
+		routeSet = nil
+		for _, v := range refresh.original.GetHeaders("Route") {
+			routeSet = append(routeSet, v.Value())
+		}
+		inDialog = true
+	} else if inDialog && remoteTarget != "" {
 		target = remoteTarget
 	}
 	uri := sip.Uri{}

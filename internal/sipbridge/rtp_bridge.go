@@ -191,6 +191,7 @@ type RTPBridge struct {
 	seq          uint16
 	ts           uint32
 	closed       bool
+	startClaimed bool
 	held         bool
 	resumeMarker bool
 	lastDTMF     uint32
@@ -394,16 +395,29 @@ func (q *rtpReorderQueue) flushExpired(now time.Time) (ready []RTPPacket, gap bo
 }
 
 func (b *RTPBridge) Start() {
+	// Claim startup only once. Do not hold the bridge mutex across a stream callback.
+	b.mu.Lock()
+	if b.closed || b.startClaimed {
+		b.mu.Unlock()
+		return
+	}
+	b.startClaimed = true
+	b.mu.Unlock()
 	if drainer, ok := b.stream.(interface{ DrainPCM() }); ok {
 		drainer.DrainPCM()
 	}
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
 	b.startedAt = time.Now()
 	b.ulJB = newJitterBuffer(3, 10, 60*time.Millisecond)
 	b.dlJB = newJitterBuffer(3, 10, 60*time.Millisecond)
 	ulJB, dlJB := b.ulJB, b.dlJB
-	b.mu.Unlock()
+	// Close takes the same mutex before waiting. Register all four workers first.
 	b.wg.Add(4)
+	b.mu.Unlock()
 	go b.recvLoop(ulJB)
 	go b.playoutLoop(ulJB)
 	go b.dlRecvLoop(dlJB)
