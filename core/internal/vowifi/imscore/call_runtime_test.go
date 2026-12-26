@@ -2084,3 +2084,173 @@ func TestStage2CInFlightBYEDoesNotFinishNewerCall(t *testing.T) {
 		t.Fatalf("stale BYE completion clobbered newer call: %+v", after)
 	}
 }
+
+func stage2dNewCallRuntime(t *testing.T) (*callRuntime, chan sipWriteTask) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	wt := make(chan sipWriteTask)
+	c := newCallRuntime(&Service{
+		cfg: Config{
+			LocalIP:    net.ParseIP("127.0.0.1"),
+			HomeDomain: "ims.example.test",
+			Realm:      "ims.example.test",
+			PublicURI:  "sip:100@ims.example.test",
+		},
+		lifecycleCtx: ctx,
+		network:      localMediaIMSNetwork{},
+		transportRuntime: &transportRuntime{
+			tcpWriteCh: wt,
+			policy:     ipsec3gpp.Policy{LocalPortC: 5064, LocalPortS: 5063},
+			responses:  make(map[string]map[uint64]chan *sip.Response),
+		},
+	})
+	t.Cleanup(func() { cancel(); c.finish("ended", nil) })
+	c.state = CallState{CallID: "call-a@test", State: "active", Direction: "outgoing", Peer: "+100", Codec: "PCMA"}
+	c.localTag = "local"
+	c.remoteTag = "remote"
+	c.payloadType = 8
+	c.remoteRTP = &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 41000}
+	c.remoteAllow = "INVITE, ACK, BYE"
+	c.cseq = 4
+	c.session.gen = 8
+	c.session.Expires = 90
+	return c, wt
+}
+
+func stage2dSwapToIncomingB(t *testing.T, c *callRuntime) {
+	t.Helper()
+	responder := func(*sip.Response) error { return nil }
+	bye := sip.NewRequest(sip.BYE, sip.Uri{User: "100", Host: "ims.example.test"})
+	bye.AppendHeader(sip.NewHeader("Call-ID", "call-a@test"))
+	bye.AppendHeader(sip.NewHeader("CSeq", "2 BYE"))
+	bye.AppendHeader(sip.NewHeader("From", "<sip:peer@ims.example.test>;tag=remote"))
+	bye.AppendHeader(sip.NewHeader("To", "<sip:100@ims.example.test>;tag=local"))
+	c.handleRequest(bye, responder)
+	if got := c.snapshot(); got.State != "ended" {
+		t.Fatalf("expected call-a ended, got %+v", got)
+	}
+	c.handleRequest(testIncomingInvite("call-b@test", 3), responder)
+	if got := c.snapshot(); got.State != "incoming" || got.CallID != "call-b@test" {
+		t.Fatalf("expected call-b incoming, got %+v", got)
+	}
+}
+
+func TestStage2DSessionExpiryAndRefreshFailureScopedToDialogAndGen(t *testing.T) {
+	for _, mode := range []string{"expiry_cross_dialog", "refresh_failure_cross_dialog", "stale_gen_same_call_id"} {
+		t.Run(mode, func(t *testing.T) {
+			c, wt := stage2dNewCallRuntime(t)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if mode == "expiry_cross_dialog" {
+					c.sessionExpired("call-a@test", 8)
+				} else {
+					c.failSessionRefresh("call-a@test", 8, errors.New("refresh failed"), true)
+				}
+			}()
+			var task sipWriteTask
+			select {
+			case task = <-wt:
+			case <-done:
+				t.Fatal("expected queued BYE")
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for BYE")
+			}
+			if !strings.HasPrefix(string(task.payload), "BYE ") || !strings.Contains(string(task.payload), "call-a@test") {
+				t.Fatalf("unexpected BYE payload: %q", string(task.payload))
+			}
+			if mode == "stale_gen_same_call_id" {
+				c.mu.Lock()
+				c.session.gen = 9
+				c.mu.Unlock()
+			} else {
+				stage2dSwapToIncomingB(t, c)
+			}
+			task.done <- nil
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("completion did not return")
+			}
+			after := c.snapshot()
+			if mode == "stale_gen_same_call_id" {
+				if after.CallID != "call-a@test" || after.State != "active" {
+					t.Fatalf("stale gen BYE ended active call-a: %+v", after)
+				}
+			} else if after.CallID != "call-b@test" || after.State != "incoming" {
+				t.Fatalf("old dialog timer BYE ended call-b: %+v", after)
+			}
+		})
+	}
+}
+
+func TestStage2DRefreshACKSDPCrossDialogAndStaleGen(t *testing.T) {
+	for _, mode := range []string{"cross_dialog", "stale_gen_same_call_id", "same_dialog_control"} {
+		t.Run(mode, func(t *testing.T) {
+			c, wt := stage2dNewCallRuntime(t)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.refreshSession("call-a@test", 8, 0)
+			}()
+			var invTask sipWriteTask
+			select {
+			case invTask = <-wt:
+			case <-done:
+				t.Fatal("expected refresh re-INVITE")
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for re-INVITE")
+			}
+			msg, err := sip.ParseMessage(invTask.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inv := msg.(*sip.Request)
+			invTask.done <- nil
+			resp := sip.NewResponseFromRequest(inv, 200, "OK", pcmaSDP("192.0.2.99", 49000, ""))
+			c.service.transportRuntime.publishResponse(resp)
+			var ackTask sipWriteTask
+			select {
+			case ackTask = <-wt:
+			case <-done:
+				t.Fatal("expected refresh ACK")
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for ACK")
+			}
+			if mode == "cross_dialog" {
+				stage2dSwapToIncomingB(t, c)
+			} else if mode == "stale_gen_same_call_id" {
+				c.mu.Lock()
+				c.session.gen = 9
+				c.mu.Unlock()
+			}
+			c.mu.Lock()
+			before := c.remoteRTP.String()
+			c.mu.Unlock()
+			ackTask.done <- nil
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("refresh did not return")
+			}
+			c.mu.Lock()
+			after := c.remoteRTP.String()
+			s := c.state
+			c.mu.Unlock()
+			switch mode {
+			case "cross_dialog":
+				if before != "192.0.2.20:40000" || after != before || s.CallID != "call-b@test" || s.State != "incoming" {
+					t.Fatalf("late refresh SDP overwrote call-b: before=%s after=%s state=%+v", before, after, s)
+				}
+			case "stale_gen_same_call_id":
+				if after != before || before != "192.0.2.10:41000" || s.State != "active" {
+					t.Fatalf("stale gen refresh SDP overwrote active call-a: before=%s after=%s state=%+v", before, after, s)
+				}
+			case "same_dialog_control":
+				if after != "192.0.2.99:49000" || s.State != "active" {
+					t.Fatalf("same-dialog refresh SDP did not apply: after=%s state=%+v", after, s)
+				}
+			}
+		})
+	}
+}

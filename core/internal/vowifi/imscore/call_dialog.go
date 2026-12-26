@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -379,12 +380,19 @@ func (c *callRuntime) sessionUnit() time.Duration {
 // disables it, which is what RFC 4028 requires when a refresh 2xx or a peer
 // refresh request no longer carries Session-Expires.
 func (c *callRuntime) applySessionTimer(callID string, decision *sessionTimerDecision) {
+	c.applySessionTimerForGen(callID, nil, decision)
+}
+
+func (c *callRuntime) applySessionTimerForGen(callID string, expectedGen *uint64, decision *sessionTimerDecision) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if callID == "" || c.state.CallID != callID || !liveCallState(c.state.State) {
+		return
+	}
+	if expectedGen != nil && (c.state.State != "active" || c.session.gen != *expectedGen) {
 		return
 	}
 	c.stopSessionTimerLocked()
@@ -411,6 +419,10 @@ func (c *callRuntime) applySessionTimer(callID string, decision *sessionTimerDec
 func (c *callRuntime) sessionCurrent(callID string, gen uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.sessionCurrentLocked(callID, gen)
+}
+
+func (c *callRuntime) sessionCurrentLocked(callID string, gen uint64) bool {
 	return c.state.CallID == callID && c.state.State == "active" && c.session.gen == gen
 }
 
@@ -428,13 +440,21 @@ func (c *callRuntime) sessionExpired(callID string, gen uint64) {
 		return
 	}
 	logger.Warn("IMS session timer expired without refresh")
-	c.sendInDialogBYE(callID)
-	c.finish("ended", fmt.Errorf("imscore: session timer expired without refresh"))
+	c.sendInDialogBYEForSession(callID, &gen)
+	c.finishForSession(callID, &gen, "ended", fmt.Errorf("imscore: session timer expired without refresh"))
 }
 
 func (c *callRuntime) sendInDialogBYE(callID string) {
+	c.sendInDialogBYEForSession(callID, nil)
+}
+
+func (c *callRuntime) sendInDialogBYEForSession(callID string, gen *uint64) {
 	c.mu.Lock()
 	if c.state.CallID != callID || c.service == nil || c.service.transportRuntime == nil {
+		c.mu.Unlock()
+		return
+	}
+	if gen != nil && !c.sessionCurrentLocked(callID, *gen) {
 		c.mu.Unlock()
 		return
 	}
@@ -460,6 +480,10 @@ func (c *callRuntime) refreshSession(callID string, gen uint64, attempt int) {
 		return
 	}
 	c.mu.Lock()
+	if !c.sessionCurrentLocked(callID, gen) {
+		c.mu.Unlock()
+		return
+	}
 	peer := c.state.Peer
 	useUpdate := c.remoteAllow == "" || headerValueContainsToken(c.remoteAllow, "UPDATE")
 	port := c.mediaLocalPortLocked()
@@ -505,6 +529,10 @@ func (c *callRuntime) refreshSession(callID string, gen uint64, attempt int) {
 			}
 			if method == sip.INVITE {
 				c.mu.Lock()
+				if !c.sessionCurrentLocked(callID, gen) {
+					c.mu.Unlock()
+					return
+				}
 				if response.StatusCode >= 300 {
 					c.non2xxACK = true
 				}
@@ -513,23 +541,27 @@ func (c *callRuntime) refreshSession(callID string, gen uint64, attempt int) {
 					_ = rt.enqueueWrite(ctx, ack)
 				}
 			}
+			if !c.sessionCurrent(callID, gen) {
+				return
+			}
 			switch code := response.StatusCode; {
 			case code < 300:
 				if method == sip.INVITE && len(response.Body()) > 0 {
-					if err := c.applyRemoteSDP(response.Body(), true); err == nil {
-						c.mu.Lock()
-						c.remoteDirection = sdpDirection(response.Body())
-						c.state.Hold = holdLabel(c.remoteDirection, c.remoteRTP)
-						c.mu.Unlock()
+					if err := c.applyRemoteSDPForSession(response.Body(), true, callID, gen); errors.Is(err, ErrCallIDMismatch) {
+						return
 					}
 				}
-				c.applySessionTimer(callID, negotiateUACSessionTimer(response))
+				c.applySessionTimerForGen(callID, &gen, negotiateUACSessionTimer(response))
 			case code == 422:
 				minSE := 0
 				if header := response.GetHeader("Min-SE"); header != nil {
 					minSE = parseMinSE(header.Value())
 				}
 				c.mu.Lock()
+				if !c.sessionCurrentLocked(callID, gen) {
+					c.mu.Unlock()
+					return
+				}
 				raised := minSE > c.session.Expires && c.session.gen == gen
 				if raised {
 					c.session.Expires = minSE
@@ -541,12 +573,20 @@ func (c *callRuntime) refreshSession(callID string, gen uint64, attempt int) {
 			case code == 405 || code == 501:
 				if method == sip.UPDATE {
 					c.mu.Lock()
+					if !c.sessionCurrentLocked(callID, gen) {
+						c.mu.Unlock()
+						return
+					}
 					c.remoteAllow = "INVITE,ACK,CANCEL,BYE"
 					c.mu.Unlock()
 					go c.refreshSession(callID, gen, attempt+1)
 				}
 			case code == 491:
 				c.mu.Lock()
+				if !c.sessionCurrentLocked(callID, gen) {
+					c.mu.Unlock()
+					return
+				}
 				if c.session.gen == gen {
 					c.stopSessionTimerLocked()
 					c.sessionTimer = time.AfterFunc(2*unit, func() { c.refreshSession(callID, gen, attempt+1) })
@@ -556,7 +596,7 @@ func (c *callRuntime) refreshSession(callID string, gen uint64, attempt int) {
 				c.failSessionRefresh(callID, gen, fmt.Errorf("imscore: session refresh rejected: SIP %d", code), code == 408)
 			default:
 				// The session continues; try again at the next half interval.
-				c.applySessionTimer(callID, &sessionTimerDecision{Expires: expires, Refresher: "uac", WeRefresh: true})
+				c.applySessionTimerForGen(callID, &gen, &sessionTimerDecision{Expires: expires, Refresher: "uac", WeRefresh: true})
 			}
 			return
 		}
@@ -568,9 +608,9 @@ func (c *callRuntime) failSessionRefresh(callID string, gen uint64, err error, s
 		return
 	}
 	if sendBYE {
-		c.sendInDialogBYE(callID)
+		c.sendInDialogBYEForSession(callID, &gen)
 	}
-	c.finish("ended", err)
+	c.finishForSession(callID, &gen, "ended", err)
 }
 
 func headerValueContainsToken(value, token string) bool {

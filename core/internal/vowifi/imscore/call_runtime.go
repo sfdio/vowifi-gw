@@ -1452,8 +1452,13 @@ func (c *callRuntime) finish(state string, err error) {
 // in a single critical section so delayed transport completions cannot clear a
 // newer call that replaced the original one.
 func (c *callRuntime) finishForCallID(expected, state string, err error) {
+	c.finishForSession(expected, nil, state, err)
+}
+
+func (c *callRuntime) finishForSession(expected string, gen *uint64, state string, err error) {
 	c.mu.Lock()
-	if expected != "" && c.state.CallID != expected {
+	if (expected != "" && c.state.CallID != expected) ||
+		(gen != nil && (c.state.State != "active" || c.session.gen != *gen)) {
 		c.mu.Unlock()
 		return
 	}
@@ -1986,8 +1991,16 @@ func (c *callRuntime) negotiatedSDP(port int, sessionID, version uint64, family,
 }
 
 func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
+	return c.applyRemoteSDPForSession(body, answer, "", 0)
+}
+
+func (c *callRuntime) applyRemoteSDPForSession(body []byte, answer bool, expected string, gen uint64) error {
 	if len(body) == 0 {
 		c.mu.Lock()
+		if expected != "" && !c.sessionCurrentLocked(expected, gen) {
+			c.mu.Unlock()
+			return ErrCallIDMismatch
+		}
 		negotiated := answer && c.remoteRTP != nil && (c.state.Codec == "PCMA" || c.state.Codec == "PCMU" || c.state.Codec == "AMR" || c.state.Codec == "AMR-WB")
 		c.mu.Unlock()
 		if negotiated { // A final 200 may reuse the reliable early-media answer.
@@ -2156,7 +2169,15 @@ func (c *callRuntime) applyRemoteSDP(body []byte, answer bool) error {
 		return fmt.Errorf("imscore: 运营商未协商受支持的 PCMA 或 AMR-NB mode 7 / PCMU，无法建立语音")
 	}
 	c.mu.Lock()
+	if expected != "" && !c.sessionCurrentLocked(expected, gen) {
+		c.mu.Unlock()
+		return ErrCallIDMismatch
+	}
 	c.remoteRTP = &net.UDPAddr{IP: mediaIP, Port: port}
+	if expected != "" {
+		c.remoteDirection = sdpDirection(body)
+		c.state.Hold = holdLabel(c.remoteDirection, c.remoteRTP)
+	}
 	c.state.Codec = codec
 	c.state.MediaReady = true
 	c.payloadType = byte(payloadType)

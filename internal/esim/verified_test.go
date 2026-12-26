@@ -408,3 +408,34 @@ printf '{"type":"lpa","payload":{"code":0,"data":%s}}\n' "$data"
 		t.Fatalf("expected mixed overview rejected with empty result, ov=%+v err=%v", ov, err)
 	}
 }
+
+func TestStage2DMutationRequiresExpectedEID(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "lpac.log")
+	bin := filepath.Join(dir, "lpac")
+	t.Setenv("STAGE2D_LOG", logPath)
+	script := `#!/bin/sh
+echo "$*" >> "$STAGE2D_LOG"
+case "$1 $2" in
+  "version ") echo '{"type":"lpa","payload":{"code":0,"data":"2.3.0"}}' ;;
+  "driver apdu") echo '{"type":"lpa","payload":{"code":0,"data":[{"name":"Reader 00 00","env":"0"}]}}' ;;
+  "chip info") echo '{"type":"lpa","payload":{"code":0,"data":{"eidValue":"89049032000000000000000000000001"}}}' ;;
+  "profile list") echo '{"type":"lpa","payload":{"code":0,"data":[{"iccid":"8944110000000000001","profileState":"disabled"}]}}' ;;
+  *) echo '{"type":"lpa","payload":{"code":0,"data":null}}' ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(pcsc.NewWithBackend(&fakePCSCBackend{
+		readers: []pcsc.RawReader{{Name: "Reader 00 00", USBPath: "1-9", CardPresent: true}},
+	}), nil, nil, bin, nil)
+	res, err := m.VerifiedDeleteProfile(context.Background(), VerifiedTarget{
+		Selector:          pcsc.Selector{USBPath: "1-9"},
+		ExpectedProfileID: "8944110000000000001",
+	}, "8944110000000000001", "", false)
+	raw, _ := os.ReadFile(logPath)
+	if !errors.Is(err, ErrEIDMismatch) || res.OK || strings.Contains(string(raw), "chip info") || strings.Contains(string(raw), "profile delete") {
+		t.Fatalf("expected ErrEIDMismatch before chip/delete calls, res=%+v err=%v log=%s", res, err, string(raw))
+	}
+}

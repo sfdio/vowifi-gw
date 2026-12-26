@@ -501,7 +501,7 @@ func (m *ReaderManager) SendSMS(_ context.Context, readerID string, guard Reader
 
 // Exclusive verified eSIM orchestration (atomic LeaseESIM + hwDone + re-probe).
 
-func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string, requireProfileID string) (*readerSlot, context.Context, uint64, esim.VerifiedTarget, func() (bool, bool), error) {
+func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string, requireProfileID string, requireVerifiedEID bool) (*readerSlot, context.Context, uint64, esim.VerifiedTarget, func() (bool, bool), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -556,6 +556,15 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 		s.stateMu.Unlock()
 		opCancel()
 		return nil, nil, 0, esim.VerifiedTarget{}, nil, pcsc.ErrNoCard
+	}
+	boundEID := strings.TrimSpace(guard.ExpectedEID)
+	if boundEID == "" {
+		boundEID = strings.TrimSpace(s.verifiedEID)
+	}
+	if requireVerifiedEID && boundEID == "" {
+		s.stateMu.Unlock()
+		opCancel()
+		return nil, nil, 0, esim.VerifiedTarget{}, nil, fmt.Errorf("%w: eSIM write requires verified chip EID (run overview first)", ErrTargetConflict)
 	}
 	s.opGen++
 	opGen := s.opGen
@@ -631,7 +640,7 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 	}
 	vt := esim.VerifiedTarget{
 		Selector:          sel,
-		ExpectedEID:       strings.TrimSpace(guard.ExpectedEID),
+		ExpectedEID:       boundEID,
 		ExpectedProfileID: strings.TrimSpace(requireProfileID),
 		ISDRAID:           strings.TrimSpace(isdrAID),
 		ValidateBeforeMutate: func() error {
@@ -689,7 +698,7 @@ func (m *ReaderManager) reprobeAfterESIM(s *readerSlot) {
 }
 
 func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string) (esim.Overview, error) {
-	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "")
+	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "", false)
 	if err != nil {
 		return esim.Overview{}, err
 	}
@@ -713,7 +722,9 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 		}
 	}
 	if opErr == nil {
-		m.persistEUICCOverview(s.id, ov)
+		opErr = m.persistEUICCOverview(s.id, ov)
+	}
+	if opErr == nil {
 		s.stateMu.Lock()
 		if s.opGen == opGen && s.present {
 			s.verifiedEID = ov.Chip.EID
@@ -731,7 +742,7 @@ func (m *ReaderManager) ESIMOverview(ctx context.Context, readerID string, guard
 }
 
 func (m *ReaderManager) ESIMDownload(ctx context.Context, readerID string, guard ReaderTargetGuard, req esim.DownloadRequest) (esim.ActionResult, error) {
-	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, req.ISDRAID, "")
+	s, opCtx, opGen, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, req.ISDRAID, "", true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -766,7 +777,7 @@ func (m *ReaderManager) ESIMEnableProfile(ctx context.Context, readerID string, 
 	if exp := strings.TrimSpace(guard.ExpectedProfileID); exp != "" && !strings.EqualFold(exp, strings.TrimSpace(profileID)) {
 		return esim.ActionResult{}, fmt.Errorf("%w: expected profile %s got %s", ErrTargetConflict, exp, profileID)
 	}
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID)
+	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -788,7 +799,7 @@ func (m *ReaderManager) ESIMDisableProfile(ctx context.Context, readerID string,
 	if exp := strings.TrimSpace(guard.ExpectedProfileID); exp != "" && !strings.EqualFold(exp, strings.TrimSpace(profileID)) {
 		return esim.ActionResult{}, fmt.Errorf("%w: expected profile %s got %s", ErrTargetConflict, exp, profileID)
 	}
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID)
+	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -810,7 +821,7 @@ func (m *ReaderManager) ESIMDeleteProfile(ctx context.Context, readerID string, 
 	if exp := strings.TrimSpace(guard.ExpectedProfileID); exp != "" && !strings.EqualFold(exp, strings.TrimSpace(profileID)) {
 		return esim.ActionResult{}, fmt.Errorf("%w: expected profile %s got %s", ErrTargetConflict, exp, profileID)
 	}
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID)
+	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -832,7 +843,7 @@ func (m *ReaderManager) ESIMSetNickname(ctx context.Context, readerID string, gu
 	if exp := strings.TrimSpace(guard.ExpectedProfileID); exp != "" && !strings.EqualFold(exp, strings.TrimSpace(profileID)) {
 		return esim.ActionResult{}, fmt.Errorf("%w: expected profile %s got %s", ErrTargetConflict, exp, profileID)
 	}
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID)
+	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, profileID, true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -851,7 +862,7 @@ func (m *ReaderManager) ESIMSetNickname(ctx context.Context, readerID string, gu
 }
 
 func (m *ReaderManager) ESIMProcessNotifications(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string, seq *uint64, all, remove bool, proxyID string) (esim.ActionResult, error) {
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "")
+	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "", true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}
@@ -870,7 +881,7 @@ func (m *ReaderManager) ESIMProcessNotifications(ctx context.Context, readerID s
 }
 
 func (m *ReaderManager) ESIMRemoveNotifications(ctx context.Context, readerID string, guard ReaderTargetGuard, isdrAID string, seq *uint64, all bool) (esim.ActionResult, error) {
-	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "")
+	s, opCtx, _, vt, cleanup, err := m.acquireESIMLease(ctx, readerID, guard, isdrAID, "", true)
 	if err != nil {
 		return esim.ActionResult{}, err
 	}

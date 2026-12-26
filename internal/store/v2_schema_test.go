@@ -227,3 +227,50 @@ func TestStage2CSaveEUICCOverviewAtomicAndNoEIDOverwrite(t *testing.T) {
 		t.Fatalf("expected no stub sim_cards row inserted for unseen profile, got err=%v", err)
 	}
 }
+
+func TestStage2DProfileCacheRejectsMissingDuplicateAndUnknownState(t *testing.T) {
+	v2, err := OpenV2(filepath.Join(t.TempDir(), "profiles.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v2.Close()
+
+	const eid = "89049032000000000000000000000001"
+	baseline := []ESIMProfile{
+		{ICCID: "89012804332291776571", State: "enabled", Nickname: "Primary"},
+		{ICCID: "89012804332291776572", State: "disabled", Nickname: "Backup"},
+	}
+	if err := v2.SaveEUICCOverview(EUICC{EID: eid}, true, baseline); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name     string
+		profiles []ESIMProfile
+	}{
+		{"missing_iccid", []ESIMProfile{{ICCID: "", State: "enabled"}}},
+		{"duplicate_iccid", []ESIMProfile{
+			{ICCID: "89012804332291776571", State: "enabled"},
+			{ICCID: "89012804332291776571", State: "disabled"},
+		}},
+		{"unknown_state", []ESIMProfile{{ICCID: "89012804332291776571", State: "unrecognized"}}},
+	}
+	for _, tc := range cases {
+		if err := v2.SaveEUICCOverview(EUICC{EID: eid}, true, tc.profiles); err == nil {
+			t.Fatalf("SaveEUICCOverview(%s): expected error", tc.name)
+		}
+		if err := v2.ReplaceESIMProfiles(eid, tc.profiles); err == nil {
+			t.Fatalf("ReplaceESIMProfiles(%s): expected error", tc.name)
+		}
+		got, err := v2.ListESIMProfiles(eid)
+		if err != nil || len(got) != 2 || got[0].State != "enabled" || got[1].State != "disabled" {
+			t.Fatalf("%s corrupted cached profiles: %+v err=%v", tc.name, got, err)
+		}
+	}
+	// Empty slice remains valid and clears cache.
+	if err := v2.SaveEUICCOverview(EUICC{EID: eid}, true, []ESIMProfile{}); err != nil {
+		t.Fatalf("expected valid empty slice to succeed, got %v", err)
+	}
+	if got, err := v2.ListESIMProfiles(eid); err != nil || len(got) != 0 {
+		t.Fatalf("expected empty cache after valid [], got %+v err=%v", got, err)
+	}
+}

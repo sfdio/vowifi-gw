@@ -925,7 +925,7 @@ func TestManualStopRefusedDuringESIMAndESIMOverviewRetainsEID(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := rm.ESIMEnableProfile(context.Background(), rid, ReaderTargetGuard{}, "", rmCardA, true)
+		_, err := rm.ESIMEnableProfile(context.Background(), rid, ReaderTargetGuard{ExpectedEID: "89049032000000000000000000000001"}, "", rmCardA, true)
 		done <- err
 	}()
 	<-entered
@@ -983,7 +983,7 @@ func TestManualStartTOCTOUDoesNotClobberESIMOrManualStop(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := rm.ESIMEnableProfile(context.Background(), rid, ReaderTargetGuard{}, "", rmCardA, true)
+		_, err := rm.ESIMEnableProfile(context.Background(), rid, ReaderTargetGuard{ExpectedEID: "89049032000000000000000000000001"}, "", rmCardA, true)
 		done <- err
 	}()
 	<-entered
@@ -1663,4 +1663,315 @@ func TestStage2CClearNeedsReviewDuringReconfigStopTakesEffect(t *testing.T) {
 	if after, _ := rm.Snapshot(rid); !after.Registered {
 		t.Fatalf("expected card registered after ManualStart, got %+v", after)
 	}
+}
+
+func stage2dWriteFakeLPAC(t *testing.T, rm *ReaderManager, dir string) {
+	t.Helper()
+	t.Setenv("STAGE2D_DIR", dir)
+	bin := filepath.Join(dir, "lpac")
+	script := `#!/bin/sh
+cd "$STAGE2D_DIR" || exit 1
+dev=A
+if [ -e swapped ]; then dev=B; fi
+echo "$dev $*" >> trace.log
+case "$1 $2" in
+  "version ") data='"2.3.0"' ;;
+  "driver apdu") data='[{"name":"AK 00 00","env":"0"}]' ;;
+  "chip info")
+    if [ "$dev" = A ]; then data='{"eidValue":"89049032000000000000000000000001"}'; else data='{"eidValue":"89049032000000000000000000000002"}'; fi ;;
+  "profile list")
+    if [ -e profiles.json ]; then data=$(cat profiles.json)
+    elif [ "$dev" = A ]; then data='[{"iccid":"89012804332291776571","profileState":"enabled"},{"iccid":"89012804332291776581","isdpAid":"A0000005591010FFFFFFFF8900001000","profileState":"disabled"}]'
+    else data='[{"iccid":"89012804332291776572","profileState":"enabled"},{"iccid":"89012804332291776582","isdpAid":"A0000005591010FFFFFFFF8900001000","profileState":"disabled"}]'; fi ;;
+  *) data='[]' ;;
+esac
+printf '{"type":"lpa","payload":{"code":0,"data":%s}}\n' "$data"
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rm.esim = esim.NewManager(rm.pcsc, nil, nil, bin, nil)
+}
+
+type stage2dWaitEngine struct {
+	*rmFakeEngine
+	done <-chan struct{}
+}
+
+func (e *stage2dWaitEngine) TeardownDone() <-chan struct{} { return e.done }
+
+func stage2dWait(t *testing.T, fn func() bool) bool {
+	t.Helper()
+	deadline := time.Now().Add(900 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return fn()
+}
+
+func TestStage2DPreLockSwapUsesCachedEIDAndRejectsUnverifiedWrite(t *testing.T) {
+	const (
+		eidA = "89049032000000000000000000000001"
+		aid  = "A0000005591010FFFFFFFF8900001000"
+	)
+	t.Run("cached_eid_blocks_swapped_delete", func(t *testing.T) {
+		_, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{})
+		dir := t.TempDir()
+		stage2dWriteFakeLPAC(t, rm, dir)
+		r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+		b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+		ctx := context.Background()
+		if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+			t.Fatal(err)
+		}
+		rid := readerIDByKey(t, rm, "usb:1-9#0")
+		if _, err := rm.ESIMOverview(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA, ExpectedEID: eidA}, ""); err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := rm.Snapshot(rid)
+		r1.EventCounter = 3
+		b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardB, imsi: "310280123456789"}})
+		if err := os.WriteFile(filepath.Join(dir, "swapped"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := rm.ESIMDeleteProfile(ctx, rid, ReaderTargetGuard{
+			ExpectedSlotVersion: snap.SlotVersion,
+			ExpectedICCID:       rmCardA,
+			ExpectedProfileID:   aid,
+			UseIfMatch:          true,
+		}, "", aid, "", false)
+		trace, _ := os.ReadFile(filepath.Join(dir, "trace.log"))
+		if !errors.Is(err, esim.ErrEIDMismatch) || res.OK || strings.Contains(string(trace), "profile delete") {
+			t.Fatalf("expected ErrEIDMismatch with zero deletes, res=%+v err=%v trace=%s", res, err, string(trace))
+		}
+	})
+	t.Run("missing_eid_refuses_write_without_stop", func(t *testing.T) {
+		v2, b, rm, _, engines := newRMTestFixture(t, ReaderManagerOptions{})
+		dir := t.TempDir()
+		stage2dWriteFakeLPAC(t, rm, dir)
+		_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", AutoStart: true, ProxyMode: "direct"})
+		r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+		b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789", mnc: "280"}})
+		ctx := context.Background()
+		if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+			t.Fatal(err)
+		}
+		rid := readerIDByKey(t, rm, "usb:1-9#0")
+		var stops atomic.Int32
+		(*engines)[0].stopHook = func() error { stops.Add(1); return nil }
+		res, err := rm.ESIMDeleteProfile(ctx, rid, ReaderTargetGuard{ExpectedICCID: rmCardA, ExpectedProfileID: aid}, "", aid, "", false)
+		snap, _ := rm.Snapshot(rid)
+		if !errors.Is(err, ErrTargetConflict) || res.OK || stops.Load() != 0 || !snap.Registered {
+			t.Fatalf("expected write refused without stopping online card, res=%+v err=%v stops=%d snap=%+v", res, err, stops.Load(), snap)
+		}
+	})
+}
+
+func TestStage2DPendingRescanRecoversOnceAndRespectsOverrides(t *testing.T) {
+	newFixture := func(t *testing.T, exit <-chan struct{}) (*store.V2Store, *rmBackend, *ReaderManager, string, *atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		var starts, stops atomic.Int32
+		v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+			e := &rmFakeEngine{host: h}
+			e.startHook = func(string) error { starts.Add(1); return nil }
+			e.stopHook = func() error {
+				if stops.Add(1) == 1 {
+					return errors.New("VoWiFi teardown is still pending")
+				}
+				return nil
+			}
+			return &stage2dWaitEngine{rmFakeEngine: e, done: exit}
+		}})
+		_, err := v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, AutoStart: true, MCC: "310", ProxyMode: "direct"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+		b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+		if err := rm.SyncSnapshot(context.Background(), b.readers); err != nil {
+			t.Fatal(err)
+		}
+		rid := readerIDByKey(t, rm, "usb:1-9#0")
+		return v2, b, rm, rid, &starts, &stops
+	}
+
+	t.Run("pending_rescan_recovers_once", func(t *testing.T) {
+		exit := make(chan struct{})
+		_, _, rm, rid, starts, stops := newFixture(t, exit)
+		if err := rm.Rescan(context.Background(), rid); !errors.Is(err, ErrTeardownPending) || starts.Load() != 1 {
+			close(exit)
+			t.Fatalf("expected ErrTeardownPending with 1 start, got err=%v starts=%d", err, starts.Load())
+		}
+		close(exit)
+		if !stage2dWait(t, func() bool {
+			s, _ := rm.Snapshot(rid)
+			return s.Registered && s.ICCID == rmCardA && starts.Load() == 2
+		}) {
+			s, _ := rm.Snapshot(rid)
+			t.Fatalf("expected card recovered once after TeardownDone, starts=%d stops=%d snap=%+v", starts.Load(), stops.Load(), s)
+		}
+	})
+
+	t.Run("pending_rescan_superseded_by_card_removal", func(t *testing.T) {
+		exit := make(chan struct{})
+		_, b, rm, rid, starts, _ := newFixture(t, exit)
+		if err := rm.Rescan(context.Background(), rid); !errors.Is(err, ErrTeardownPending) {
+			close(exit)
+			t.Fatalf("expected ErrTeardownPending, got %v", err)
+		}
+		empty := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: false, EventCounter: 2}
+		b.set([]pcsc.RawReader{empty}, map[string]*rmSimCard{})
+		if err := rm.HandleWatchEvent(context.Background(), pcsc.WatchEvent{Type: pcsc.WatchCardRemoved, Reader: empty}); err != nil {
+			close(exit)
+			t.Fatal(err)
+		}
+		close(exit)
+		if !stage2dWait(t, func() bool {
+			slot, _ := rm.getSlot(rid)
+			slot.stateMu.Lock()
+			defer slot.stateMu.Unlock()
+			return slot.hwDone == nil
+		}) {
+			t.Fatal("hwDone remained busy")
+		}
+		s, _ := rm.Snapshot(rid)
+		if starts.Load() != 1 || s.Registered || s.State != StateEmpty {
+			t.Fatalf("removed slot must not restart after deferred teardown, starts=%d snap=%+v", starts.Load(), s)
+		}
+	})
+
+	t.Run("pending_rescan_respects_policy_autostart_false", func(t *testing.T) {
+		exit := make(chan struct{})
+		v2, _, rm, rid, starts, _ := newFixture(t, exit)
+		if err := rm.Rescan(context.Background(), rid); !errors.Is(err, ErrTeardownPending) {
+			close(exit)
+			t.Fatalf("expected ErrTeardownPending, got %v", err)
+		}
+		card, err := v2.GetSimCard(rmCardA)
+		if err != nil {
+			close(exit)
+			t.Fatal(err)
+		}
+		no := false
+		if _, err := rm.UpdateCardPolicy(context.Background(), rmCardA, card.PolicyVersion, store.SimCardPolicyPatch{AutoStart: &no}); err != nil {
+			close(exit)
+			t.Fatal(err)
+		}
+		close(exit)
+		if !stage2dWait(t, func() bool {
+			s, _ := rm.Snapshot(rid)
+			return s.ICCID == rmCardA && s.State == StateStandby && s.Lease == LeaseNone
+		}) {
+			s, _ := rm.Snapshot(rid)
+			t.Fatalf("expected slot re-probed to standby honoring auto_start=false, starts=%d snap=%+v", starts.Load(), s)
+		}
+		if starts.Load() != 1 {
+			t.Fatalf("expected no restart with auto_start=false, got starts=%d", starts.Load())
+		}
+	})
+}
+
+func TestStage2DProfileListValidationAndCommitRollback(t *testing.T) {
+	const eidA = "89049032000000000000000000000001"
+	t.Run("malformed_and_unknown_preserve_cache", func(t *testing.T) {
+		v2, b, rm, _, _ := newRMTestFixture(t, ReaderManagerOptions{})
+		dir := t.TempDir()
+		stage2dWriteFakeLPAC(t, rm, dir)
+		r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+		b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+		ctx := context.Background()
+		if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+			t.Fatal(err)
+		}
+		rid := readerIDByKey(t, rm, "usb:1-9#0")
+		if _, err := rm.ESIMOverview(ctx, rid, ReaderTargetGuard{ExpectedEID: eidA}, ""); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			json string
+		}{
+			{"unknown", `[{"iccid":"89012804332291776571","profileState":"unrecognized"}]`},
+			{"missing", `[{"profileState":"enabled"}]`},
+			{"duplicate", `[{"iccid":"89012804332291776571","profileState":"enabled"},{"iccid":"89012804332291776571","profileState":"disabled"}]`},
+		} {
+			if err := os.WriteFile(filepath.Join(dir, "profiles.json"), []byte(tc.json), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ov, err := rm.ESIMOverview(ctx, rid, ReaderTargetGuard{ExpectedEID: eidA}, "")
+			after, lErr := v2.ListESIMProfiles(eidA)
+			if lErr != nil || len(after) != 2 || after[0].State != "enabled" {
+				t.Fatalf("%s overwrote cache: after=%+v lErr=%v ov=%+v err=%v", tc.name, after, lErr, ov, err)
+			}
+			if tc.name == "unknown" && !ov.HasUnknownProfileState {
+				t.Fatalf("expected HasUnknownProfileState=true, got %+v", ov)
+			}
+			if tc.name != "unknown" && err == nil {
+				t.Fatalf("%s expected error on invalid profile list, got nil", tc.name)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "profiles.json"), []byte(`[]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if ov, err := rm.ESIMOverview(ctx, rid, ReaderTargetGuard{ExpectedEID: eidA}, ""); err != nil || !ov.ProfileListOK {
+			t.Fatalf("expected valid [] to succeed, ov=%+v err=%v", ov, err)
+		}
+		if after, err := v2.ListESIMProfiles(eidA); err != nil || len(after) != 0 {
+			t.Fatalf("expected cache cleared after valid [], after=%+v err=%v", after, err)
+		}
+	})
+
+	t.Run("commit_rollback_surfaces_error_and_recovers", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rollback.db")
+		v2, err := store.OpenV2(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v2.Close()
+		b := &rmBackend{}
+		r1 := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1}
+		b.set([]pcsc.RawReader{r1}, map[string]*rmSimCard{r1.Name: {iccidHex: rmCardA, imsi: "310280123456789"}})
+		rm := NewReaderManager(v2, pcsc.NewWithBackend(b), ReaderManagerOptions{
+			Proxies: &rmFakeProxy{},
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+				return &rmFakeEngine{host: h}
+			},
+		})
+		defer rm.Close()
+		stage2dWriteFakeLPAC(t, rm, t.TempDir())
+		_, _ = v2.UpsertSimCard(store.SimCard{ICCID: rmCardA, AutoStart: true, MCC: "310", ProxyMode: "direct"})
+		ctx := context.Background()
+		if err := rm.SyncSnapshot(ctx, b.readers); err != nil {
+			t.Fatal(err)
+		}
+		rid := readerIDByKey(t, rm, "usb:1-9#0")
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.Exec(`CREATE TRIGGER stage2d_abort BEFORE INSERT ON esim_profiles BEGIN SELECT RAISE(ABORT, 'forced rollback'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rm.ESIMOverview(ctx, rid, ReaderTargetGuard{ExpectedEID: eidA}, ""); err == nil {
+			t.Fatal("expected error when SaveEUICCOverview rolls back")
+		}
+		var chips, profs int
+		_ = db.QueryRow(`SELECT count(*) FROM euiccs`).Scan(&chips)
+		_ = db.QueryRow(`SELECT count(*) FROM esim_profiles`).Scan(&profs)
+		card, _ := v2.GetSimCard(rmCardA)
+		if chips != 0 || profs != 0 || card.EID != "" {
+			t.Fatalf("expected rolled-back overview, chips=%d profs=%d card.EID=%q", chips, profs, card.EID)
+		}
+		if !stage2dWait(t, func() bool {
+			s, _ := rm.Snapshot(rid)
+			return s.Registered && s.ICCID == rmCardA
+		}) {
+			s, _ := rm.Snapshot(rid)
+			t.Fatalf("expected online card recovered after commit rollback, snap=%+v", s)
+		}
+	})
 }

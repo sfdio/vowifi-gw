@@ -1234,10 +1234,32 @@ func (s *V2Store) ListEUICCs() ([]EUICC, error) {
 	return out, rows.Err()
 }
 
+func validateESIMProfilesForCache(profiles []ESIMProfile) error {
+	seen := make(map[string]bool, len(profiles))
+	for _, p := range profiles {
+		iccid := strings.TrimSpace(p.ICCID)
+		state := strings.ToLower(strings.TrimSpace(p.State))
+		if iccid == "" {
+			return errors.New("store: invalid eSIM profile: missing ICCID")
+		}
+		if seen[iccid] {
+			return fmt.Errorf("store: invalid eSIM profile: duplicate ICCID %s", iccid)
+		}
+		if state != "enabled" && state != "disabled" {
+			return fmt.Errorf("store: invalid eSIM profile state %q for ICCID %s", p.State, iccid)
+		}
+		seen[iccid] = true
+	}
+	return nil
+}
+
 func (s *V2Store) ReplaceESIMProfiles(eid string, profiles []ESIMProfile) error {
 	eid = strings.TrimSpace(eid)
 	if eid == "" {
 		return errors.New("store: euicc eid is required")
+	}
+	if err := validateESIMProfilesForCache(profiles); err != nil {
+		return err
 	}
 	nowMs := time.Now().UTC().UnixMilli()
 	tx, err := s.db.Begin()
@@ -1253,13 +1275,7 @@ func (s *V2Store) ReplaceESIMProfiles(eid string, profiles []ESIMProfile) error 
 	}
 	for _, p := range profiles {
 		iccid := strings.TrimSpace(p.ICCID)
-		if iccid == "" {
-			continue
-		}
 		state := strings.ToLower(strings.TrimSpace(p.State))
-		if state != "enabled" {
-			state = "disabled"
-		}
 		if _, err := tx.Exec(`INSERT INTO esim_profiles
 			(eid, iccid, isdp_aid, state, nickname, provider, profile_name, profile_class, updated_at)
 			VALUES (?,?,?,?,?,?,?,?,?)`,
@@ -1313,18 +1329,15 @@ func (s *V2Store) SaveEUICCOverview(e EUICC, replaceProfiles bool, profiles []ES
 		return err
 	}
 	if replaceProfiles {
+		if err := validateESIMProfilesForCache(profiles); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`DELETE FROM esim_profiles WHERE eid=?`, e.EID); err != nil {
 			return err
 		}
 		for _, p := range profiles {
 			iccid := strings.TrimSpace(p.ICCID)
-			if iccid == "" {
-				continue
-			}
 			state := strings.ToLower(strings.TrimSpace(p.State))
-			if state != "enabled" {
-				state = "disabled"
-			}
 			if _, err := tx.Exec(`INSERT INTO esim_profiles
 				(eid, iccid, isdp_aid, state, nickname, provider, profile_name, profile_class, updated_at)
 				VALUES (?,?,?,?,?,?,?,?,?)`,

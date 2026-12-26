@@ -243,12 +243,16 @@ func (m *Manager) verifyChipAndProfileLocked(
 	vt VerifiedTarget,
 	requireProfileID string,
 ) (ChipInfo, []Profile, error) {
+	exp := strings.TrimSpace(vt.ExpectedEID)
+	if exp == "" {
+		return ChipInfo{}, nil, fmt.Errorf("%w: expected chip EID is required before mutating eUICC", ErrEIDMismatch)
+	}
 	chipRaw, _, _, err := m.execLPACLocked(ctx, reader, ifid, "", vt.ISDRAID, 30*time.Second, "chip", "info")
 	if err != nil {
 		return ChipInfo{}, nil, err
 	}
 	chip := parseChipInfo(chipRaw)
-	if exp := strings.TrimSpace(vt.ExpectedEID); exp != "" && !strings.EqualFold(strings.TrimSpace(chip.EID), exp) {
+	if !strings.EqualFold(strings.TrimSpace(chip.EID), exp) {
 		return chip, nil, fmt.Errorf("%w: got %q expected %q", ErrEIDMismatch, chip.EID, exp)
 	}
 	if requireProfileID == "" {
@@ -300,11 +304,18 @@ func (m *Manager) VerifiedOverview(ctx context.Context, sel pcsc.Selector, isdrA
 			ov.ProfileListOK = false
 			ov.ProfileListError = parseErr.Error()
 		} else {
+			hasEmptyICCID := false
+			for _, p := range list {
+				if strings.TrimSpace(p.ICCID) == "" {
+					hasEmptyICCID = true
+					break
+				}
+			}
 			ov.ProfileListOK = true
 			ov.Profiles = list
 			ov.EnabledProfileCount = enabledCount
 			ov.HasUnknownProfileState = hasUnknown
-			ov.BlankConfirmed = strings.TrimSpace(chip.EID) != "" && enabledCount == 0 && !hasUnknown
+			ov.BlankConfirmed = strings.TrimSpace(chip.EID) != "" && enabledCount == 0 && !hasUnknown && !hasEmptyICCID
 		}
 		if notifRaw, _, _, nErr := m.execLPACLocked(ctx, reader, ifid, "", isdrAID, 30*time.Second, "notification", "list"); nErr == nil {
 			var list []Notification
