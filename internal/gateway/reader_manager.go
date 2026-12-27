@@ -272,6 +272,7 @@ type readerSlot struct {
 	selector         pcsc.Selector
 	present          bool
 	lastObs          *pcsc.RawReader
+	obsSeq           uint64
 
 	opGen                 uint64
 	opCancel              context.CancelFunc
@@ -299,19 +300,20 @@ type readerSlot struct {
 }
 
 type readerRuntime struct {
-	mgr        *ReaderManager
-	slot       *readerSlot
-	readerID   string
-	cardICCID  string
-	reader     store.Reader
-	card       store.SimCard
-	selector   pcsc.Selector
-	generation int64
-	opGen      uint64
-	proxyAddr  string
-	engine     VoWiFiEngine
-	stopOnce   sync.Once
-	stopErr    error
+	mgr            *ReaderManager
+	slot           *readerSlot
+	readerID       string
+	cardICCID      string
+	reader         store.Reader
+	card           store.SimCard
+	selector       pcsc.Selector
+	generation     int64
+	opGen          uint64
+	proxyAddr      string
+	engine         VoWiFiEngine
+	stopOnce       sync.Once
+	releaseForStop func() // set once at detach, consumed by its Stop caller
+	stopErr        error
 
 	mu                 sync.RWMutex
 	stopped            bool
@@ -479,6 +481,70 @@ func (s *readerSlot) isHWBusyLocked() bool {
 	return s.hwDone != nil
 }
 
+// Caller holds stateMu and has checked hwDone == nil.
+func (s *readerSlot) reserveHWLocked() func() {
+	ch := make(chan struct{})
+	s.hwDone = ch
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			var shouldReprobe bool
+			var probeOpGen uint64
+			var wasPending bool
+			var releaseRemoved bool
+			s.stateMu.Lock()
+			if s.hwDone == ch {
+				s.hwDone = nil
+			}
+			if s.state == StateTeardownPending {
+				wasPending = true
+				if s.present {
+					s.state = StateStandby
+				} else {
+					s.state = StateEmpty
+				}
+				s.updatedAt = s.mgr.now()
+			}
+			releaseRemoved = s.releaseOnIdle
+			s.releaseOnIdle = false
+			if s.deferredProbe && s.present && s.lease == LeaseNone {
+				s.deferredProbe = false
+				shouldReprobe = true
+				probeOpGen = s.opGen
+			}
+			s.stateMu.Unlock()
+			close(ch)
+			if releaseRemoved || wasPending || shouldReprobe {
+				s.mgr.spawnBG(func() {
+					if releaseRemoved {
+						s.mgr.releaseRemovedSlot(s)
+					}
+					if wasPending {
+						s.mgr.publishSnapshot(s)
+					}
+					if shouldReprobe {
+						_ = s.mgr.probeSlot(context.Background(), s.id, probeOpGen)
+					}
+				})
+			}
+		})
+	}
+}
+
+// A detached engine is still a hardware user until Stop completes.
+// Reserve an idle barrier before dropping stateMu, even when cancellation,
+// CDR persistence or policy updates come before the actual Stop call.
+// An in-flight Start already owns the barrier and has its own rollback.
+func (s *readerSlot) detachRuntimeLocked() *readerRuntime {
+	rt := s.runtime
+	s.runtime = nil
+	if rt != nil && s.hwDone == nil {
+		rt.releaseForStop = s.reserveHWLocked()
+	}
+	return rt
+}
+
 func (s *readerSlot) acquireHWBarrier(ctx context.Context, timeout time.Duration) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -491,53 +557,8 @@ func (s *readerSlot) acquireHWBarrier(ctx context.Context, timeout time.Duration
 		s.stateMu.Lock()
 		waitCh := s.hwDone
 		if waitCh == nil {
-			ch := make(chan struct{})
-			s.hwDone = ch
+			release := s.reserveHWLocked()
 			s.stateMu.Unlock()
-			var once sync.Once
-			release := func() {
-				once.Do(func() {
-					var shouldReprobe bool
-					var probeOpGen uint64
-					var wasPending bool
-					var releaseRemoved bool
-					s.stateMu.Lock()
-					if s.hwDone == ch {
-						s.hwDone = nil
-					}
-					if s.state == StateTeardownPending {
-						wasPending = true
-						if s.present {
-							s.state = StateStandby
-						} else {
-							s.state = StateEmpty
-						}
-						s.updatedAt = s.mgr.now()
-					}
-					releaseRemoved = s.releaseOnIdle
-					s.releaseOnIdle = false
-					if s.deferredProbe && s.present && s.lease == LeaseNone {
-						s.deferredProbe = false
-						shouldReprobe = true
-						probeOpGen = s.opGen
-					}
-					s.stateMu.Unlock()
-					close(ch)
-					if releaseRemoved || wasPending || shouldReprobe {
-						s.mgr.spawnBG(func() {
-							if releaseRemoved {
-								s.mgr.releaseRemovedSlot(s)
-							}
-							if wasPending {
-								s.mgr.publishSnapshot(s)
-							}
-							if shouldReprobe {
-								_ = s.mgr.probeSlot(context.Background(), s.id, probeOpGen)
-							}
-						})
-					}
-				})
-			}
 			return release, nil
 		}
 		s.stateMu.Unlock()
@@ -989,14 +1010,21 @@ func (m *ReaderManager) failedObservation(ctx context.Context, r pcsc.RawReader,
 				reason = "card removed"
 				rt, cancel, cdr = s.invalidateAndDetachUnderLock(false, StateEmpty, reason)
 				s.lastObs = copyRawReader(r)
+				s.obsSeq++
 				action = actRemoved
 			}
 		} else if oldPresent && (swap || (event == pcsc.WatchCardInserted && !dedupInsert)) {
 			reason = "card changed during reader persistence error"
 			rt, cancel, cdr = s.invalidateAndDetachUnderLock(false, StateCardIdentityUnknown, reason)
 			s.lastObs = copyRawReader(r)
+			s.obsSeq++
 			s.retryProbeGen = s.opGen
 			action = actSwapped
+		} else if oldPresent && r.CardPresent {
+			// Even a failed metadata update can supply the first reliable
+			// serial, ATR or event counter for a later comparison.
+			s.lastObs = keepObservation(s.lastObs, r)
+			s.obsSeq++
 		}
 	}
 	slotID := s.id
@@ -1026,6 +1054,16 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 	if m.isClosed() {
 		return context.Canceled
 	}
+	// Only disconnect readers that existed when the scan started and
+	// have not since received another observation.
+	m.mu.RLock()
+	initial := make(map[*readerSlot]scanEntry, len(m.slots))
+	for _, slot := range m.slots {
+		slot.stateMu.Lock()
+		initial[slot] = scanEntry{key: slot.reader.ReaderKey, obs: slot.lastObs, obsSeq: slot.obsSeq}
+		slot.stateMu.Unlock()
+	}
+	m.mu.RUnlock()
 	seen := make(map[string]bool, len(raw))
 	var toProbe []string
 	retries := make(map[string]uint64)
@@ -1057,6 +1095,7 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 		}
 		prevObs := s.lastObs
 		s.lastObs = keepObservation(prevObs, r)
+		s.obsSeq++
 		s.present = r.CardPresent
 		teardown := s.state == StateTeardownPending
 		swapped := !isNew && prevPresent && r.CardPresent && prevObs != nil && prevObs.CardPresent && rawSwapDetected(*prevObs, r)
@@ -1104,16 +1143,10 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 		}
 	}
 
-	m.mu.RLock()
-	var removed []*readerSlot
-	for id, s := range m.slots {
-		if !seen[id] {
-			removed = append(removed, s)
+	for slot, entry := range initial {
+		if !seen[slot.id] {
+			m.removeIfUnchanged(ctx, slot, entry.key, &entry)
 		}
-	}
-	m.mu.RUnlock()
-	for _, s := range removed {
-		m.handleReaderRemoved(ctx, s)
 	}
 	for id, gen := range retries {
 		if err := m.probeSlot(ctx, id, gen); err != nil && firstErr == nil {
@@ -1195,6 +1228,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		prevObs := s.lastObs
 		lostCard := !isNew && s.present && !r.CardPresent
 		s.lastObs = keepObservation(prevObs, r)
+		s.obsSeq++
 		s.present = r.CardPresent
 		teardown := s.state == StateTeardownPending
 		swapped := !isNew && r.CardPresent && prevObs != nil && prevObs.CardPresent && rawSwapDetected(*prevObs, r)
@@ -1222,7 +1256,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		s := m.slots[id]
 		m.mu.RUnlock()
 		if s != nil {
-			m.handleReaderRemoved(ctx, s)
+			m.removeIfUnchanged(ctx, s, r.ReaderKey, nil)
 		}
 		return nil
 	case pcsc.WatchCardInserted:
@@ -1236,6 +1270,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		prevObs := s.lastObs
 		prevState := s.state
 		s.lastObs = keepObservation(prevObs, r)
+		s.obsSeq++
 		s.present = true
 		alreadyPresent := !isNew && prevObs != nil && prevObs.CardPresent
 		swapped := alreadyPresent && rawSwapDetected(*prevObs, r)
@@ -1261,6 +1296,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		}
 		s.stateMu.Lock()
 		s.lastObs = copyRawReader(r)
+		s.obsSeq++
 		s.present = true
 		s.stateMu.Unlock()
 		return m.handleCardSwap(ctx, s)
@@ -1273,6 +1309,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		}
 		s.stateMu.Lock()
 		s.lastObs = copyRawReader(r)
+		s.obsSeq++
 		s.stateMu.Unlock()
 		m.handleCardRemoved(ctx, s)
 		return nil
@@ -1281,8 +1318,23 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 	}
 }
 
-func (m *ReaderManager) handleReaderRemoved(ctx context.Context, s *readerSlot) {
-	rt, cancel, cdr := s.invalidateAndDetachLocked(false, StateDisconnected, "reader removed")
+type scanEntry struct {
+	key    string
+	obs    *pcsc.RawReader
+	obsSeq uint64
+}
+
+func (m *ReaderManager) removeIfUnchanged(ctx context.Context, s *readerSlot, key string, entry *scanEntry) {
+	s.stateMu.Lock()
+	if s.reader.ReaderKey != key || (entry != nil && (s.lastObs != entry.obs || s.obsSeq != entry.obsSeq)) {
+		s.stateMu.Unlock()
+		return
+	}
+	rt, cancel, cdr := s.invalidateAndDetachUnderLock(false, StateDisconnected, "reader removed")
+	s.stateMu.Unlock()
+	if rt != nil {
+		m.terminateRuntimeSessions(rt, "reader removed")
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -1312,8 +1364,7 @@ func (s *readerSlot) invalidateAndDetachUnderLock(keepCardIdentity bool, nextSta
 	cancel := s.opCancel
 	s.opCancel = nil
 	s.retryProbeGen = 0
-	rt := s.runtime
-	s.runtime = nil
+	rt := s.detachRuntimeLocked()
 	s.lease = LeaseNone
 	s.leaseOpGen = 0
 	s.leaseSessionID = ""
@@ -1330,6 +1381,7 @@ func (s *readerSlot) invalidateAndDetachUnderLock(keepCardIdentity bool, nextSta
 		if nextState == StateDisconnected || nextState == StateEmpty {
 			if nextState == StateDisconnected {
 				s.lastObs = nil
+				s.obsSeq++
 			}
 			s.deferredProbe = false
 		}
@@ -1362,6 +1414,11 @@ func (m *ReaderManager) stopRuntimeWithBarrier(ctx context.Context, s *readerSlo
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if rt.releaseForStop != nil {
+		release := rt.releaseForStop
+		rt.releaseForStop = nil
+		return m.finishStopWithHeldBarrier(ctx, s, rt, release)
 	}
 	release, err := s.acquireHWBarrier(ctx, m.teardownTimeout)
 	if err != nil {
@@ -1523,8 +1580,7 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 	opCtx, opCancel := context.WithCancel(ctx)
 	s.opCancel = opCancel
 	s.retryProbeGen = 0
-	rt := s.runtime
-	s.runtime = nil
+	rt := s.detachRuntimeLocked()
 	s.lease = LeaseNone
 	s.leaseSessionID = ""
 	s.state = StateProbing
@@ -2193,8 +2249,7 @@ func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard R
 	ver := s.slotVersionLocked()
 	cancel := s.opCancel
 	s.opCancel = nil
-	rt := s.runtime
-	s.runtime = nil
+	rt := s.detachRuntimeLocked()
 	s.lease = LeaseReconfig
 	s.leaseOpGen = opGen
 	s.leaseSessionID = ""
@@ -2409,8 +2464,7 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 	s.retryProbeGen = 0
 	s.state = StateProbing
 	defer m.recoverCanceledProbe(s, opCtx, opGen)
-	rt := s.runtime
-	s.runtime = nil
+	rt := s.detachRuntimeLocked()
 	var cdr *store.V2CallRecord
 	if rt != nil {
 		cdr = rt.markStopping("manual restart")
@@ -2450,8 +2504,7 @@ func (m *ReaderManager) stopSlotWithoutPersist(ctx context.Context, s *readerSlo
 	opGen := s.opGen
 	oldCancel := s.opCancel
 	s.opCancel = nil
-	rt := s.runtime
-	s.runtime = nil
+	rt := s.detachRuntimeLocked()
 	s.lease = LeaseReconfig
 	s.leaseOpGen = opGen
 	s.leaseSessionID = ""
@@ -2724,8 +2777,7 @@ func (m *ReaderManager) restartIfCurrent(ctx context.Context, s *readerSlot, car
 	s.retryProbeGen = 0
 	s.state = StateProbing
 	defer m.recoverCanceledProbe(s, opCtx, opGen)
-	rt := s.runtime
-	s.runtime = nil
+	rt := s.detachRuntimeLocked()
 	s.pendingReconnect = false
 	sel := s.selector
 	var cdr *store.V2CallRecord

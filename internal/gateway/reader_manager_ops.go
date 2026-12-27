@@ -635,8 +635,7 @@ func (m *ReaderManager) acquireESIMLease(ctx context.Context, readerID string, g
 	opGen := s.opGen
 	oldCancel := s.opCancel
 	s.opCancel = opCancel
-	rt := s.runtime
-	s.runtime = nil
+	rt := s.detachRuntimeLocked()
 	s.lease = LeaseESIM
 	s.leaseOpGen = opGen
 	s.state = StateESIMBusy

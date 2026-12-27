@@ -5857,3 +5857,579 @@ func TestStage2MFailedObservationConcurrencyAndEdgeHardening(t *testing.T) {
 		}
 	})
 }
+
+func stage2nNew(t *testing.T, initial context.Context, a pcsc.RawReader) *stage2mRig {
+	t.Helper()
+	r := &stage2mRig{
+		path: filepath.Join(t.TempDir(), "stage2n.db"),
+		done: make(chan struct{}),
+		b: &stage2mBus{
+			rmBackend: &rmBackend{},
+			inside:    make(chan struct{}),
+			resume:    make(chan struct{}),
+		},
+	}
+	db, err := store.OpenV2(r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.db = db
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.UpsertSimCard(store.SimCard{ICCID: rmCardA, AutoStart: true, ProxyMode: "direct", MCC: "310"}); err != nil {
+		t.Fatal(err)
+	}
+	r.m = NewReaderManager(db, pcsc.NewWithBackend(r.b), ReaderManagerOptions{
+		Proxies: &rmFakeProxy{},
+		EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+			f := &rmFakeEngine{host: h}
+			f.stopHook = func() error {
+				r.stop.Add(1)
+				if r.pending.Swap(false) {
+					return errors.New("simulated pending teardown")
+				}
+				return nil
+			}
+			f.cmdHook = func(raw string) (string, error) {
+				if strings.Contains(raw, `"sms"`) {
+					r.sms.Add(1)
+				}
+				if strings.Contains(raw, `"dial"`) {
+					r.dial.Add(1)
+				}
+				return `{"ok":true}`, nil
+			}
+			return &stage2dWaitEngine{rmFakeEngine: f, done: r.done}
+		},
+	})
+	t.Cleanup(func() { _ = r.m.Close() })
+	r.rows = []pcsc.RawReader{a}
+	r.cards = map[string]*rmSimCard{a.Name: {iccidHex: rmCardA, imsi: "310280111111111"}}
+	r.b.set(r.rows, r.cards)
+	if err := r.m.SyncSnapshot(initial, r.rows); err != nil {
+		t.Fatal(err)
+	}
+	r.aID = r.m.Snapshots()[0].ReaderID
+	x, _ := r.m.Snapshot(r.aID)
+	if !x.Registered {
+		t.Fatalf("expected A registered, got %s", x.State)
+	}
+	ext, err := db.CreateSIPExtension(store.SIPExtension{
+		Username: "3131", Password: "demo", Enabled: true, BindType: "card", CardICCID: rmCardA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ext = ext.ID
+	return r
+}
+
+type stage2nGate struct {
+	context.Context
+	done, pause, resume chan struct{}
+	once                sync.Once
+}
+
+func (g *stage2nGate) Done() <-chan struct{} { return g.done }
+func (g *stage2nGate) AfterFunc(func()) func() bool {
+	var stopped atomic.Bool
+	return func() bool {
+		if stopped.Swap(true) {
+			return false
+		}
+		g.once.Do(func() { close(g.pause) })
+		<-g.resume
+		return true
+	}
+}
+
+func TestStage2NEvidencePreservedAcrossMetadataWriteFailure(t *testing.T) {
+	for _, mode := range []string{"serial", "atr", "counter"} {
+		for _, via := range []string{"sync", "watch", "gap", "explicit"} {
+			for _, kind := range []string{"fault", "healthy", "same"} {
+				t.Run(mode+"_"+via+"_"+kind, func(t *testing.T) {
+					ctx := context.Background()
+					a := pcsc.RawReader{Name: "Alpha 00 00", USBPath: "1-9", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 1}, SerialNo: "AA"}
+					start, last := a, a
+					switch mode {
+					case "serial":
+						start.SerialNo = ""
+						last.SerialNo = "BB"
+					case "atr":
+						start.ATR = nil
+						last.ATR = []byte{0x3b, 2}
+					case "counter":
+						start.EventCounterUnsupported = true
+						last.EventCounter = 3
+					}
+					r := stage2nNew(t, ctx, start)
+					before, _ := r.m.Snapshot(r.aID)
+					restore := func() {}
+					if kind != "healthy" {
+						restore = r.blockUSB19(t)
+					}
+					next := []pcsc.RawReader{a}
+					r.b.set(next, r.cards)
+					var err error
+					if via == "sync" {
+						err = r.m.SyncSnapshot(ctx, next)
+					} else {
+						err = r.event(t, next, pcsc.WatchReaderEvidence)
+					}
+					restore()
+					if kind == "healthy" && err != nil || kind != "healthy" && (err == nil || !strings.Contains(err.Error(), "fixture metadata")) {
+						t.Fatalf("unexpected evidence err=%v", err)
+					}
+					mid, _ := r.m.Snapshot(r.aID)
+					if !mid.Registered || mid.SlotVersion != before.SlotVersion {
+						t.Fatal("evidence alone restarted A")
+					}
+					if kind == "same" {
+						last = a
+					} else {
+						if !pcsc.CardSwapDetected(a, last) {
+							t.Fatal("fixture: missing conflict")
+						}
+						r.cards[a.Name] = &rmSimCard{iccidHex: rmCardB}
+					}
+					next = []pcsc.RawReader{last}
+					if via == "gap" {
+						if evs := pcsc.DiffReaderSnapshots([]pcsc.RawReader{a}, r.rows); len(evs) != 0 {
+							t.Fatalf("gap got events: %v", evs)
+						}
+						if err := r.event(t, next, pcsc.WatchReaderEvidence); err != nil {
+							t.Fatal(err)
+						}
+					} else if via == "explicit" && kind != "same" {
+						evs := pcsc.DiffReaderSnapshots([]pcsc.RawReader{a}, next)
+						if len(evs) != 1 || evs[0].Type != pcsc.WatchCardSwapped {
+							t.Fatalf("explicit event missing: %v", evs)
+						}
+						r.b.set(next, r.cards)
+						if err := r.m.HandleWatchEvent(ctx, evs[0]); err != nil {
+							t.Fatal(err)
+						}
+					}
+					r.b.set(next, r.cards)
+					for range 2 {
+						if err := r.m.SyncSnapshot(ctx, next); err != nil {
+							t.Fatal(err)
+						}
+					}
+					after, _ := r.m.Snapshot(r.aID)
+					if kind == "same" {
+						if after.SlotVersion != before.SlotVersion || !after.Registered || r.stop.Load() != 0 {
+							t.Fatal("unchanged hardware stopped")
+						}
+						return
+					}
+					guard := ReaderTargetGuard{ExpectedICCID: rmCardA, ExpectedSlotVersion: before.SlotVersion}
+					_, smsErr := r.m.SendSMS(ctx, r.aID, guard, "15550131", "synthetic")
+					_, dialErr := r.m.DialSession(ctx, r.ext, "synthetic", "15550131")
+					if after.ICCID != rmCardB || after.SlotVersion == before.SlotVersion || r.sms.Load() != 0 || r.dial.Load() != 0 || smsErr == nil || dialErr == nil || r.stop.Load() != 1 {
+						t.Fatalf("evidence lost: reg=%t sameGen=%t oldCard=%t stop=%d sms=%d dial=%d smsErr=%v dialErr=%v",
+							after.Registered, after.SlotVersion == before.SlotVersion, after.ICCID == rmCardA, r.stop.Load(), r.sms.Load(), r.dial.Load(), smsErr, dialErr)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestStage2NConcurrentSweepPreservesPromotedAndNewSlots(t *testing.T) {
+	for _, mode := range []string{"promote", "same_key", "new_slot", "real_absence", "replug_same_key_during_sweep"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			weak := pcsc.RawReader{Name: "Alpha 00 00", SerialNo: "AA", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 1}}
+			if mode == "replug_same_key_during_sweep" {
+				weak.USBPath = "1-9"
+			}
+			r := stage2nNew(t, ctx, weak)
+			if mode == "real_absence" {
+				if err := r.m.SyncSnapshot(ctx, nil); err != nil {
+					t.Fatal(err)
+				}
+				if x, _ := r.m.Snapshot(r.aID); x.Registered || x.State != StateDisconnected {
+					t.Fatal("genuine absence ignored")
+				}
+				return
+			}
+			if _, err := r.db.UpsertSimCard(store.SimCard{ICCID: rmCardB, AutoStart: true, ProxyMode: "direct", MCC: "310"}); err != nil {
+				t.Fatal(err)
+			}
+			ddl := "CREATE TRIGGER obs_fail BEFORE UPDATE ON readers WHEN OLD.serial_no='AA' BEGIN SELECT RAISE(ABORT,'fixture metadata write unavailable'); END"
+			if mode == "replug_same_key_during_sweep" {
+				ddl = "CREATE TRIGGER obs_fail BEFORE UPDATE ON readers WHEN OLD.usb_path='1-9' BEGIN SELECT RAISE(ABORT,'fixture metadata write unavailable'); END"
+			}
+			restore := r.blockSQL(t, ddl)
+			pause, resume := make(chan struct{}), make(chan struct{})
+			defer func() {
+				select {
+				case <-resume:
+				default:
+					close(resume)
+				}
+			}()
+			r.m.mu.Lock()
+			r.m.failedObsHook = func(pcsc.RawReader, pcsc.WatchEventType) { close(pause); <-resume }
+			r.m.mu.Unlock()
+			done := make(chan error, 1)
+			empty := weak
+			empty.CardPresent = false
+			go func() { done <- r.m.SyncSnapshot(ctx, []pcsc.RawReader{empty}) }()
+			select {
+			case <-pause:
+			case <-time.After(4 * time.Second):
+				t.Fatal("sweep did not pause")
+			}
+			restore()
+			r.m.mu.Lock()
+			r.m.failedObsHook = nil
+			r.m.mu.Unlock()
+
+			fresh := weak
+			fresh.EventCounter = 3
+			if mode != "same_key" && mode != "replug_same_key_during_sweep" {
+				fresh.USBPath = "1-9"
+			}
+			if mode == "new_slot" {
+				fresh.SerialNo = "CC"
+				fresh.Name = "Gamma 02 00"
+			}
+			rows := []pcsc.RawReader{fresh}
+			r.cards[fresh.Name] = &rmSimCard{iccidHex: rmCardB, imsi: "310280222222222"}
+			r.b.set(rows, r.cards)
+			if err := r.m.SyncSnapshot(ctx, rows); err != nil {
+				t.Fatal(err)
+			}
+			id := r.aID
+			if mode != "same_key" {
+				id = readerIDByKey(t, r.m, "usb:1-9#0")
+			}
+			if (mode == "new_slot") != (id != r.aID) {
+				t.Fatal("unexpected ID mapping")
+			}
+			x, _ := r.m.Snapshot(id)
+			if !x.Registered || x.ICCID != rmCardB {
+				t.Fatalf("B setup failed: %+v", x)
+			}
+			stops := r.stop.Load()
+			close(resume)
+			if err := <-done; err == nil || !strings.Contains(err.Error(), "fixture metadata") {
+				t.Fatalf("expected fault error, got %v", err)
+			}
+			y, _ := r.m.Snapshot(id)
+			owned := r.m.isCardOwner(id, rmCardB)
+			if !y.Registered || x.SlotVersion != y.SlotVersion || !owned || stops != r.stop.Load() {
+				t.Fatalf("stale sweep disturbed slot: %s -> %s owner=%v stops=%d->%d", x.State, y.State, owned, stops, r.stop.Load())
+			}
+		})
+	}
+}
+
+func TestStage2NDetachReservesBarrierBeforeStop(t *testing.T) {
+	for _, mode := range []string{"reader", "card", "after_stop"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			pause, resume := make(chan struct{}), make(chan struct{})
+			defer func() {
+				select {
+				case <-resume:
+				default:
+					close(resume)
+				}
+			}()
+			gate := &stage2nGate{Context: ctx, done: make(chan struct{}), pause: pause, resume: resume}
+			a := pcsc.RawReader{Name: "Alpha 00 00", USBPath: "1-9", SerialNo: "AA", EventCounter: 1, CardPresent: true, ATR: []byte{0x3b, 1}}
+			r := stage2nNew(t, gate, a)
+			bRow := pcsc.RawReader{Name: "Beta 01 00", USBPath: "1-12", SerialNo: "BB", EventCounter: 1, CardPresent: true, Index: 1, ATR: []byte{0x3b, 2}}
+			r.rows = append(r.rows, bRow)
+			r.cards[bRow.Name] = &rmSimCard{iccidHex: rmCardA, imsi: "310280222222222"}
+			r.b.set(r.rows, r.cards)
+			if err := r.m.SyncSnapshot(ctx, r.rows); err != nil {
+				t.Fatal(err)
+			}
+			r.bID = readerIDByKey(t, r.m, "usb:1-12#0")
+			if b, _ := r.m.Snapshot(r.bID); b.State != StateDuplicateICCIDConflict {
+				t.Fatalf("expected conflict on B, got %v", b.State)
+			}
+			done := make(chan error, 1)
+			go func() { done <- r.m.Rescan(ctx, r.aID) }()
+			select {
+			case <-pause:
+			case <-time.After(4 * time.Second):
+				t.Fatal("rescan did not detach")
+			}
+			if mode == "after_stop" {
+				close(resume)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			rows := append([]pcsc.RawReader(nil), r.rows...)
+			kind := pcsc.WatchCardRemoved
+			if mode == "reader" {
+				rows = rows[1:]
+				kind = pcsc.WatchReaderRemoved
+			} else {
+				rows[0].CardPresent = false
+			}
+			if err := r.event(t, rows, kind); err != nil {
+				t.Fatal(err)
+			}
+			b, _ := r.m.Snapshot(r.bID)
+			early := mode != "after_stop" && (b.Registered || !r.m.isCardOwner(r.aID, rmCardA))
+			stops := r.stop.Load()
+			if mode != "after_stop" {
+				close(resume)
+				if err := <-done; !errors.Is(err, context.Canceled) && !errors.Is(err, ErrTeardownPending) {
+					t.Fatalf("unexpected rescan err=%v", err)
+				}
+			}
+			if early {
+				t.Fatalf("premature handover before A.Stop: B registered=%v A.Stop=%d", b.Registered, stops)
+			}
+			if !stage2dWait(t, func() bool {
+				z, _ := r.m.Snapshot(r.bID)
+				return z.Registered && r.m.isCardOwner(r.bID, rmCardA) && r.stop.Load() > 0
+			}) {
+				t.Fatal("B never took over after A.Stop")
+			}
+		})
+	}
+}
+
+func TestStage2NBarrierReservationInterleavings(t *testing.T) {
+	t.Run("start_overlap_detach_waits_for_start_rollback", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := store.OpenV2(filepath.Join(t.TempDir(), "stage2n-start.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.UpsertSimCard(store.SimCard{ICCID: rmCardA, AutoStart: true, ProxyMode: "direct", MCC: "310"}); err != nil {
+			t.Fatal(err)
+		}
+		inStart, releaseStart := make(chan struct{}), make(chan struct{})
+		defer func() {
+			select {
+			case <-releaseStart:
+			default:
+				close(releaseStart)
+			}
+		}()
+		var startOnce sync.Once
+		var stops atomic.Int32
+		bus := &rmBackend{}
+		m := NewReaderManager(db, pcsc.NewWithBackend(bus), ReaderManagerOptions{
+			Proxies: &rmFakeProxy{},
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+				return &rmFakeEngine{
+					host: h,
+					startHook: func(raw string) error {
+						first := false
+						startOnce.Do(func() {
+							first = true
+							close(inStart)
+						})
+						if first {
+							<-releaseStart
+						}
+						return nil
+					},
+					stopHook: func() error {
+						stops.Add(1)
+						return nil
+					},
+				}
+			},
+		})
+		defer m.Close()
+
+		a := pcsc.RawReader{Name: "Alpha 00 00", USBPath: "1-9", SerialNo: "AA", EventCounter: 1, CardPresent: true, ATR: []byte{0x3b, 1}}
+		b := pcsc.RawReader{Name: "Beta 01 00", USBPath: "1-12", SerialNo: "BB", EventCounter: 1, CardPresent: true, Index: 1, ATR: []byte{0x3b, 2}}
+		cards := map[string]*rmSimCard{
+			a.Name: {iccidHex: rmCardA, imsi: "310280111111111"},
+			b.Name: {iccidHex: rmCardA, imsi: "310280222222222"},
+		}
+		bus.set([]pcsc.RawReader{a, b}, cards)
+		done := make(chan error, 1)
+		go func() { done <- m.SyncSnapshot(ctx, []pcsc.RawReader{a}) }()
+		select {
+		case <-inStart:
+		case <-time.After(4 * time.Second):
+			t.Fatal("A did not enter Engine.Start")
+		}
+		idA := readerIDByKey(t, m, "usb:1-9#0")
+		if err := m.SyncSnapshot(ctx, []pcsc.RawReader{a, b}); err != nil {
+			t.Fatal(err)
+		}
+		idB := readerIDByKey(t, m, "usb:1-12#0")
+		if snapB, _ := m.Snapshot(idB); snapB.State != StateDuplicateICCIDConflict {
+			t.Fatalf("expected B in conflict while A starting, got %s", snapB.State)
+		}
+		aGone := a
+		aGone.CardPresent = false
+		if err := m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardRemoved, Reader: aGone}); err != nil {
+			t.Fatal(err)
+		}
+		if snapB, _ := m.Snapshot(idB); snapB.Registered || !m.isCardOwner(idA, rmCardA) {
+			t.Fatalf("B took over before A.Start rolled back: B=%+v aOwner=%v", snapB, m.isCardOwner(idA, rmCardA))
+		}
+		close(releaseStart)
+		<-done
+		if !stage2dWait(t, func() bool {
+			snapB, _ := m.Snapshot(idB)
+			return snapB.Registered && m.isCardOwner(idB, rmCardA) && stops.Load() > 0
+		}) {
+			t.Fatal("B did not take over after A.Start rollback")
+		}
+	})
+
+	t.Run("stop_pending_teardown_blocks_handover_until_done", func(t *testing.T) {
+		ctx := context.Background()
+		pause, resume := make(chan struct{}), make(chan struct{})
+		defer func() {
+			select {
+			case <-resume:
+			default:
+				close(resume)
+			}
+		}()
+		gate := &stage2nGate{Context: ctx, done: make(chan struct{}), pause: pause, resume: resume}
+		a := pcsc.RawReader{Name: "Alpha 00 00", USBPath: "1-9", SerialNo: "AA", EventCounter: 1, CardPresent: true, ATR: []byte{0x3b, 1}}
+		r := stage2nNew(t, gate, a)
+		bRow := pcsc.RawReader{Name: "Beta 01 00", USBPath: "1-12", SerialNo: "BB", EventCounter: 1, CardPresent: true, Index: 1, ATR: []byte{0x3b, 2}}
+		r.rows = append(r.rows, bRow)
+		r.cards[bRow.Name] = &rmSimCard{iccidHex: rmCardA, imsi: "310280222222222"}
+		r.b.set(r.rows, r.cards)
+		if err := r.m.SyncSnapshot(ctx, r.rows); err != nil {
+			t.Fatal(err)
+		}
+		r.bID = readerIDByKey(t, r.m, "usb:1-12#0")
+		r.pending.Store(true)
+		done := make(chan error, 1)
+		go func() { done <- r.m.Rescan(ctx, r.aID) }()
+		select {
+		case <-pause:
+		case <-time.After(4 * time.Second):
+			t.Fatal("rescan did not detach")
+		}
+		rows := append([]pcsc.RawReader(nil), r.rows...)
+		rows[0].CardPresent = false
+		if err := r.event(t, rows, pcsc.WatchCardRemoved); err != nil {
+			t.Fatal(err)
+		}
+		close(resume)
+		if err := <-done; !errors.Is(err, ErrTeardownPending) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected rescan err=%v", err)
+		}
+		if b, _ := r.m.Snapshot(r.bID); b.Registered || !r.m.isCardOwner(r.aID, rmCardA) {
+			close(r.done)
+			t.Fatalf("B took over while teardown was pending: B=%+v aOwner=%v", b, r.m.isCardOwner(r.aID, rmCardA))
+		}
+		close(r.done)
+		if !stage2dWait(t, func() bool {
+			b, _ := r.m.Snapshot(r.bID)
+			return b.Registered && r.m.isCardOwner(r.bID, rmCardA)
+		}) {
+			t.Fatal("B did not take over after TeardownDone closed")
+		}
+	})
+
+	t.Run("replug_during_reserved_stop_reconciles_new_card", func(t *testing.T) {
+		ctx := context.Background()
+		pause, resume := make(chan struct{}), make(chan struct{})
+		defer func() {
+			select {
+			case <-resume:
+			default:
+				close(resume)
+			}
+		}()
+		gate := &stage2nGate{Context: ctx, done: make(chan struct{}), pause: pause, resume: resume}
+		a := pcsc.RawReader{Name: "Alpha 00 00", USBPath: "1-9", SerialNo: "AA", EventCounter: 1, CardPresent: true, ATR: []byte{0x3b, 1}}
+		r := stage2nNew(t, gate, a)
+		if _, err := r.db.UpsertSimCard(store.SimCard{ICCID: rmCardB, AutoStart: true, ProxyMode: "direct", MCC: "310"}); err != nil {
+			t.Fatal(err)
+		}
+		bRow := pcsc.RawReader{Name: "Beta 01 00", USBPath: "1-12", SerialNo: "BB", EventCounter: 1, CardPresent: true, Index: 1, ATR: []byte{0x3b, 2}}
+		r.rows = append(r.rows, bRow)
+		r.cards[bRow.Name] = &rmSimCard{iccidHex: rmCardA, imsi: "310280222222222"}
+		r.b.set(r.rows, r.cards)
+		if err := r.m.SyncSnapshot(ctx, r.rows); err != nil {
+			t.Fatal(err)
+		}
+		r.bID = readerIDByKey(t, r.m, "usb:1-12#0")
+		done := make(chan error, 1)
+		go func() { done <- r.m.Rescan(ctx, r.aID) }()
+		select {
+		case <-pause:
+		case <-time.After(4 * time.Second):
+			t.Fatal("rescan did not detach")
+		}
+		removed := append([]pcsc.RawReader(nil), r.rows...)
+		removed[0].CardPresent = false
+		if err := r.event(t, removed, pcsc.WatchCardRemoved); err != nil {
+			t.Fatal(err)
+		}
+		reinserted := append([]pcsc.RawReader(nil), r.rows...)
+		reinserted[0].EventCounter = 3
+		r.cards[reinserted[0].Name] = &rmSimCard{iccidHex: rmCardB, imsi: "310280333333333"}
+		r.b.set(reinserted, r.cards)
+		insertDone := make(chan error, 1)
+		go func() {
+			insertDone <- r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardInserted, Reader: reinserted[0]})
+		}()
+		time.Sleep(30 * time.Millisecond)
+		if b, _ := r.m.Snapshot(r.bID); b.Registered {
+			close(resume)
+			t.Fatal("B registered before A.Stop finished")
+		}
+		close(resume)
+		<-done
+		if err := <-insertDone; err != nil {
+			t.Fatalf("reinsert failed: %v", err)
+		}
+		if !stage2dWait(t, func() bool {
+			sa, _ := r.m.Snapshot(r.aID)
+			sb, _ := r.m.Snapshot(r.bID)
+			return sa.Registered && sa.ICCID == rmCardB && sb.Registered && sb.ICCID == rmCardA &&
+				r.m.isCardOwner(r.aID, rmCardB) && r.m.isCardOwner(r.bID, rmCardA) && r.stop.Load() > 0
+		}) {
+			sa, _ := r.m.Snapshot(r.aID)
+			sb, _ := r.m.Snapshot(r.bID)
+			t.Fatalf("replug did not reconcile both slots: A=%+v B=%+v stops=%d", sa, sb, r.stop.Load())
+		}
+	})
+
+	t.Run("esim_exclusive_detach_no_double_barrier", func(t *testing.T) {
+		ctx := context.Background()
+		eid := "89049032000000000000000000000001"
+		esimFake := &rmFakeESIM{
+			enable: func(context.Context, esim.VerifiedTarget, string, bool) (esim.ActionResult, error) {
+				return esim.ActionResult{OK: true, EID: eid}, nil
+			},
+		}
+		db, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{ESIM: esimFake})
+		if _, err := db.UpsertSimCard(store.SimCard{ICCID: rmCardA, AutoStart: true, ProxyMode: "direct", MCC: "310"}); err != nil {
+			t.Fatal(err)
+		}
+		a := pcsc.RawReader{Name: "AK 00 00", USBPath: "1-9", SerialNo: "S1", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 1}}
+		b.set([]pcsc.RawReader{a}, map[string]*rmSimCard{a.Name: {iccidHex: rmCardA}})
+		if err := m.SyncSnapshot(ctx, b.readers); err != nil {
+			t.Fatal(err)
+		}
+		idA := readerIDByKey(t, m, "usb:1-9#0")
+		if s, _ := m.Snapshot(idA); !s.Registered {
+			t.Fatalf("expected A registered before eSIM op, got %+v", s)
+		}
+		res, err := m.ESIMEnableProfile(ctx, idA, ReaderTargetGuard{ExpectedEID: eid}, "", "prof-1", false)
+		if err != nil || !res.OK {
+			t.Fatalf("ESIMEnableProfile failed: res=%+v err=%v", res, err)
+		}
+		if !stage2dWait(t, func() bool { s, _ := m.Snapshot(idA); return s.Registered }) {
+			s, _ := m.Snapshot(idA)
+			t.Fatalf("slot did not reprobe cleanly after eSIM op: %+v", s)
+		}
+	})
+}
