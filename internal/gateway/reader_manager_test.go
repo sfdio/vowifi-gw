@@ -8311,3 +8311,411 @@ func TestStage2QDuplicateNotificationPreservesEpoch(t *testing.T) {
 		}
 	})
 }
+
+func TestStage2RWatchBatchDuplicatePreservesEpoch(t *testing.T) {
+	const iccidSwap = "89012804332291776574"
+
+	for _, kind := range []string{"reader", "card", "swap", "same"} {
+		for _, delivery := range []string{"pair_during", "pair_prior", "evidence_during", "evidence_prior", "insert_during"} {
+			t.Run(kind+"_"+delivery, func(t *testing.T) {
+				ctx := context.Background()
+				r := stage2oNew(t, false, 0)
+				defer r.resume()
+				first := []pcsc.RawReader{r.a}
+				second := []pcsc.RawReader{r.a, r.b}
+				want := pcsc.WatchReaderAdded
+				if strings.HasPrefix(delivery, "evidence") {
+					partial := r.b
+					partial.SerialNo = ""
+					first = append(first, partial)
+					want = pcsc.WatchReaderEvidence
+				}
+				if strings.HasPrefix(delivery, "insert") {
+					empty := r.b
+					empty.CardPresent = false
+					first = append(first, empty)
+					want = pcsc.WatchCardInserted
+				}
+				r.set(first, rmCardA)
+				if err := r.m.SyncSnapshot(ctx, first); err != nil {
+					t.Fatal(err)
+				}
+				diff := pcsc.DiffReaderSnapshots(first, second)
+				if len(diff) == 0 || diff[0].Type != want {
+					t.Fatalf("unexpected diff: %+v", diff)
+				}
+				if want == pcsc.WatchReaderAdded && (len(diff) != 2 || diff[1].Type != pcsc.WatchCardInserted) {
+					t.Fatalf("expected reader_added + card_inserted pair, got %+v", diff)
+				}
+				r.set(second, rmCardA)
+				if err := r.m.SyncSnapshot(ctx, second); err != nil {
+					t.Fatal(err)
+				}
+				id := readerIDByKey(t, r.m, "usb:1-12#0")
+				before, _ := r.m.Snapshot(id)
+				if !before.Registered || before.ICCID != rmCardB {
+					t.Fatalf("B not ready: %+v", before)
+				}
+				slot, _ := r.m.getSlot(id)
+				slot.stateMu.Lock()
+				eng := slot.runtime.engine.(*rmFakeEngine)
+				slot.stateMu.Unlock()
+				deliver := func() {
+					for _, ev := range diff {
+						if err := r.m.HandleWatchEvent(ctx, ev); err != nil {
+							t.Fatal(err)
+						}
+					}
+					mid, _ := r.m.Snapshot(id)
+					if mid.OpGen != before.OpGen || !mid.Registered {
+						t.Fatalf("event was not recognized as duplicate: %+v", mid)
+					}
+				}
+				if strings.HasSuffix(delivery, "prior") {
+					deliver()
+				}
+				latest := append([]pcsc.RawReader(nil), second...)
+				latest[0].CardPresent = false
+				cards := map[string]*rmSimCard{}
+				switch kind {
+				case "reader":
+					latest = latest[:1]
+				case "card":
+					latest[1].CardPresent = false
+				case "swap":
+					latest[1].EventCounter += 2
+					cards[r.b.Name] = &rmSimCard{iccidHex: iccidSwap}
+				case "same":
+					cards[r.b.Name] = &rmSimCard{iccidHex: rmCardB, imsi: "310280222222222"}
+				}
+				r.bus.set(latest, cards)
+				done := make(chan error, 1)
+				go func() { done <- r.m.SyncSnapshot(ctx, latest) }()
+				r.wait(t)
+				if strings.HasSuffix(delivery, "during") {
+					deliver()
+				}
+				r.resume()
+				stage2pFinish(t, done)
+				after, _ := r.m.Snapshot(id)
+				guard := ReaderTargetGuard{ExpectedSlotVersion: before.SlotVersion, ExpectedICCID: rmCardB}
+				_, sms := r.m.SendSMS(ctx, id, guard, "15550132", "synthetic")
+				_, dial := r.m.DialSession(ctx, r.ext, "synthetic", "15550132")
+				eng.mu.Lock()
+				cmds := strings.Join(eng.commands, " ")
+				eng.mu.Unlock()
+				sent, called := strings.Contains(cmds, `"sms"`), strings.Contains(cmds, `"dial"`)
+				if kind == "same" {
+					if !after.Registered || after.OpGen != before.OpGen || sms != nil || dial != nil || !sent || !called {
+						t.Fatalf("unchanged reader disturbed: %+v", after)
+					}
+					return
+				}
+				if after.Registered || after.OpGen == before.OpGen || sms == nil || dial == nil || sent || called || r.m.isCardOwner(id, rmCardB) {
+					t.Fatalf("duplicate watch batch fenced new change: state=%s sameGen=%v oldSMS=%v oldDial=%v oldOwner=%v",
+						after.State, before.OpGen == after.OpGen, sent, called, r.m.isCardOwner(id, rmCardB))
+				}
+				if kind == "swap" && after.ICCID != iccidSwap {
+					t.Fatalf("new ICCID missing: %+v", after)
+				}
+			})
+		}
+	}
+
+	t.Run("empty_reader_added_during_paused_insert", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		defer r.resume()
+		emptyB := r.b
+		emptyB.CardPresent = false
+		diff := pcsc.DiffReaderSnapshots([]pcsc.RawReader{r.a}, []pcsc.RawReader{r.a, emptyB})
+		if len(diff) != 1 || diff[0].Type != pcsc.WatchReaderAdded {
+			t.Fatalf("expected single empty reader_added, got %+v", diff)
+		}
+		r.set([]pcsc.RawReader{r.a, emptyB}, rmCardA)
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{r.a, emptyB}); err != nil {
+			t.Fatal(err)
+		}
+		id := readerIDByKey(t, r.m, "usb:1-12#0")
+		emptyA := r.a
+		emptyA.CardPresent = false
+		next := []pcsc.RawReader{emptyA, r.b}
+		r.set(next, "")
+		done := make(chan error, 1)
+		go func() { done <- r.m.SyncSnapshot(ctx, next) }()
+		r.wait(t)
+		if err := r.m.HandleWatchEvent(ctx, diff[0]); err != nil {
+			t.Fatal(err)
+		}
+		r.resume()
+		stage2pFinish(t, done)
+		if after, _ := r.m.Snapshot(id); !after.Registered || after.ICCID != rmCardB || !r.m.isCardOwner(id, rmCardB) {
+			t.Fatalf("duplicate empty reader_added fenced card insert: %+v", after)
+		}
+	})
+
+	t.Run("card_removed_duplicate_during_paused_reinsert", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		defer r.resume()
+		initRows := []pcsc.RawReader{r.a, r.b}
+		r.set(initRows, rmCardA)
+		if err := r.m.SyncSnapshot(ctx, initRows); err != nil {
+			t.Fatal(err)
+		}
+		emptyB := r.b
+		emptyB.CardPresent = false
+		remDiff := pcsc.DiffReaderSnapshots(initRows, []pcsc.RawReader{r.a, emptyB})
+		if len(remDiff) != 1 || remDiff[0].Type != pcsc.WatchCardRemoved || remDiff[0].Prev == nil {
+			t.Fatalf("expected card_removed with Prev, got %+v", remDiff)
+		}
+		r.set([]pcsc.RawReader{r.a, emptyB}, rmCardA)
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{r.a, emptyB}); err != nil {
+			t.Fatal(err)
+		}
+		id := readerIDByKey(t, r.m, "usb:1-12#0")
+		emptyA := r.a
+		emptyA.CardPresent = false
+		next := []pcsc.RawReader{emptyA, r.b}
+		r.set(next, "")
+		done := make(chan error, 1)
+		go func() { done <- r.m.SyncSnapshot(ctx, next) }()
+		r.wait(t)
+		if err := r.m.HandleWatchEvent(ctx, remDiff[0]); err != nil {
+			t.Fatal(err)
+		}
+		r.resume()
+		stage2pFinish(t, done)
+		if after, _ := r.m.Snapshot(id); !after.Registered || after.ICCID != rmCardB || !r.m.isCardOwner(id, rmCardB) {
+			t.Fatalf("duplicate card_removed fenced card reinsert: %+v", after)
+		}
+	})
+
+	t.Run("reader_removed_duplicate_during_paused_replug", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		defer r.resume()
+		initRows := []pcsc.RawReader{r.a, r.b}
+		r.set(initRows, rmCardA)
+		if err := r.m.SyncSnapshot(ctx, initRows); err != nil {
+			t.Fatal(err)
+		}
+		id := readerIDByKey(t, r.m, "usb:1-12#0")
+		r.set([]pcsc.RawReader{r.a}, rmCardA)
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{r.a}); err != nil {
+			t.Fatal(err)
+		}
+		emptyA := r.a
+		emptyA.CardPresent = false
+		next := []pcsc.RawReader{emptyA, r.b}
+		r.set(next, "")
+		done := make(chan error, 1)
+		go func() { done <- r.m.SyncSnapshot(ctx, next) }()
+		r.wait(t)
+		if err := r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchReaderRemoved, Reader: r.b}); err != nil {
+			t.Fatal(err)
+		}
+		r.resume()
+		stage2pFinish(t, done)
+		if after, _ := r.m.Snapshot(id); !after.Registered || after.ICCID != rmCardB || !r.m.isCardOwner(id, rmCardB) {
+			t.Fatalf("duplicate reader_removed fenced replug: %+v", after)
+		}
+	})
+
+	t.Run("shared_serial_flag_change_not_suppressed", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		r.resume()
+		r.set([]pcsc.RawReader{r.b}, "")
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{r.b}); err != nil {
+			t.Fatal(err)
+		}
+		id := readerIDByKey(t, r.m, "usb:1-12#0")
+		slot, _ := r.m.getSlot(id)
+		slot.stateMu.Lock()
+		beforeSeq := slot.obsSeq
+		slot.stateMu.Unlock()
+		evB := r.b
+		evB.SharedSlotSerial = true
+		if err := r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchReaderEvidence, Reader: evB}); err != nil {
+			t.Fatal(err)
+		}
+		slot.stateMu.Lock()
+		afterSeq := slot.obsSeq
+		shared := slot.lastSample != nil && slot.lastSample.SharedSlotSerial
+		slot.stateMu.Unlock()
+		if afterSeq <= beforeSeq || !shared {
+			t.Fatalf("SharedSlotSerial change was suppressed: seq=%d->%d shared=%v", beforeSeq, afterSeq, shared)
+		}
+	})
+}
+
+func TestStage2RRecoveryAndSplitPair(t *testing.T) {
+	for _, scenario := range []string{"split", "together", "db_sync", "db_watch", "healthy"} {
+		for _, business := range []string{"pin", "call"} {
+			t.Run(scenario+"_"+business, func(t *testing.T) {
+				ctx := context.Background()
+				pin := business == "pin"
+				r := stage2oNew(t, pin, 0)
+				r.resume()
+				before := []pcsc.RawReader{r.a}
+				id := r.m.Snapshots()[0].ReaderID
+				pair := pcsc.DiffReaderSnapshots(nil, before)
+				if len(pair) != 2 || pair[0].Type != pcsc.WatchReaderAdded || pair[1].Type != pcsc.WatchCardInserted {
+					t.Fatalf("expected event pair, got %+v", pair)
+				}
+				if scenario == "split" || scenario == "together" {
+					r.bus.set(nil, nil)
+					if err := r.m.SyncSnapshot(ctx, nil); err != nil {
+						t.Fatal(err)
+					}
+					r.set(before, rmCardA)
+					if err := r.m.HandleWatchEvent(ctx, pair[0]); err != nil {
+						t.Fatal(err)
+					}
+					if scenario == "together" {
+						if err := r.m.HandleWatchEvent(ctx, pair[1]); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if pin {
+					r.bus.lockedName = r.a.Name
+				}
+				newCard := r.a
+				newCard.EventCounter += 2
+				next := []pcsc.RawReader{newCard}
+				r.set(next, rmCardB)
+				swap := pcsc.DiffReaderSnapshots(before, next)
+				if len(swap) != 1 || swap[0].Type != pcsc.WatchCardSwapped || swap[0].Prev == nil {
+					t.Fatalf("missing swap event: %+v", swap)
+				}
+				if strings.HasPrefix(scenario, "db_") {
+					db, e := sql.Open("sqlite", r.path)
+					if e != nil {
+						t.Fatal(e)
+					}
+					defer db.Close()
+					if _, e = db.Exec("CREATE TRIGGER stage2r_fault BEFORE UPDATE ON readers WHEN OLD.usb_path='1-9' BEGIN SELECT RAISE(ABORT,'stage2r temporary metadata failure'); END"); e != nil {
+						t.Fatal(e)
+					}
+					e = r.m.SyncSnapshot(ctx, next)
+					if e == nil || !strings.Contains(e.Error(), "stage2r temporary") {
+						t.Fatalf("missing expected metadata error: %v", e)
+					}
+					x, _ := r.m.Snapshot(id)
+					if x.Registered || (pin && r.bus.locked.attempts.Load() != 0) {
+						t.Fatalf("fault did not revoke old identity: %+v", x)
+					}
+					if _, e = db.Exec("DROP TRIGGER stage2r_fault"); e != nil {
+						t.Fatal(e)
+					}
+				}
+				var err error
+				if scenario == "db_watch" {
+					err = r.m.HandleWatchEvent(ctx, swap[0])
+				} else {
+					err = r.m.SyncSnapshot(ctx, next)
+				}
+				if pin {
+					if err == nil || r.bus.locked.attempts.Load() != 1 {
+						t.Fatalf("expected one rejected PIN attempt: err=%v attempts=%d", err, r.bus.locked.attempts.Load())
+					}
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := r.m.DialSession(ctx, r.ext, "synthetic", "15550132"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				x, _ := r.m.Snapshot(id)
+				if x.ICCID != rmCardB || (!pin && x.Lease != LeaseCall) {
+					t.Fatalf("wrong baseline: %+v", x)
+				}
+				switch scenario {
+				case "split":
+					err = r.m.HandleWatchEvent(ctx, pair[1])
+				case "db_watch", "together":
+					err = r.m.SyncSnapshot(ctx, next)
+				default:
+					err = r.m.HandleWatchEvent(ctx, swap[0])
+				}
+				y, _ := r.m.Snapshot(id)
+				if pin {
+					if n := r.bus.locked.attempts.Load(); err != nil || x.OpGen != y.OpGen || n != 1 {
+						t.Fatalf("repeat verification: dataVERIFY=%d generationChanged=%v err=%v", n, x.OpGen != y.OpGen, err)
+					}
+				} else if err != nil || y.Lease != LeaseCall || x.OpGen != y.OpGen || !y.Registered {
+					t.Fatalf("call lost: lease=%s->%s generationChanged=%v err=%v", x.Lease, y.Lease, x.OpGen != y.OpGen, err)
+				}
+			})
+		}
+	}
+
+	t.Run("split_pair_after_removal_does_not_resurrect", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		r.resume()
+		id := r.m.Snapshots()[0].ReaderID
+		pair := pcsc.DiffReaderSnapshots(nil, []pcsc.RawReader{r.a})
+		r.bus.set(nil, nil)
+		if err := r.m.SyncSnapshot(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		r.set([]pcsc.RawReader{r.a}, rmCardA)
+		if err := r.m.HandleWatchEvent(ctx, pair[0]); err != nil {
+			t.Fatal(err)
+		}
+		emptyA := r.a
+		emptyA.CardPresent = false
+		r.set([]pcsc.RawReader{emptyA}, "")
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{emptyA}); err != nil {
+			t.Fatal(err)
+		}
+		// Stale companion card_inserted (Prev == nil) must not resurrect the card.
+		r.set([]pcsc.RawReader{r.a}, rmCardA)
+		if err := r.m.HandleWatchEvent(ctx, pair[1]); err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := r.m.Snapshot(id); s.State != StateEmpty || s.CardPresent {
+			t.Fatalf("stale companion resurrected removed card: %+v", s)
+		}
+		// A real subsequent card_inserted (with Prev != nil) must still register.
+		if err := r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardInserted, Reader: r.a, Prev: &emptyA}); err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := r.m.Snapshot(id); !s.Registered || s.ICCID != rmCardA {
+			t.Fatalf("subsequent real card_inserted ignored: %+v", s)
+		}
+	})
+
+	t.Run("split_pair_after_duplicate_reader_added_and_swap", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		r.resume()
+		id := r.m.Snapshots()[0].ReaderID
+		pair := pcsc.DiffReaderSnapshots(nil, []pcsc.RawReader{r.a})
+		// Duplicate reader_added on already-present slot A records pending pair.
+		if err := r.m.HandleWatchEvent(ctx, pair[0]); err != nil {
+			t.Fatal(err)
+		}
+		newCard := r.a
+		newCard.EventCounter += 2
+		r.set([]pcsc.RawReader{newCard}, rmCardB)
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{newCard}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.m.DialSession(ctx, r.ext, "synthetic", "15550132"); err != nil {
+			t.Fatal(err)
+		}
+		x, _ := r.m.Snapshot(id)
+		if err := r.m.HandleWatchEvent(ctx, pair[1]); err != nil {
+			t.Fatal(err)
+		}
+		y, _ := r.m.Snapshot(id)
+		if !y.Registered || y.OpGen != x.OpGen || y.Lease != LeaseCall {
+			t.Fatalf("stale companion after duplicate reader_added disturbed call: %+v -> %+v", x, y)
+		}
+	})
+}

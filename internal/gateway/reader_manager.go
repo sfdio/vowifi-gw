@@ -247,8 +247,9 @@ type ReaderManager struct {
 	teardownTimeout time.Duration
 	probeTimeout    time.Duration
 
-	obsMu           sync.Mutex // serializes observation persistence and slot transitions: obsMu -> mu -> stateMu -> rt.mu
-	obsEpoch        uint64     // protected by obsMu; strictly monotonic epoch for full scans and watch commits
+	obsMu           sync.Mutex      // serializes observation persistence and slot transitions: obsMu -> mu -> stateMu -> rt.mu
+	addedSample     *pcsc.RawReader // obsMu: pending second event of an ordered PC/SC pair
+	obsEpoch        uint64          // protected by obsMu; strictly monotonic epoch for full scans and watch commits
 	mu              sync.RWMutex
 	notifier        IncomingSessionNotifier
 	slots           map[string]*readerSlot // readerID -> slot
@@ -277,6 +278,7 @@ type readerSlot struct {
 	lastObs          *pcsc.RawReader
 	lastSample       *pcsc.RawReader // immutable raw sample without evidence backfill
 	syncSwap         *snapshotSwap
+	syncRemove       *snapshotSwap // prior/cur endpoints of an unacknowledged full-scan card removal
 	obsSeq           uint64
 	lastEpoch        uint64 // highest obsEpoch committed to this slot; protected by obsMu -> stateMu
 
@@ -1026,6 +1028,7 @@ func (m *ReaderManager) failedObservation(ctx context.Context, r pcsc.RawReader,
 		}
 		if !r.CardPresent || event == pcsc.WatchCardRemoved {
 			if oldPresent {
+				s.syncRemove = nil
 				reason = "card removed"
 				rt, cancel, cdr = s.invalidateAndDetachUnderLock(false, StateEmpty, reason)
 				s.lastObs = copyRawReader(r)
@@ -1035,11 +1038,18 @@ func (m *ReaderManager) failedObservation(ctx context.Context, r pcsc.RawReader,
 				action = actRemoved
 			}
 		} else if oldPresent && (swap || (event == pcsc.WatchCardInserted && !dedupInsert)) {
+			cur := copyRawReader(r)
 			s.syncSwap = nil
+			s.syncRemove = nil
+			// A failed full scan still accepted this change. A retry can
+			// complete before its matching watch event arrives.
+			if scanEpoch != 0 && swap {
+				s.syncSwap = &snapshotSwap{prev: s.lastSample, cur: cur, mergedPrev: s.lastObs}
+			}
 			reason = "card changed during reader persistence error"
 			rt, cancel, cdr = s.invalidateAndDetachUnderLock(false, StateCardIdentityUnknown, reason)
-			s.lastObs = copyRawReader(r)
-			s.lastSample = s.lastObs
+			s.lastObs = cur
+			s.lastSample = cur
 			s.obsSeq++
 			stampEpoch()
 			s.retryProbeGen = s.opGen
@@ -1047,6 +1057,7 @@ func (m *ReaderManager) failedObservation(ctx context.Context, r pcsc.RawReader,
 		} else if oldPresent && r.CardPresent {
 			// Even a failed metadata update can supply the first reliable
 			// serial, ATR or event counter for a later comparison.
+			s.syncRemove = nil
 			s.lastObs = keepObservation(s.lastObs, r)
 			s.lastSample = copyRawReader(r)
 			s.obsSeq++
@@ -1205,8 +1216,16 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 		swapped := !isNew && prevPresent && r.CardPresent && prevObs != nil && prevObs.CardPresent && rawSwapDetected(*prevObs, r)
 		if swapped {
 			s.syncSwap = &snapshotSwap{prev: prevSample, cur: s.lastSample, mergedPrev: prevObs}
+			s.syncRemove = nil
 		} else if !prevPresent || !r.CardPresent {
 			s.syncSwap = nil
+			if prevPresent && !r.CardPresent {
+				s.syncRemove = &snapshotSwap{prev: prevSample, cur: s.lastSample, mergedPrev: prevObs}
+			} else if r.CardPresent {
+				s.syncRemove = nil
+			}
+		} else {
+			s.syncRemove = nil
 		}
 		if !swapped && s.retryProbeGen != 0 && s.retryProbeGen == s.opGen && r.CardPresent && s.lease == LeaseNone {
 			retries[s.id] = s.opGen
@@ -1344,6 +1363,25 @@ func sameSwapEndpoint(a, b *pcsc.RawReader) bool {
 		bytes.Equal(a.ATR, b.ATR)
 }
 
+func sameRawSample(a, b *pcsc.RawReader) bool {
+	if a == nil || b == nil || a.CardPresent != b.CardPresent ||
+		a.IdentityAmbiguous || b.IdentityAmbiguous ||
+		a.SharedSlotSerial != b.SharedSlotSerial {
+		return false
+	}
+	ka, kb := normalizedSwapReaderKey(a), normalizedSwapReaderKey(b)
+	if ka == "" || ka != kb {
+		return false
+	}
+	return strings.TrimSpace(a.Name) == strings.TrimSpace(b.Name) &&
+		strings.TrimSpace(a.SerialNo) == strings.TrimSpace(b.SerialNo) &&
+		strings.TrimSpace(a.USBPath) == strings.TrimSpace(b.USBPath) &&
+		a.SlotNo == b.SlotNo &&
+		a.EventCounterUnsupported == b.EventCounterUnsupported &&
+		(a.EventCounterUnsupported || a.EventCounter == b.EventCounter) &&
+		bytes.Equal(a.ATR, b.ATR)
+}
+
 // Called under obsMu. Consume the match once and leave the current
 // generation, active call, and any already submitted PIN untouched.
 func (m *ReaderManager) consumeSnapshotSwap(prev *pcsc.RawReader, r pcsc.RawReader) *pcsc.RawReader {
@@ -1365,6 +1403,11 @@ func (m *ReaderManager) consumeSnapshotSwap(prev *pcsc.RawReader, r pcsc.RawRead
 	}
 	rawMatch := sameSwapEndpoint(edge.prev, prev) && sameSwapEndpoint(edge.cur, &r)
 	mergedMatch := sameSwapEndpoint(edge.mergedPrev, prev) && sameSwapEndpoint(s.lastObs, &r)
+	// A watch event can be the first opportunity to recover. Do not
+	// suppress the only probe when the retry has not started yet.
+	if s.retryProbeGen != 0 && s.retryProbeGen == s.opGen {
+		return nil
+	}
 	if rawMatch || mergedMatch {
 		if s.lastSample != nil {
 			return copyRawReader(*s.lastSample)
@@ -1374,10 +1417,38 @@ func (m *ReaderManager) consumeSnapshotSwap(prev *pcsc.RawReader, r pcsc.RawRead
 	return nil
 }
 
-// Called under obsMu. Exact-duplicate card_inserted notifications (such as
-// paired reader_added + card_inserted or delayed repeats) persist current
-// metadata without advancing obsSeq or lastEpoch.
-func (m *ReaderManager) duplicateCardInserted(r pcsc.RawReader) *pcsc.RawReader {
+// Called under obsMu. Consume an unacknowledged full-scan card removal once.
+func (m *ReaderManager) consumeSnapshotRemove(prev *pcsc.RawReader, r pcsc.RawReader) *pcsc.RawReader {
+	if r.IdentityAmbiguous || strings.TrimSpace(r.ReaderKey) == "" || r.CardPresent {
+		return nil
+	}
+	m.mu.RLock()
+	s := m.slots[m.slotByKey[r.ReaderKey]]
+	m.mu.RUnlock()
+	if s == nil {
+		return nil
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	edge := s.syncRemove
+	s.syncRemove = nil
+	if edge == nil || prev == nil || !prev.CardPresent ||
+		s.present || s.state != StateEmpty || s.runtime != nil || s.opCancel != nil {
+		return nil
+	}
+	rawMatch := sameRawSample(edge.prev, prev) && sameRawSample(edge.cur, &r)
+	mergedMatch := sameRawSample(edge.mergedPrev, prev) && sameRawSample(s.lastObs, &r)
+	if rawMatch || mergedMatch {
+		if s.lastSample != nil {
+			return copyRawReader(*s.lastSample)
+		}
+		return copyRawReader(r)
+	}
+	return nil
+}
+
+// Called under obsMu. A repeated present sample is not a new epoch.
+func (m *ReaderManager) duplicatePresentSample(r pcsc.RawReader) *pcsc.RawReader {
 	if r.IdentityAmbiguous || strings.TrimSpace(r.ReaderKey) == "" || !r.CardPresent {
 		return nil
 	}
@@ -1395,7 +1466,29 @@ func (m *ReaderManager) duplicateCardInserted(r pcsc.RawReader) *pcsc.RawReader 
 	if s.lastObs != nil && s.lastObs.CardPresent && rawSwapDetected(*s.lastObs, r) {
 		return nil
 	}
-	if sameSwapEndpoint(s.lastSample, &r) {
+	if sameSwapEndpoint(s.lastSample, &r) && s.lastSample.SharedSlotSerial == r.SharedSlotSerial {
+		return copyRawReader(*s.lastSample)
+	}
+	return nil
+}
+
+// Called under obsMu. A repeated empty reader_added sample is not a new epoch.
+func (m *ReaderManager) duplicateEmptyReaderAdded(r pcsc.RawReader) *pcsc.RawReader {
+	if r.IdentityAmbiguous || strings.TrimSpace(r.ReaderKey) == "" || r.CardPresent {
+		return nil
+	}
+	m.mu.RLock()
+	s := m.slots[m.slotByKey[r.ReaderKey]]
+	m.mu.RUnlock()
+	if s == nil {
+		return nil
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.present || s.state != StateEmpty || s.runtime != nil || s.opCancel != nil {
+		return nil
+	}
+	if sameRawSample(s.lastSample, &r) {
 		return copyRawReader(*s.lastSample)
 	}
 	return nil
@@ -1417,17 +1510,34 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 	switch ev.Type {
 	case pcsc.WatchSerialConflict:
 		m.obsMu.Lock()
+		m.addedSample = nil
 		err := m.store.MarkSerialConflict(r.SerialNo, r.SlotNo)
 		m.obsMu.Unlock()
 		return err
 	case pcsc.WatchReaderAdded, pcsc.WatchReaderEvidence:
 		m.obsMu.Lock()
+		m.addedSample = nil
+		latest := m.duplicatePresentSample(r)
+		if latest == nil && ev.Type == pcsc.WatchReaderAdded && !r.CardPresent {
+			latest = m.duplicateEmptyReaderAdded(r)
+		}
+		if latest != nil {
+			_, _, err := m.upsertSlotForRaw(*latest)
+			if err == nil && ev.Type == pcsc.WatchReaderAdded && r.CardPresent {
+				m.addedSample = copyRawReader(r)
+			}
+			m.obsMu.Unlock()
+			return err
+		}
 		preID, preGen, preObsSeq := m.peekSlotForObservation(r)
 		s, isNew, err := m.upsertSlotForRaw(r)
 		if err != nil {
 			m.obsMu.Unlock()
 			m.failedObservation(ctx, r, ev.Type, err, preID, preGen, preObsSeq, 0)
 			return err
+		}
+		if ev.Type == pcsc.WatchReaderAdded && r.CardPresent {
+			m.addedSample = copyRawReader(r)
 		}
 		s.stateMu.Lock()
 		prevObs := s.lastObs
@@ -1440,6 +1550,9 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		s.present = r.CardPresent
 		teardown := s.state == StateTeardownPending
 		swapped := !isNew && r.CardPresent && prevObs != nil && prevObs.CardPresent && rawSwapDetected(*prevObs, r)
+		if r.CardPresent || swapped || lostCard {
+			s.syncRemove = nil
+		}
 		shouldProbe := r.CardPresent && (isNew || prevObs == nil || !prevObs.CardPresent || swapped)
 		if teardown && shouldProbe && !swapped {
 			s.deferredProbe = true
@@ -1477,6 +1590,9 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		}
 		return nil
 	case pcsc.WatchReaderRemoved:
+		m.obsMu.Lock()
+		m.addedSample = nil
+		m.obsMu.Unlock()
 		m.mu.RLock()
 		id := m.slotByKey[r.ReaderKey]
 		s := m.slots[id]
@@ -1486,11 +1602,21 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		}
 		return nil
 	case pcsc.WatchCardInserted:
+		// Service.Watch delivers a single ordered event stream. A full
+		// scan can commit a different card between reader_added and its
+		// companion card_inserted. Never treat the companion as a new edge.
 		m.obsMu.Lock()
-		if latest := m.duplicateCardInserted(r); latest != nil {
+		paired := ev.Prev == nil &&
+			sameSwapEndpoint(m.addedSample, &r) && m.addedSample.SharedSlotSerial == r.SharedSlotSerial
+		m.addedSample = nil
+		if latest := m.duplicatePresentSample(r); latest != nil {
 			_, _, err := m.upsertSlotForRaw(*latest)
 			m.obsMu.Unlock()
 			return err
+		}
+		if paired {
+			m.obsMu.Unlock()
+			return nil
 		}
 		preID, preGen, preObsSeq := m.peekSlotForObservation(r)
 		s, isNew, err := m.upsertSlotForRaw(r)
@@ -1502,6 +1628,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		s.stateMu.Lock()
 		prevObs := s.lastObs
 		prevState := s.state
+		s.syncRemove = nil
 		s.lastObs = keepObservation(prevObs, r)
 		s.lastSample = copyRawReader(r)
 		s.obsSeq++
@@ -1538,6 +1665,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		return m.probeSlotChecked(ctx, s.id, gen, true)
 	case pcsc.WatchCardSwapped:
 		m.obsMu.Lock()
+		m.addedSample = nil
 		if latest := m.consumeSnapshotSwap(ev.Prev, r); latest != nil {
 			// Acknowledging an earlier swap is not a new observation.
 			// Persist current metadata, but preserve lastObs, obsSeq and
@@ -1554,6 +1682,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 			return err
 		}
 		s.stateMu.Lock()
+		s.syncRemove = nil
 		s.lastObs = copyRawReader(r)
 		s.lastSample = s.lastObs
 		s.obsSeq++
@@ -1574,6 +1703,12 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		return nil
 	case pcsc.WatchCardRemoved:
 		m.obsMu.Lock()
+		m.addedSample = nil
+		if latest := m.consumeSnapshotRemove(ev.Prev, r); latest != nil {
+			_, _, err := m.upsertSlotForRaw(*latest)
+			m.obsMu.Unlock()
+			return err
+		}
 		preID, preGen, preObsSeq := m.peekSlotForObservation(r)
 		s, _, err := m.upsertSlotForRaw(r)
 		if err != nil {
@@ -1582,6 +1717,7 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 			return err
 		}
 		s.stateMu.Lock()
+		s.syncRemove = nil
 		s.lastObs = copyRawReader(r)
 		s.lastSample = s.lastObs
 		s.obsSeq++
@@ -1593,6 +1729,9 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		m.finishCardRemoved(ctx, s, rt, cancel, cdr)
 		return nil
 	default:
+		m.obsMu.Lock()
+		m.addedSample = nil
+		m.obsMu.Unlock()
 		return nil
 	}
 }
@@ -1608,6 +1747,11 @@ func (m *ReaderManager) removeIfUnchanged(ctx context.Context, s *readerSlot, ke
 	// A watch removal is key-specific. A full scan instead owns an
 	// initial slot pointer, whose key can change in an older scan.
 	if (entry == nil && s.reader.ReaderKey != key) || (entry != nil && s.lastEpoch >= entry.scanEpoch) {
+		s.stateMu.Unlock()
+		m.obsMu.Unlock()
+		return
+	}
+	if entry == nil && s.state == StateDisconnected && !s.present && s.runtime == nil && s.opCancel == nil && s.hwDone == nil {
 		s.stateMu.Unlock()
 		m.obsMu.Unlock()
 		return
@@ -1674,6 +1818,7 @@ func (s *readerSlot) invalidateAndDetachUnderLock(keepCardIdentity bool, nextSta
 		}
 		if nextState == StateDisconnected || nextState == StateEmpty {
 			if nextState == StateDisconnected {
+				s.syncRemove = nil
 				s.lastObs = nil
 				s.lastSample = nil
 				s.obsSeq++
@@ -1947,6 +2092,7 @@ func (m *ReaderManager) probeSlotChecked(ctx context.Context, readerID string, e
 		if s.opGen == opGen {
 			s.present = false
 			s.syncSwap = nil
+			s.syncRemove = nil
 			s.state = StateEmpty
 			s.updatedAt = m.now()
 		}
