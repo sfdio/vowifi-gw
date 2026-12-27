@@ -1098,6 +1098,16 @@ func (s *V2Store) MarkSerialConflict(serial string, slot int) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := markSerialConflictTx(tx, sn, slot, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// A serial-only quarantine row must survive replacement of either USB reader.
+// Do not provision a SIP extension on this marker.
+func markSerialConflictTx(tx *sql.Tx, sn string, slot int, now int64) error {
+	var err error
 	if _, err = tx.Exec(`UPDATE readers SET identity_ambiguous=1, updated_at=?
 		WHERE usb_path='' AND serial_no=? COLLATE NOCASE AND slot_no=? AND identity_ambiguous=0`, now, sn, slot); err != nil {
 		return err
@@ -1108,7 +1118,7 @@ func (s *V2Store) MarkSerialConflict(serial string, slot int) error {
 		"rdr-"+uuid.NewString()[:8], fmt.Sprintf("serial:%s#%d", sn, slot), sn, slot, generateValidIMEI(), now, now, sn, slot); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // UpsertReaderObservation keeps the old serial ID and extension offline
@@ -1143,19 +1153,16 @@ func (s *V2Store) UpsertReaderObservation(r Reader, shared bool) (Reader, error)
 	defer func() { _ = tx.Rollback() }()
 
 	if r.SerialNo != "" {
-		// Preserve evidence on an existing weak row. Also quarantine ambiguous
-		// legacy matches when opening databases that predate this check.
-		if shared {
-			if _, err := tx.Exec(`UPDATE readers SET identity_ambiguous=1,updated_at=?
-				WHERE usb_path='' AND serial_no=? COLLATE NOCASE AND slot_no=? AND identity_ambiguous=0`,
-				now.UnixMilli(), r.SerialNo, r.SlotNo); err != nil {
-				return Reader{}, err
-			}
-		} else {
+		if !shared {
 			if err := tx.QueryRow(`SELECT
 				COALESCE(MAX(CASE WHEN usb_path='' THEN identity_ambiguous ELSE 0 END),0)=1
 				OR COUNT(DISTINCT NULLIF(lower(usb_path),''))>1
 				FROM readers WHERE serial_no=? COLLATE NOCASE AND slot_no=?`, r.SerialNo, r.SlotNo).Scan(&shared); err != nil {
+				return Reader{}, err
+			}
+		}
+		if shared {
+			if err := markSerialConflictTx(tx, r.SerialNo, r.SlotNo, now.UnixMilli()); err != nil {
 				return Reader{}, err
 			}
 		}

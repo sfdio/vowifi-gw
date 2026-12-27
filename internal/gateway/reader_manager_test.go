@@ -4093,3 +4093,474 @@ func TestStage2JPreCanceledOutboundCommandsDoNotDispatch(t *testing.T) {
 		})
 	}
 }
+
+func stage2kCard(t *testing.T, v *store.V2Store, id string) {
+	t.Helper()
+	_, err := v.UpsertSimCard(store.SimCard{ICCID: id, MCC: "310", ProxyMode: "direct", AutoStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stage2kReader(port string) pcsc.RawReader {
+	return pcsc.RawReader{Name: "Twin 00 00", SerialNo: "TWINS", CardPresent: true, USBPath: port, EventCounter: 1, ATR: []byte{0x3b, 0}}
+}
+
+func TestStage2KPortReusePreservesSerialConflictIsolation(t *testing.T) {
+	cases := []struct {
+		name     string
+		watch    bool
+		reopen   bool
+		reuse    bool
+		lastPort string
+	}{
+		{name: "port_reuse_sync", watch: false, reopen: false, reuse: true, lastPort: ""},
+		{name: "port_reuse_watch", watch: true, reopen: false, reuse: true, lastPort: ""},
+		{name: "port_reuse_reopen", watch: false, reopen: true, reuse: true, lastPort: ""},
+		{name: "port_reuse_new_usb", watch: true, reopen: true, reuse: true, lastPort: "1-18"},
+		{name: "control_two_paths", watch: false, reopen: true, reuse: false, lastPort: ""},
+		{name: "control_other_usb", watch: true, reopen: true, reuse: false, lastPort: "1-18"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "obs.db")
+			b := &rmBackend{}
+			var mgr *ReaderManager
+			var db *store.V2Store
+			var dials atomic.Int32
+			var onB atomic.Bool
+			open := func() {
+				var err error
+				db, err = store.OpenV2(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mgr = NewReaderManager(db, pcsc.NewWithBackend(b), ReaderManagerOptions{
+					Proxies: &rmFakeProxy{},
+					EngineFactory: func(host mobilecore.Host) VoWiFiEngine {
+						var which string
+						return &rmFakeEngine{
+							host: host,
+							startHook: func(raw string) error {
+								var cfg struct {
+									ICCID string `json:"iccid"`
+								}
+								err := json.Unmarshal([]byte(raw), &cfg)
+								which = cfg.ICCID
+								return err
+							},
+							cmdHook: func(raw string) (string, error) {
+								var msg struct {
+									Action string `json:"action"`
+								}
+								if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+									return "", err
+								}
+								if msg.Action == "dial" {
+									dials.Add(1)
+									onB.Store(which == rmCardB)
+								}
+								return `{"ok":true}`, nil
+							},
+						}
+					},
+				})
+			}
+			closeDB := func() {
+				if err := mgr.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			open()
+			defer closeDB()
+			stage2kCard(t, db, rmCardA)
+			stage2kCard(t, db, rmCardB)
+			a := stage2kReader("1-9")
+			other := stage2kReader("1-12")
+			other.Name = "Twin 01 00"
+			other.Index = 1
+			var prev []pcsc.RawReader
+			apply := func(rows ...pcsc.RawReader) {
+				b.set(rows, map[string]*rmSimCard{a.Name: {iccidHex: rmCardA}, other.Name: {iccidHex: rmCardB}})
+				if tc.watch {
+					for _, ev := range pcsc.DiffReaderSnapshots(prev, rows) {
+						if err := mgr.HandleWatchEvent(ctx, ev); err != nil && !errors.Is(err, pcsc.ErrAmbiguousReader) {
+							t.Fatal(err)
+						}
+					}
+				} else if err := mgr.SyncSnapshot(ctx, rows); err != nil && !errors.Is(err, pcsc.ErrAmbiguousReader) {
+					t.Fatal(err)
+				}
+				prev = rows
+			}
+			apply(a, other)
+			n := 0
+			for _, s := range mgr.Snapshots() {
+				if s.Registered {
+					n++
+				}
+			}
+			if n != 2 {
+				t.Fatalf("two isolated USB readers must work, online=%d", n)
+			}
+			apply()
+			if tc.reuse {
+				c := other
+				c.Name = "Unrelated 00 00"
+				c.SerialNo = "ONLY-C"
+				c.CardPresent = false
+				c.Index = 0
+				apply(c)
+				x, err := db.GetReaderByKey("usb:1-12#0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if x.SerialNo != c.SerialNo {
+					t.Fatalf("port not reused: %+v", x)
+				}
+				apply()
+			}
+			if tc.reopen {
+				closeDB()
+				prev = nil
+				open()
+			}
+			a.USBPath = ""
+			apply(a)
+			var extID string
+			for _, s := range mgr.Snapshots() {
+				if s.Registered && s.ICCID == rmCardA {
+					ext, err := db.GetReaderDefaultSIPExtension(s.ReaderID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					extID = ext.ID
+				}
+			}
+			apply()
+			other.Index = 0
+			other.USBPath = tc.lastPort
+			apply(other)
+			accepted := false
+			if extID != "" {
+				_, err := mgr.DialSession(ctx, extID, "synthetic", "15550123")
+				accepted = err == nil
+			}
+			onlineB := false
+			for _, s := range mgr.Snapshots() {
+				if s.Registered && s.ICCID == rmCardB {
+					onlineB = true
+				}
+			}
+			if extID != "" || dials.Load() != 0 || accepted || onB.Load() {
+				t.Fatalf("known shared serial regained usable weak extension: extID=%q dials=%d accepted=%t onB=%t", extID, dials.Load(), accepted, onB.Load())
+			}
+			if (tc.lastPort != "") != onlineB {
+				t.Fatalf("unexpected onlineB=%t for lastPort=%q", onlineB, tc.lastPort)
+			}
+		})
+	}
+}
+
+func TestStage2KPreCanceledStartIntentDoesNotPersist(t *testing.T) {
+	cases := []struct {
+		name     string
+		policy   bool
+		canceled bool
+	}{
+		{name: "canceled_manual", policy: false, canceled: true},
+		{name: "canceled_policy", policy: true, canceled: true},
+		{name: "control_manual_start", policy: false, canceled: false},
+		{name: "control_policy", policy: true, canceled: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bg := context.Background()
+			db, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{})
+			row, err := db.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "direct", AutoStart: false})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := stage2kReader("1-9")
+			rr := []pcsc.RawReader{a}
+			b.set(rr, map[string]*rmSimCard{a.Name: {iccidHex: rmCardA}})
+			if err := m.SyncSnapshot(bg, rr); err != nil {
+				t.Fatal(err)
+			}
+			s := m.Snapshots()[0]
+			if s.State != StateStandby || s.Registered {
+				t.Fatalf("fixture must be in standby: %+v", s)
+			}
+			ctx, cancel := context.WithCancel(bg)
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			if tc.policy {
+				yes := true
+				_, err = m.UpdateCardPolicy(ctx, rmCardA, row.PolicyVersion, store.SimCardPolicyPatch{AutoStart: &yes})
+			} else {
+				err = m.ManualStart(ctx, s.ReaderID, ReaderTargetGuard{ExpectedICCID: rmCardA})
+			}
+			after, gErr := db.GetSimCard(rmCardA)
+			if gErr != nil {
+				t.Fatal(gErr)
+			}
+			if sErr := m.SyncSnapshot(bg, nil); sErr != nil {
+				t.Fatal(sErr)
+			}
+			if sErr := m.SyncSnapshot(bg, rr); sErr != nil {
+				t.Fatal(sErr)
+			}
+			reg := m.Snapshots()[0].Registered
+			if tc.canceled {
+				if !errors.Is(err, context.Canceled) || after.AutoStart || reg || after.PolicyVersion != row.PolicyVersion {
+					t.Fatalf("canceled intent survived replug: err=%v ver=%d->%d auto=%t reg=%t", err, row.PolicyVersion, after.PolicyVersion, after.AutoStart, reg)
+				}
+			} else if err != nil || !after.AutoStart || !reg {
+				t.Fatalf("valid enable did not survive replug: err=%v auto=%t reg=%t", err, after.AutoStart, reg)
+			}
+		})
+	}
+}
+
+type stage2kBus struct {
+	*rmBackend
+	once atomic.Bool
+	stop context.CancelFunc
+	noAD bool
+}
+
+func (b *stage2kBus) Open(ctx context.Context, name string) (pcsc.Card, error) {
+	if b.stop != nil && b.once.CompareAndSwap(false, true) {
+		b.stop()
+		return nil, context.Canceled
+	}
+	c, err := b.rmBackend.Open(ctx, name)
+	if err == nil && b.noAD {
+		return stage2kAD{c.(*rmSimCard)}, nil
+	}
+	return c, err
+}
+
+type stage2kAD struct{ *rmSimCard }
+
+func (c stage2kAD) Transmit(cmd []byte) ([]byte, error) {
+	if cmd[1] == 0xb0 && c.selEF == 0x6fad {
+		return []byte{0x6a, 0x82}, nil
+	}
+	return c.rmSimCard.Transmit(cmd)
+}
+
+func stage2kManager(t *testing.T, b *stage2kBus, p *rmFakeProxy, f func(mobilecore.Host) VoWiFiEngine) (*store.V2Store, *ReaderManager) {
+	t.Helper()
+	db, err := store.OpenV2(filepath.Join(t.TempDir(), "cards.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewReaderManager(db, pcsc.NewWithBackend(b), ReaderManagerOptions{Proxies: p, EngineFactory: f})
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	return db, m
+}
+
+func TestStage2KFirstBatchOrEventCancelRecoversAllSlotsOnce(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{name: "batch_interrupted", mode: "batch"},
+		{name: "first_sync_interrupted", mode: "sync"},
+		{name: "first_watch_interrupted", mode: "watch"},
+		{name: "control_batch", mode: "normal"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bg := context.Background()
+			ctx, cancel := context.WithCancel(bg)
+			defer cancel()
+			b := &stage2kBus{rmBackend: &rmBackend{}}
+			if tc.mode == "batch" {
+				b.stop = cancel
+			} else if tc.mode != "normal" {
+				cancel()
+			}
+			var starts atomic.Int32
+			db, m := stage2kManager(t, b, &rmFakeProxy{}, func(h mobilecore.Host) VoWiFiEngine {
+				return &rmFakeEngine{host: h, startHook: func(string) error { starts.Add(1); return nil }}
+			})
+			stage2kCard(t, db, rmCardA)
+			stage2kCard(t, db, rmCardB)
+			a, c := stage2kReader("1-9"), stage2kReader("1-12")
+			c.Name = "Other 01 00"
+			c.SerialNo = "OTHER"
+			c.Index = 1
+			rr := []pcsc.RawReader{a, c}
+			b.set(rr, map[string]*rmSimCard{a.Name: {iccidHex: rmCardA}, c.Name: {iccidHex: rmCardB}})
+			if tc.mode == "watch" {
+				for _, ev := range pcsc.DiffReaderSnapshots(nil, rr) {
+					_ = m.HandleWatchEvent(ctx, ev)
+				}
+			} else {
+				_ = m.SyncSnapshot(ctx, rr)
+			}
+			if tc.mode != "normal" && starts.Load() != 0 {
+				t.Fatalf("canceled batch started engine: starts=%d", starts.Load())
+			}
+			for range 3 {
+				if err := m.SyncSnapshot(bg, rr); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n := 0
+			for _, s := range m.Snapshots() {
+				if s.Registered {
+					n++
+				}
+			}
+			if n != 2 || starts.Load() != 2 {
+				t.Fatalf("fresh identical snapshots did not recover each slot once: online=%d starts=%d", n, starts.Load())
+			}
+		})
+	}
+}
+
+func TestStage2KCanceledRestartRecoversAfterOldEngineStop(t *testing.T) {
+	cases := []struct {
+		name  string
+		mode  string
+		abort bool
+	}{
+		{name: "restart_manual", mode: "manual", abort: true},
+		{name: "restart_proxy", mode: "proxy", abort: true},
+		{name: "restart_policy", mode: "policy", abort: true},
+		{name: "control_restart_manual", mode: "manual", abort: false},
+		{name: "control_restart_proxy", mode: "proxy", abort: false},
+		{name: "control_restart_policy", mode: "policy", abort: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bg := context.Background()
+			ctx, cancel := context.WithCancel(bg)
+			defer cancel()
+			var starts, stops atomic.Int32
+			var changed, hit atomic.Bool
+			px := &rmFakeProxy{resolve: func(store.SimCard) (string, string, string, string, error) {
+				if changed.Load() {
+					if stops.Load() > 0 && hit.CompareAndSwap(false, true) && tc.abort {
+						cancel()
+					}
+					return "127.0.0.1:20002", "two", "auto", "", nil
+				}
+				return "127.0.0.1:20001", "one", "auto", "", nil
+			}}
+			db, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				Proxies: px,
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{
+						host:      h,
+						startHook: func(string) error { starts.Add(1); return nil },
+						stopHook:  func() error { stops.Add(1); return nil },
+					}
+				},
+			})
+			row, err := db.UpsertSimCard(store.SimCard{ICCID: rmCardA, MCC: "310", ProxyMode: "auto", AutoStart: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := stage2kReader("1-9")
+			rr := []pcsc.RawReader{a}
+			b.set(rr, map[string]*rmSimCard{a.Name: {iccidHex: rmCardA}})
+			if err := m.SyncSnapshot(bg, rr); err != nil {
+				t.Fatal(err)
+			}
+			s := m.Snapshots()[0]
+			if !s.Registered || starts.Load() != 1 {
+				t.Fatalf("initial registration failed: snap=%+v starts=%d", s, starts.Load())
+			}
+			changed.Store(true)
+			switch tc.mode {
+			case "manual":
+				err = m.ManualStart(ctx, s.ReaderID, ReaderTargetGuard{ExpectedICCID: rmCardA})
+			case "proxy":
+				m.OnProxyConfigChanged(ctx)
+				err = ctx.Err()
+			case "policy":
+				v := "ims"
+				_, err = m.UpdateCardPolicy(ctx, rmCardA, row.PolicyVersion, store.SimCardPolicyPatch{APNOverride: &v})
+			}
+			if !hit.Load() || stops.Load() != 1 || tc.abort != (ctx.Err() != nil) {
+				t.Fatalf("missing stop-to-resolver transition: hit=%t stops=%d err=%v", hit.Load(), stops.Load(), err)
+			}
+			for range 3 {
+				if err := m.SyncSnapshot(bg, rr); err != nil {
+					t.Fatal(err)
+				}
+			}
+			end := m.Snapshots()[0]
+			if !end.Registered || starts.Load() != 2 || stops.Load() != 1 {
+				t.Fatalf("no recovery after canceled restart: snap=%+v starts=%d stops=%d", end, starts.Load(), stops.Load())
+			}
+		})
+	}
+}
+
+func TestStage2KLiveIMSIConflictingWithCachedPLMNBlocksStart(t *testing.T) {
+	cases := []struct {
+		name    string
+		actual  string
+		noAD    bool
+		allowed bool
+	}{
+		{name: "mcc_changed", actual: "234150123456789", noAD: true, allowed: false},
+		{name: "mnc_changed", actual: "310410123456789", noAD: true, allowed: false},
+		{name: "control_readable_ad", actual: "234150123456789", noAD: false, allowed: false},
+		{name: "control_same_imsi", actual: "310280123456789", noAD: true, allowed: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			b := &stage2kBus{rmBackend: &rmBackend{}, noAD: tc.noAD}
+			a := stage2kReader("1-9")
+			rr := []pcsc.RawReader{a}
+			b.set(rr, map[string]*rmSimCard{a.Name: {iccidHex: rmCardA, imsi: tc.actual, mnc: "15"}})
+			var starts atomic.Int32
+			var cfg struct{ IMSI, MCC, MNC, Proxy string }
+			px := &rmFakeProxy{resolve: func(c store.SimCard) (string, string, string, string, error) {
+				if c.MCC == "310" {
+					return "127.0.0.1:21001", "US", "auto", "", nil
+				}
+				return "", "", "auto", "no mapping", errors.New("no mapping")
+			}}
+			db, m := stage2kManager(t, b, px, func(h mobilecore.Host) VoWiFiEngine {
+				return &rmFakeEngine{host: h, startHook: func(raw string) error { starts.Add(1); return json.Unmarshal([]byte(raw), &cfg) }}
+			})
+			if _, err := db.UpsertSimCard(store.SimCard{ICCID: rmCardA, IMSI: "310280123456789", MCC: "310", MNC: "280", ProxyMode: "auto", AutoStart: true}); err != nil {
+				t.Fatal(err)
+			}
+			_ = m.SyncSnapshot(ctx, rr)
+			s := m.Snapshots()[0]
+			row, err := db.GetSimCard(rmCardA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.allowed {
+				if !s.Registered || starts.Load() != 1 || cfg.IMSI != tc.actual {
+					t.Fatalf("consistent cached identity should work: snap=%+v starts=%d cfg=%+v", s, starts.Load(), cfg)
+				}
+			} else if s.Registered || starts.Load() != 0 || (row.IMSI == tc.actual && row.MCC+row.MNC == "310280") {
+				t.Fatalf("inconsistent identity reached engine or DB: snap=%+v starts=%d row=%+v", s, starts.Load(), row)
+			}
+		})
+	}
+}

@@ -1044,6 +1044,9 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 			firstErr = err
 		}
 	}
+	if firstErr == nil && ctx != nil {
+		return ctx.Err()
+	}
 	return firstErr
 }
 
@@ -1381,6 +1384,28 @@ func (m *ReaderManager) ProbeSlot(ctx context.Context, readerID string) error {
 	return m.probeSlot(ctx, readerID, 0)
 }
 
+// Do not retry PIN submission or a superseded operation. A fresh
+// authoritative snapshot may recover an interrupted read-only probe.
+func (m *ReaderManager) recoverCanceledProbe(s *readerSlot, opCtx context.Context, opGen uint64) {
+	if opCtx.Err() == nil {
+		return
+	}
+	s.stateMu.Lock()
+	abandoned := s.opGen == opGen && s.state == StateProbing && s.present && s.runtime == nil && s.hwDone == nil
+	if abandoned {
+		s.state = StateCardIdentityUnknown
+		s.lastError = opCtx.Err().Error()
+		s.updatedAt = m.now()
+		if s.verifySentGen != opGen {
+			s.retryProbeGen = opGen
+		}
+	}
+	s.stateMu.Unlock()
+	if abandoned {
+		m.publishSnapshot(s)
+	}
+}
+
 func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expectedOpGen uint64) error {
 	if m.isClosed() {
 		return context.Canceled
@@ -1394,7 +1419,22 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 	}
 	s.stateMu.Lock()
 	if err := ctx.Err(); err != nil {
+		// The observation may already have consumed the insertion edge before
+		// the first operation could start. Never disturb an active operation.
+		orphan := expectedOpGen == 0 && s.present && s.runtime == nil && s.hwDone == nil &&
+			s.opCancel == nil && s.lease == LeaseNone &&
+			(s.state == StateProbing || s.state == StateEmpty || s.state == StateDisconnected)
+		if orphan {
+			s.opGen++
+			s.retryProbeGen = s.opGen
+			s.state = StateCardIdentityUnknown
+			s.lastError = err.Error()
+			s.updatedAt = m.now()
+		}
 		s.stateMu.Unlock()
+		if orphan {
+			m.publishSnapshot(s)
+		}
 		return err
 	}
 	if expectedOpGen != 0 && (s.opGen != expectedOpGen || !s.present) {
@@ -1442,27 +1482,7 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 	}
 	s.stateMu.Unlock()
 
-	// Do not retry PIN submission or a superseded operation. A fresh
-	// authoritative snapshot may recover an interrupted read-only probe.
-	defer func() {
-		if opCtx.Err() == nil {
-			return
-		}
-		s.stateMu.Lock()
-		abandoned := s.opGen == opGen && s.state == StateProbing && s.present && s.runtime == nil && s.hwDone == nil
-		if abandoned {
-			s.state = StateCardIdentityUnknown
-			s.lastError = opCtx.Err().Error()
-			s.updatedAt = m.now()
-			if s.verifySentGen != opGen {
-				s.retryProbeGen = opGen
-			}
-		}
-		s.stateMu.Unlock()
-		if abandoned {
-			m.publishSnapshot(s)
-		}
-	}()
+	defer m.recoverCanceledProbe(s, opCtx, opGen)
 	if oldCancel != nil {
 		oldCancel()
 	}
@@ -1795,6 +1815,14 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 	}
 	if probeErr == nil && strings.TrimSpace(probed.IMSI) == "" {
 		probeErr = errors.New("gateway: missing live USIM identity")
+	}
+	// EF.AD may be unavailable. Never carry forward a cached network
+	// code contradicted by the current IMSI, even for the same ICCID.
+	if probeErr == nil && (probed.MCC == "" || probed.MNC == "") {
+		cachedPLMN := strings.TrimSpace(card.MCC) + strings.TrimSpace(card.MNC)
+		if cachedPLMN != "" && !strings.HasPrefix(probed.IMSI, cachedPLMN) {
+			probeErr = errors.New("gateway: live IMSI conflicts with cached network code and EF.AD is unavailable")
+		}
 	}
 	if probeErr == nil && probed.PINEnabled != nil && *probed.PINEnabled {
 		probeErr = errors.New("gateway: SIM still requires PIN verification")
@@ -2179,6 +2207,9 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s, err := m.getSlot(readerID)
 	if err != nil {
 		return err
@@ -2242,6 +2273,9 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 		}
 		expectedVer = cur.PolicyVersion
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	newVer, err := m.store.SetCardAutoStartChecked(iccid, true, expectedVer)
 	if err != nil {
 		return err
@@ -2294,6 +2328,8 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 	opCtx, opCancel := context.WithCancel(ctx)
 	s.opCancel = opCancel
 	s.retryProbeGen = 0
+	s.state = StateProbing
+	defer m.recoverCanceledProbe(s, opCtx, opGen)
 	rt := s.runtime
 	s.runtime = nil
 	var cdr *store.V2CallRecord
@@ -2442,6 +2478,12 @@ func (m *ReaderManager) reconcileSlotAfterReconfig(s *readerSlot, opGen uint64) 
 // in a call and connection parameters change, pending_reconnect is marked and
 // applied automatically once the call ends.
 func (m *ReaderManager) UpdateCardPolicy(ctx context.Context, iccid string, expectedPolicyVersion int64, patch store.SimCardPolicyPatch) (store.SimCard, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return store.SimCard{}, err
+	}
 	updated, err := m.store.UpdateSimCardPolicy(iccid, expectedPolicyVersion, patch)
 	if err != nil {
 		return updated, err
@@ -2601,6 +2643,8 @@ func (m *ReaderManager) restartIfCurrent(ctx context.Context, s *readerSlot, car
 	opCtx, opCancel := context.WithCancel(ctx)
 	s.opCancel = opCancel
 	s.retryProbeGen = 0
+	s.state = StateProbing
+	defer m.recoverCanceledProbe(s, opCtx, opGen)
 	rt := s.runtime
 	s.runtime = nil
 	s.pendingReconnect = false
