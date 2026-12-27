@@ -260,6 +260,7 @@ type ReaderManager struct {
 	closeCh         chan struct{}
 	closeOnce       sync.Once
 	bgWG            sync.WaitGroup
+	failedObsHook   func(r pcsc.RawReader, ev pcsc.WatchEventType)
 }
 
 type readerSlot struct {
@@ -278,7 +279,7 @@ type readerSlot struct {
 	deferredProbe         bool
 	retryProbeGen         uint64 // consume only from a later full snapshot
 	verifySentGen         uint64
-	deferredReleaseICCIDs []string
+	releaseOnIdle         bool // confirmed absence during a hardware operation
 	manualHoldICCID       string
 	lease                 SlotLeaseKind
 	leaseOpGen            uint64
@@ -499,7 +500,7 @@ func (s *readerSlot) acquireHWBarrier(ctx context.Context, timeout time.Duration
 					var shouldReprobe bool
 					var probeOpGen uint64
 					var wasPending bool
-					var releaseICCIDs []string
+					var releaseRemoved bool
 					s.stateMu.Lock()
 					if s.hwDone == ch {
 						s.hwDone = nil
@@ -513,14 +514,8 @@ func (s *readerSlot) acquireHWBarrier(ctx context.Context, timeout time.Duration
 						}
 						s.updatedAt = s.mgr.now()
 					}
-					if len(s.deferredReleaseICCIDs) > 0 {
-						for _, id := range s.deferredReleaseICCIDs {
-							if id != "" && !strings.EqualFold(id, strings.TrimSpace(s.verifiedICCID)) {
-								releaseICCIDs = append(releaseICCIDs, id)
-							}
-						}
-						s.deferredReleaseICCIDs = nil
-					}
+					releaseRemoved = s.releaseOnIdle
+					s.releaseOnIdle = false
 					if s.deferredProbe && s.present && s.lease == LeaseNone {
 						s.deferredProbe = false
 						shouldReprobe = true
@@ -528,15 +523,11 @@ func (s *readerSlot) acquireHWBarrier(ctx context.Context, timeout time.Duration
 					}
 					s.stateMu.Unlock()
 					close(ch)
-					if len(releaseICCIDs) > 0 || wasPending || shouldReprobe {
+					if releaseRemoved || wasPending || shouldReprobe {
 						s.mgr.spawnBG(func() {
-							var released []string
-							for _, id := range releaseICCIDs {
-								if s.mgr.releaseCardOwnershipIfOwned(s.id, id) {
-									released = append(released, id)
-								}
+							if releaseRemoved {
+								s.mgr.releaseRemovedSlot(s)
 							}
-							s.mgr.notifyConflictedCardWaiters(released)
 							if wasPending {
 								s.mgr.publishSnapshot(s)
 							}
@@ -765,70 +756,46 @@ func (m *ReaderManager) claimCardOwnership(readerID, iccid string) bool {
 	return true
 }
 
-func (m *ReaderManager) releaseCardOwnership(readerID, iccid string) {
-	_ = m.releaseCardOwnershipIfOwned(readerID, iccid)
-}
-
-func (m *ReaderManager) releaseCardOwnershipIfOwned(readerID, iccid string) bool {
-	iccid = strings.TrimSpace(iccid)
-	if iccid == "" {
-		return false
-	}
+// Removal is conclusive even when a rescan already cleared verifiedICCID.
+// Keep ownership until the current hardware user is gone. A reinserted
+// slot reconciles against the fresh ICCID instead of a stale cleanup.
+func (m *ReaderManager) releaseRemovedSlot(s *readerSlot) {
+	var released []string
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.activeCardOwner[iccid] == readerID {
-		delete(m.activeCardOwner, iccid)
-		return true
-	}
-	return false
-}
-
-func (m *ReaderManager) deferOrReleaseCardOwnership(s *readerSlot, iccid string) {
-	m.deferOwnershipAndProbeOnPending(s, 0, iccid, false)
-}
-
-func (m *ReaderManager) deferOwnershipAndProbeOnPending(s *readerSlot, opGen uint64, iccid string, wantProbe bool) {
-	iccid = strings.TrimSpace(iccid)
-	var reprobeNow bool
-	var probeOpGen uint64
 	s.stateMu.Lock()
-	if s.hwDone != nil {
-		if iccid != "" {
-			exists := false
-			for _, cur := range s.deferredReleaseICCIDs {
-				if strings.EqualFold(cur, iccid) {
-					exists = true
-					break
+	if !m.closed && !s.present {
+		if s.hwDone != nil {
+			s.releaseOnIdle = true
+		} else {
+			for id, owner := range m.activeCardOwner {
+				if owner == s.id {
+					delete(m.activeCardOwner, id)
+					released = append(released, id)
 				}
 			}
-			if !exists {
-				s.deferredReleaseICCIDs = append(s.deferredReleaseICCIDs, iccid)
-			}
 		}
-		if wantProbe && (opGen == 0 || s.opGen == opGen) && s.present && s.lease == LeaseNone {
-			s.deferredProbe = true
-		}
+	}
+	s.stateMu.Unlock()
+	m.mu.Unlock()
+	m.notifyConflictedCardWaiters(released)
+}
+
+// A pending Stop or a change counter invalidates the runtime, but neither
+// establishes that a different ICCID now occupies this slot.
+func (m *ReaderManager) reprobeAfterStop(s *readerSlot, gen uint64) {
+	s.stateMu.Lock()
+	if !s.present || s.lease != LeaseNone || (gen != 0 && s.opGen != gen) {
 		s.stateMu.Unlock()
 		return
 	}
-	if wantProbe && (opGen == 0 || s.opGen == opGen) && s.present && s.lease == LeaseNone {
-		reprobeNow = true
-		probeOpGen = s.opGen
+	if s.hwDone != nil {
+		s.deferredProbe = true
+		s.stateMu.Unlock()
+		return
 	}
+	gen = s.opGen
 	s.stateMu.Unlock()
-	if iccid != "" {
-		if m.releaseCardOwnershipIfOwned(s.id, iccid) {
-			m.notifyConflictedCardWaiters([]string{iccid})
-		}
-	} else {
-		released := m.releaseAllOwnedBy(s.id)
-		m.notifyConflictedCardWaiters(released)
-	}
-	if reprobeNow {
-		m.spawnBG(func() {
-			_ = m.probeSlot(context.Background(), s.id, probeOpGen)
-		})
-	}
+	m.spawnBG(func() { _ = m.probeSlot(context.Background(), s.id, gen) })
 }
 
 func (m *ReaderManager) releaseAllOwnedBy(readerID string) []string {
@@ -955,6 +922,103 @@ func (m *ReaderManager) upsertSlotForRaw(raw pcsc.RawReader) (*readerSlot, bool,
 	return s, true, nil
 }
 
+func (m *ReaderManager) peekSlotForObservation(r pcsc.RawReader) (string, uint64) {
+	if r.ReaderKey == "" || r.IdentityAmbiguous {
+		return "", 0
+	}
+	m.mu.RLock()
+	s := m.slots[m.slotByKey[r.ReaderKey]]
+	m.mu.RUnlock()
+	if s == nil {
+		return "", 0
+	}
+	s.stateMu.Lock()
+	var id string
+	var gen uint64
+	if s.reader.ReaderKey == r.ReaderKey {
+		id = s.id
+		gen = s.opGen
+	}
+	s.stateMu.Unlock()
+	return id, gen
+}
+
+// A failed metadata write is not an unplug. Conversely, it cannot veto
+// physical invalidation. Only use a known, exact key; check key, generation,
+// and detach inside one critical section so a delayed failed event cannot
+// disturb a newer generation that already registered on this slot.
+func (m *ReaderManager) failedObservation(ctx context.Context, r pcsc.RawReader, event pcsc.WatchEventType, cause error, preID string, preGen uint64) string {
+	if r.ReaderKey == "" || r.IdentityAmbiguous || errors.Is(cause, pcsc.ErrAmbiguousReader) {
+		return ""
+	}
+	m.mu.RLock()
+	hook := m.failedObsHook
+	m.mu.RUnlock()
+	if hook != nil {
+		hook(r, event)
+	}
+	m.mu.RLock()
+	s := m.slots[m.slotByKey[r.ReaderKey]]
+	m.mu.RUnlock()
+	if s == nil {
+		return ""
+	}
+
+	const (
+		actNone = iota
+		actRemoved
+		actSwapped
+	)
+	action := actNone
+	var reason string
+	var rt *readerRuntime
+	var cancel context.CancelFunc
+	var cdr *store.V2CallRecord
+
+	s.stateMu.Lock()
+	if s.reader.ReaderKey != r.ReaderKey {
+		s.stateMu.Unlock()
+		return ""
+	}
+	if preID != "" && s.id == preID && s.opGen == preGen {
+		oldPresent := s.present
+		swap := event == pcsc.WatchCardSwapped || (s.lastObs != nil && rawSwapDetected(*s.lastObs, r))
+		dedupInsert := event == pcsc.WatchCardInserted && s.lastObs != nil && s.lastObs.CardPresent && !swap && s.state != StateEmpty && s.state != StateDisconnected
+		if !r.CardPresent || event == pcsc.WatchCardRemoved {
+			if oldPresent {
+				reason = "card removed"
+				rt, cancel, cdr = s.invalidateAndDetachUnderLock(false, StateEmpty, reason)
+				s.lastObs = copyRawReader(r)
+				action = actRemoved
+			}
+		} else if oldPresent && (swap || (event == pcsc.WatchCardInserted && !dedupInsert)) {
+			reason = "card changed during reader persistence error"
+			rt, cancel, cdr = s.invalidateAndDetachUnderLock(false, StateCardIdentityUnknown, reason)
+			s.lastObs = copyRawReader(r)
+			s.retryProbeGen = s.opGen
+			action = actSwapped
+		}
+	}
+	slotID := s.id
+	s.stateMu.Unlock()
+
+	if action != actNone {
+		if rt != nil {
+			m.terminateRuntimeSessions(rt, reason)
+		}
+		if cancel != nil {
+			cancel()
+		}
+		m.finalizeDetachedCall(cdr)
+		_ = m.stopRuntimeWithBarrier(ctx, s, rt)
+		if action == actRemoved {
+			m.releaseRemovedSlot(s)
+		}
+		m.publishSnapshot(s)
+	}
+	return slotID
+}
+
 // SyncSnapshot reconciles a full PC/SC snapshot (merging serial->USB in-place,
 // detecting quick swaps via EventCounter/ATR, probing inserted/swapped cards,
 // and disconnecting removed readers).
@@ -974,8 +1038,12 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 				r.IdentityAmbiguous = true
 			}
 		}
+		preID, preGen := m.peekSlotForObservation(r)
 		s, isNew, err := m.upsertSlotForRaw(r)
 		if err != nil {
+			if id := m.failedObservation(ctx, r, "", err, preID, preGen); id != "" {
+				seen[id] = true
+			}
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -1022,18 +1090,12 @@ func (m *ReaderManager) SyncSnapshot(ctx context.Context, raw []pcsc.RawReader) 
 				}
 			}
 			if stopErr := m.stopRuntimeWithBarrier(ctx, s, rt); stopErr != nil {
-				cardICCID := ""
-				if rt != nil {
-					cardICCID = rt.cardICCID
-				}
-				m.deferOwnershipAndProbeOnPending(s, 0, cardICCID, true)
+				m.reprobeAfterStop(s, 0)
 				if firstErr == nil {
 					firstErr = stopErr
 				}
 				continue
 			}
-			released := m.releaseAllOwnedBy(s.id)
-			m.notifyConflictedCardWaiters(released)
 			toProbe = append(toProbe, s.id)
 			continue
 		}
@@ -1100,15 +1162,9 @@ func (m *ReaderManager) handleCardSwap(ctx context.Context, s *readerSlot) error
 		}
 	}
 	if stopErr := m.stopRuntimeWithBarrier(ctx, s, rt); stopErr != nil {
-		cardICCID := ""
-		if rt != nil {
-			cardICCID = rt.cardICCID
-		}
-		m.deferOwnershipAndProbeOnPending(s, 0, cardICCID, true)
+		m.reprobeAfterStop(s, 0)
 		return stopErr
 	}
-	released := m.releaseAllOwnedBy(s.id)
-	m.notifyConflictedCardWaiters(released)
 	return m.ProbeSlot(ctx, s.id)
 }
 
@@ -1129,8 +1185,10 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 	case pcsc.WatchSerialConflict:
 		return m.store.MarkSerialConflict(r.SerialNo, r.SlotNo)
 	case pcsc.WatchReaderAdded, pcsc.WatchReaderEvidence:
+		preID, preGen := m.peekSlotForObservation(r)
 		s, isNew, err := m.upsertSlotForRaw(r)
 		if err != nil {
+			m.failedObservation(ctx, r, ev.Type, err, preID, preGen)
 			return err
 		}
 		s.stateMu.Lock()
@@ -1168,8 +1226,10 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		}
 		return nil
 	case pcsc.WatchCardInserted:
+		preID, preGen := m.peekSlotForObservation(r)
 		s, isNew, err := m.upsertSlotForRaw(r)
 		if err != nil {
+			m.failedObservation(ctx, r, ev.Type, err, preID, preGen)
 			return err
 		}
 		s.stateMu.Lock()
@@ -1193,8 +1253,10 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		}
 		return m.ProbeSlot(ctx, s.id)
 	case pcsc.WatchCardSwapped:
+		preID, preGen := m.peekSlotForObservation(r)
 		s, _, err := m.upsertSlotForRaw(r)
 		if err != nil {
+			m.failedObservation(ctx, r, ev.Type, err, preID, preGen)
 			return err
 		}
 		s.stateMu.Lock()
@@ -1203,8 +1265,10 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 		s.stateMu.Unlock()
 		return m.handleCardSwap(ctx, s)
 	case pcsc.WatchCardRemoved:
+		preID, preGen := m.peekSlotForObservation(r)
 		s, _, err := m.upsertSlotForRaw(r)
 		if err != nil {
+			m.failedObservation(ctx, r, ev.Type, err, preID, preGen)
 			return err
 		}
 		s.stateMu.Lock()
@@ -1218,66 +1282,36 @@ func (m *ReaderManager) HandleWatchEvent(ctx context.Context, ev pcsc.WatchEvent
 }
 
 func (m *ReaderManager) handleReaderRemoved(ctx context.Context, s *readerSlot) {
-	s.stateMu.Lock()
-	prevICCID := s.verifiedICCID
-	s.stateMu.Unlock()
 	rt, cancel, cdr := s.invalidateAndDetachLocked(false, StateDisconnected, "reader removed")
-	if rt != nil && strings.TrimSpace(rt.cardICCID) != "" {
-		prevICCID = rt.cardICCID
-	}
 	if cancel != nil {
 		cancel()
 	}
 	m.finalizeDetachedCall(cdr)
-	stopErr := m.stopRuntimeWithBarrier(ctx, s, rt)
-	hwBusy := false
-	if stopErr == nil && rt == nil {
-		s.stateMu.Lock()
-		hwBusy = s.hwDone != nil
-		s.stateMu.Unlock()
-	}
-	if stopErr != nil || hwBusy {
-		m.deferOrReleaseCardOwnership(s, prevICCID)
-	} else {
-		released := m.releaseAllOwnedBy(s.id)
-		m.notifyConflictedCardWaiters(released)
-	}
+	_ = m.stopRuntimeWithBarrier(ctx, s, rt)
+	m.releaseRemovedSlot(s)
 	m.publishSnapshot(s)
 }
 
 func (m *ReaderManager) handleCardRemoved(ctx context.Context, s *readerSlot) {
-	s.stateMu.Lock()
-	prevICCID := s.verifiedICCID
-	s.stateMu.Unlock()
 	rt, cancel, cdr := s.invalidateAndDetachLocked(false, StateEmpty, "card removed")
-	if rt != nil && strings.TrimSpace(rt.cardICCID) != "" {
-		prevICCID = rt.cardICCID
-	}
 	if cancel != nil {
 		cancel()
 	}
 	m.finalizeDetachedCall(cdr)
-	stopErr := m.stopRuntimeWithBarrier(ctx, s, rt)
-	hwBusy := false
-	if stopErr == nil && rt == nil {
-		s.stateMu.Lock()
-		hwBusy = s.hwDone != nil
-		s.stateMu.Unlock()
-	}
-	if stopErr != nil || hwBusy {
-		m.deferOrReleaseCardOwnership(s, prevICCID)
-	} else {
-		released := m.releaseAllOwnedBy(s.id)
-		m.notifyConflictedCardWaiters(released)
-	}
+	_ = m.stopRuntimeWithBarrier(ctx, s, rt)
+	m.releaseRemovedSlot(s)
 	m.publishSnapshot(s)
 }
 
-func (s *readerSlot) invalidateAndDetachLocked(keepCardIdentity bool, nextState ReaderState, reason string) (*readerRuntime, context.CancelFunc, *store.V2CallRecord) {
-	s.stateMu.Lock()
+// invalidateAndDetachUnderLock mutates slot state and detaches the active
+// runtime while the caller already holds s.stateMu. Callers must perform
+// terminateRuntimeSessions, cancel, finalizeDetachedCall, stopRuntimeWithBarrier,
+// ownership release, and publishSnapshot after releasing s.stateMu.
+func (s *readerSlot) invalidateAndDetachUnderLock(keepCardIdentity bool, nextState ReaderState, reason string) (*readerRuntime, context.CancelFunc, *store.V2CallRecord) {
 	s.opGen++
 	cancel := s.opCancel
 	s.opCancel = nil
+	s.retryProbeGen = 0
 	rt := s.runtime
 	s.runtime = nil
 	s.lease = LeaseNone
@@ -1309,6 +1343,12 @@ func (s *readerSlot) invalidateAndDetachLocked(keepCardIdentity bool, nextState 
 		cdr = rt.markStopping(reason)
 	}
 	s.updatedAt = s.mgr.now()
+	return rt, cancel, cdr
+}
+
+func (s *readerSlot) invalidateAndDetachLocked(keepCardIdentity bool, nextState ReaderState, reason string) (*readerRuntime, context.CancelFunc, *store.V2CallRecord) {
+	s.stateMu.Lock()
+	rt, cancel, cdr := s.invalidateAndDetachUnderLock(keepCardIdentity, nextState, reason)
 	s.stateMu.Unlock()
 	if rt != nil {
 		s.mgr.terminateRuntimeSessions(rt, reason)
@@ -1509,7 +1549,9 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 	if rt != nil {
 		m.terminateRuntimeSessions(rt, "re-probing slot")
 		if err := m.stopRuntimeWithBarrier(opCtx, s, rt); err != nil {
-			m.deferOwnershipAndProbeOnPending(s, opGen, rt.cardICCID, errors.Is(err, ErrTeardownPending))
+			if errors.Is(err, ErrTeardownPending) {
+				m.reprobeAfterStop(s, opGen)
+			}
 			return err
 		}
 	}
@@ -2383,7 +2425,7 @@ func (m *ReaderManager) ManualStart(ctx context.Context, readerID string, guard 
 		m.terminateRuntimeSessions(rt, "manual restart")
 		if err := m.stopRuntimeWithBarrier(opCtx, s, rt); err != nil {
 			if errors.Is(err, ErrTeardownPending) {
-				m.deferOwnershipAndProbeOnPending(s, opGen, rt.cardICCID, true)
+				m.reprobeAfterStop(s, opGen)
 			}
 			return err
 		}
@@ -2700,7 +2742,7 @@ func (m *ReaderManager) restartIfCurrent(ctx context.Context, s *readerSlot, car
 		m.terminateRuntimeSessions(rt, "reconnecting card")
 		if err := m.stopRuntimeWithBarrier(opCtx, s, rt); err != nil {
 			if errors.Is(err, ErrTeardownPending) {
-				m.deferOwnershipAndProbeOnPending(s, opGen, rt.cardICCID, true)
+				m.reprobeAfterStop(s, opGen)
 			}
 			return
 		}
