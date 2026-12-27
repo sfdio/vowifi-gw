@@ -844,6 +844,25 @@ func (m *ReaderManager) releaseAllOwnedBy(readerID string) []string {
 	return released
 }
 
+// A rescan does not release the incumbent. Wake duplicate slots only
+// after this generation has confirmed a different identity or removal.
+func (m *ReaderManager) reconcileProbeOwnership(s *readerSlot, gen uint64, current string) {
+	var released []string
+	m.mu.Lock()
+	s.stateMu.Lock()
+	if !m.closed && s.opGen == gen {
+		for iccid, owner := range m.activeCardOwner {
+			if owner == s.id && iccid != current {
+				delete(m.activeCardOwner, iccid)
+				released = append(released, iccid)
+			}
+		}
+	}
+	s.stateMu.Unlock()
+	m.mu.Unlock()
+	m.notifyConflictedCardWaiters(released)
+}
+
 func (m *ReaderManager) notifyConflictedCardWaiters(releasedICCIDs []string) {
 	if len(releasedICCIDs) == 0 {
 		return
@@ -1494,8 +1513,6 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 			return err
 		}
 	}
-	releasedOld := m.releaseAllOwnedBy(s.id)
-	m.notifyConflictedCardWaiters(releasedOld)
 
 	if opCtx.Err() != nil {
 		return opCtx.Err()
@@ -1526,6 +1543,7 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 			s.updatedAt = m.now()
 		}
 		s.stateMu.Unlock()
+		m.reconcileProbeOwnership(s, opGen, "")
 		m.publishSnapshot(s)
 		return nil
 	}
@@ -1565,6 +1583,9 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 					s.updatedAt = m.now()
 				}
 				s.stateMu.Unlock()
+				if ov.BlankConfirmed {
+					m.reconcileProbeOwnership(s, opGen, "")
+				}
 				m.publishSnapshot(s)
 				return nil
 			}
@@ -1581,6 +1602,7 @@ func (m *ReaderManager) probeSlot(ctx context.Context, readerID string, expected
 	releaseHW()
 
 	iccid = strings.TrimSpace(iccid)
+	m.reconcileProbeOwnership(s, opGen, iccid)
 	now := m.now()
 	card, err := m.store.UpsertSimCard(store.SimCard{
 		ICCID:        iccid,
@@ -1760,6 +1782,13 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 			continue
 		}
 		if pErr == nil {
+			s.stateMu.Unlock()
+			break
+		}
+		// The cached country can be obsolete even for a fixed ICCID.
+		// With no PIN configured, a bound SIM read is safe here. The
+		// second resolver below still has to approve the live country.
+		if strings.EqualFold(card.ProxyMode, "auto") && card.PIN == "" && card.IMSI != "" {
 			s.stateMu.Unlock()
 			break
 		}
@@ -2007,6 +2036,14 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 	valid := startErr == nil && s.opGen == opGen && s.runtime == rt && !s.isManualHoldForLocked(card.ICCID) && opCtx.Err() == nil && stillWanted
 	var cdr *store.V2CallRecord
 	if !valid {
+		// Cancellation may become observable only after Start returns.
+		// Roll back first. A later full sync can retry this generation,
+		// unless PIN verification is already committed or uncertain.
+		if startErr == nil && stillWanted && opCtx.Err() != nil &&
+			s.runtime == rt && s.opGen == opGen && s.present && s.verifySentGen != opGen &&
+			!s.isManualHoldForLocked(card.ICCID) {
+			s.retryProbeGen = opGen
+		}
 		if s.runtime == rt {
 			s.runtime = nil
 		}

@@ -4564,3 +4564,601 @@ func TestStage2KLiveIMSIConflictingWithCachedPLMNBlocksStart(t *testing.T) {
 		})
 	}
 }
+
+func stage2lCard(t *testing.T, v *store.V2Store, id string) {
+	t.Helper()
+	if _, err := v.UpsertSimCard(store.SimCard{ICCID: id, MCC: "310", ProxyMode: "direct", AutoStart: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stage2lReader(port string) pcsc.RawReader {
+	return pcsc.RawReader{Name: "Twin 00 00", SerialNo: "TWINS", CardPresent: true, USBPath: port, EventCounter: 1, ATR: []byte{0x3b, 0}}
+}
+
+type stage2lErrBackend struct {
+	*rmBackend
+	failName atomic.Value // string
+}
+
+func (b *stage2lErrBackend) Open(ctx context.Context, name string) (pcsc.Card, error) {
+	if target, _ := b.failName.Load().(string); target != "" && name == target {
+		return nil, errors.New("transient reader reset")
+	}
+	return b.rmBackend.Open(ctx, name)
+}
+
+type stage2lPINCard struct {
+	*rmSimCard
+	count atomic.Int32
+}
+
+func (c *stage2lPINCard) Transmit(cmd []byte) ([]byte, error) {
+	if cmd[1] == 0x20 {
+		if len(cmd) == 5 {
+			return []byte{0x63, 0xc3}, nil
+		}
+		c.count.Add(1)
+		return []byte{0x90, 0}, nil
+	}
+	return c.rmSimCard.Transmit(cmd)
+}
+
+type stage2lPINBus struct {
+	*rmBackend
+	c *stage2lPINCard
+}
+
+func (b *stage2lPINBus) Open(context.Context, string) (pcsc.Card, error) { return b.c, nil }
+
+func TestStage2LLateEmptySlotSerialConflictPersists(t *testing.T) {
+	cases := []struct {
+		name     string
+		watch    bool
+		reopen   bool
+		initial  bool
+		lastPort string
+	}{
+		{name: "late_serial", watch: true},
+		{name: "late_serial_reopen", watch: true, reopen: true},
+		{name: "late_serial_new_port", watch: true, reopen: true, lastPort: "1-18"},
+		{name: "control_already_shared", watch: true, reopen: true, initial: true},
+		{name: "control_full_sync", watch: false, reopen: true, lastPort: "1-18"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "stage2l-obs.db")
+			b := &rmBackend{}
+			var mgr *ReaderManager
+			var db *store.V2Store
+			var dials atomic.Int32
+			var onB atomic.Bool
+			open := func() {
+				var err error
+				db, err = store.OpenV2(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mgr = NewReaderManager(db, pcsc.NewWithBackend(b), ReaderManagerOptions{
+					Proxies: &rmFakeProxy{},
+					EngineFactory: func(host mobilecore.Host) VoWiFiEngine {
+						var which string
+						return &rmFakeEngine{
+							host: host,
+							startHook: func(raw string) error {
+								var cfg struct {
+									ICCID string `json:"iccid"`
+								}
+								err := json.Unmarshal([]byte(raw), &cfg)
+								which = cfg.ICCID
+								return err
+							},
+							cmdHook: func(raw string) (string, error) {
+								var msg struct {
+									Action string `json:"action"`
+								}
+								if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+									return "", err
+								}
+								if msg.Action == "dial" {
+									dials.Add(1)
+									onB.Store(which == rmCardB)
+								}
+								return `{"ok":true}`, nil
+							},
+						}
+					},
+				})
+			}
+			closeDB := func() {
+				if err := mgr.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			open()
+			defer closeDB()
+			stage2lCard(t, db, rmCardA)
+			stage2lCard(t, db, rmCardB)
+
+			a := stage2lReader("1-9")
+			other := stage2lReader("1-12")
+			other.Name = "Twin 01 00"
+			other.Index = 1
+			var prev []pcsc.RawReader
+			apply := func(rows ...pcsc.RawReader) {
+				b.set(rows, map[string]*rmSimCard{
+					a.Name:     {iccidHex: rmCardA},
+					other.Name: {iccidHex: rmCardB},
+				})
+				if tc.watch {
+					for _, ev := range pcsc.DiffReaderSnapshots(prev, rows) {
+						if err := mgr.HandleWatchEvent(ctx, ev); err != nil && !errors.Is(err, pcsc.ErrAmbiguousReader) {
+							t.Fatal(err)
+						}
+					}
+				} else if err := mgr.SyncSnapshot(ctx, rows); err != nil && !errors.Is(err, pcsc.ErrAmbiguousReader) {
+					t.Fatal(err)
+				}
+				prev = rows
+			}
+
+			x, y := a, other
+			x.CardPresent = false
+			y.CardPresent = false
+			if !tc.initial {
+				u, v := x, y
+				u.SerialNo = ""
+				v.SerialNo = ""
+				apply(u, v)
+			}
+			obs := pcsc.ReaderObservations([]pcsc.RawReader{x, y})
+			if !obs[0].SharedSlotSerial || !obs[1].SharedSlotSerial {
+				t.Fatal("shared serial conflict not observable")
+			}
+			if tc.watch {
+				evs := pcsc.DiffReaderSnapshots(prev, []pcsc.RawReader{x, y})
+				conflicts := 0
+				for _, ev := range evs {
+					if ev.Type == pcsc.WatchSerialConflict {
+						conflicts++
+					}
+				}
+				if conflicts != 1 {
+					t.Fatalf("expected 1 WatchSerialConflict event, got %d (%+v)", conflicts, evs)
+				}
+			}
+			apply(x, y)
+			if evs := pcsc.DiffReaderSnapshots(prev, prev); len(evs) != 0 {
+				t.Fatalf("expected no repeated events on unchanged snapshot, got %+v", evs)
+			}
+			apply()
+			if tc.reopen {
+				closeDB()
+				prev = nil
+				open()
+			}
+			a.USBPath = ""
+			apply(a)
+			var extID string
+			for _, s := range mgr.Snapshots() {
+				if s.Registered && s.ICCID == rmCardA {
+					if s.ReaderKey != "serial:TWINS#0" {
+						t.Fatalf("unexpected reader key %s", s.ReaderKey)
+					}
+					ext, err := db.GetReaderDefaultSIPExtension(s.ReaderID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					extID = ext.ID
+				}
+			}
+			apply()
+			other.Index = 0
+			other.USBPath = tc.lastPort
+			apply(other)
+			accepted := false
+			if extID != "" {
+				_, err := mgr.DialSession(ctx, extID, "synthetic", "15550123")
+				accepted = err == nil
+			}
+			onlineB := false
+			for _, s := range mgr.Snapshots() {
+				if s.Registered && s.ICCID == rmCardB {
+					onlineB = true
+				}
+			}
+			if extID != "" || dials.Load() != 0 || accepted || onB.Load() {
+				t.Fatalf("known shared serial regained weak extension: extID=%q dials=%d accepted=%t onB=%t", extID, dials.Load(), accepted, onB.Load())
+			}
+			if (tc.lastPort != "") != onlineB {
+				t.Fatalf("expected onlineB=%t for lastPort=%q, got %t", tc.lastPort != "", tc.lastPort, onlineB)
+			}
+		})
+	}
+}
+
+func TestStage2LRescanPreservesDuplicateICCIDIncumbentOwner(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+		move bool
+	}{
+		{name: "owner_rescan", mode: "rescan", move: false},
+		{name: "owner_probe", mode: "probe", move: false},
+		{name: "control_owner_steady", mode: "steady", move: false},
+		{name: "control_remove", mode: "remove", move: true},
+		{name: "control_changed_iccid", mode: "change", move: true},
+		{name: "read_error_retains_owner", mode: "read_error", move: false},
+		{name: "blank_euicc_releases_owner", mode: "blank_euicc", move: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			baseBus := &rmBackend{}
+			errBus := &stage2lErrBackend{rmBackend: baseBus}
+			esimFake := &rmFakeESIM{}
+			db, err := store.OpenV2(filepath.Join(t.TempDir(), "stage2l-owner.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			m := NewReaderManager(db, pcsc.NewWithBackend(errBus), ReaderManagerOptions{
+				Proxies: &rmFakeProxy{},
+				ESIM:    esimFake,
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{host: h}
+				},
+			})
+			defer m.Close()
+
+			stage2lCard(t, db, rmCardA)
+			a, c := stage2lReader("1-9"), stage2lReader("1-12")
+			c.Name = "Second 01 00"
+			c.Index = 1
+			c.SerialNo = "OTHER"
+			rr := []pcsc.RawReader{a, c}
+			cards := map[string]*rmSimCard{
+				a.Name: {iccidHex: rmCardA, imsi: "310280111111111"},
+				c.Name: {iccidHex: rmCardA, imsi: "310280222222222"},
+			}
+			baseBus.set(rr, cards)
+			if err := m.SyncSnapshot(ctx, rr); err != nil {
+				t.Fatal(err)
+			}
+			idA := readerIDByKey(t, m, "usb:1-9#0")
+			idB := readerIDByKey(t, m, "usb:1-12#0")
+			x, _ := m.Snapshot(idA)
+			y, _ := m.Snapshot(idB)
+			if !x.Registered || y.State != StateDuplicateICCIDConflict {
+				t.Fatalf("unexpected initial ownership: A=%+v B=%+v", x, y)
+			}
+			ext, err := db.CreateSIPExtension(store.SIPExtension{
+				Username:  "3112",
+				Password:  "test",
+				BindType:  "card",
+				CardICCID: rmCardA,
+				Enabled:   true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			switch tc.mode {
+			case "rescan":
+				if err := m.Rescan(ctx, idA); err != nil {
+					t.Fatal(err)
+				}
+			case "probe":
+				if err := m.ProbeSlot(ctx, idA); err != nil {
+					t.Fatal(err)
+				}
+			case "steady":
+				if err := m.SyncSnapshot(ctx, rr); err != nil {
+					t.Fatal(err)
+				}
+			case "remove":
+				baseBus.set(rr[1:], cards)
+				if err := m.SyncSnapshot(ctx, rr[1:]); err != nil {
+					t.Fatal(err)
+				}
+			case "change":
+				cards[a.Name] = &rmSimCard{iccidHex: rmCardB}
+				baseBus.set(rr, cards)
+				if err := m.Rescan(ctx, idA); err != nil {
+					t.Fatal(err)
+				}
+			case "read_error":
+				errBus.failName.Store(a.Name)
+				if err := m.Rescan(ctx, idA); err != nil {
+					t.Fatal(err)
+				}
+				x, _ = m.Snapshot(idA)
+				y, _ = m.Snapshot(idB)
+				if x.State != StateCardIdentityUnknown || y.State != StateDuplicateICCIDConflict {
+					t.Fatalf("transient read error must retain incumbent owner: A=%s B=%s", x.State, y.State)
+				}
+				if _, err := m.DialSession(ctx, ext.ID, "synthetic", "15550123"); err == nil {
+					t.Fatal("transient read error must not route dial to duplicate slot B")
+				}
+				errBus.failName.Store("")
+				if err := m.Rescan(ctx, idA); err != nil {
+					t.Fatal(err)
+				}
+			case "blank_euicc":
+				cards[a.Name] = &rmSimCard{iccidHex: "", mcc: "310", mnc: "280"}
+				baseBus.set(rr, cards)
+				esimFake.overview = func(context.Context, pcsc.Selector, string) (esim.Overview, error) {
+					return esim.Overview{
+						Chip:           esim.ChipInfo{EID: "89049032000000000000000000000001"},
+						ProfileListOK:  true,
+						BlankConfirmed: true,
+					}, nil
+				}
+				if err := m.Rescan(ctx, idA); err != nil {
+					t.Fatal(err)
+				}
+				x, _ = m.Snapshot(idA)
+				if x.State != StateEUICCNoProfile {
+					t.Fatalf("expected blank eUICC state on A, got %s", x.State)
+				}
+			}
+
+			if _, err := m.DialSession(ctx, ext.ID, "synthetic", "15550123"); err != nil {
+				t.Fatal(err)
+			}
+			x, _ = m.Snapshot(idA)
+			y, _ = m.Snapshot(idB)
+			if (y.Lease == LeaseCall) != tc.move || (x.Lease == LeaseCall) == tc.move {
+				t.Fatalf("unexpected call lease after mode=%s: A=%s(lease=%s) B=%s(lease=%s)", tc.mode, x.State, x.Lease, y.State, y.Lease)
+			}
+		})
+	}
+}
+
+func TestStage2LCancelDuringEngineStartRecoversOnce(t *testing.T) {
+	cases := []struct {
+		name      string
+		mode      string
+		interrupt bool
+	}{
+		{name: "late_first", mode: "first", interrupt: true},
+		{name: "late_manual", mode: "manual", interrupt: true},
+		{name: "late_rescan", mode: "rescan", interrupt: true},
+		{name: "late_policy", mode: "policy", interrupt: true},
+		{name: "control_first", mode: "first", interrupt: false},
+		{name: "control_manual", mode: "manual", interrupt: false},
+		{name: "control_policy", mode: "policy", interrupt: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bg := context.Background()
+			ctx, cancel := context.WithCancel(bg)
+			defer cancel()
+			var starts, stops atomic.Int32
+			var armed atomic.Bool
+			db, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{
+						host: h,
+						startHook: func(string) error {
+							starts.Add(1)
+							if armed.Swap(false) && tc.interrupt {
+								cancel()
+							}
+							return nil
+						},
+						stopHook: func() error {
+							stops.Add(1)
+							return nil
+						},
+					}
+				},
+			})
+			stage2lCard(t, db, rmCardA)
+			r := stage2lReader("1-9")
+			rr := []pcsc.RawReader{r}
+			b.set(rr, map[string]*rmSimCard{r.Name: {iccidHex: rmCardA}})
+			if tc.mode != "first" {
+				if err := m.SyncSnapshot(bg, rr); err != nil {
+					t.Fatal(err)
+				}
+			}
+			armed.Store(true)
+			switch tc.mode {
+			case "first":
+				_ = m.SyncSnapshot(ctx, rr)
+			case "manual":
+				_ = m.ManualStart(ctx, m.Snapshots()[0].ReaderID, ReaderTargetGuard{ExpectedICCID: rmCardA})
+			case "rescan":
+				_ = m.Rescan(ctx, m.Snapshots()[0].ReaderID)
+			case "policy":
+				apn := "ims"
+				_, _ = m.UpdateCardPolicy(ctx, rmCardA, 1, store.SimCardPolicyPatch{APNOverride: &apn})
+			}
+			if armed.Load() || tc.interrupt != (ctx.Err() != nil) {
+				t.Fatalf("unexpected start cancellation state: armed=%t ctxErr=%v", armed.Load(), ctx.Err())
+			}
+			before := starts.Load()
+			for range 3 {
+				if err := m.SyncSnapshot(bg, rr); err != nil {
+					t.Fatal(err)
+				}
+			}
+			end := m.Snapshots()[0]
+			wantStarts := before
+			if tc.interrupt {
+				wantStarts++
+			}
+			if !end.Registered || starts.Load() != wantStarts || starts.Load()-stops.Load() != 1 {
+				t.Fatalf("expected single live engine after fresh snapshots: reg=%t starts=%d want=%d stops=%d state=%s", end.Registered, starts.Load(), wantStarts, stops.Load(), end.State)
+			}
+		})
+	}
+
+	t.Run("control_pin_submitted_once", func(t *testing.T) {
+		bg := context.Background()
+		ctx, cancel := context.WithCancel(bg)
+		defer cancel()
+		db, err := store.OpenV2(filepath.Join(t.TempDir(), "stage2l-pin-once.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.UpsertSimCard(store.SimCard{
+			ICCID: rmCardA, IMSI: "310280123456789", MCC: "310", MNC: "280",
+			PIN: "1234", AutoStart: true, ProxyMode: "auto",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rr := []pcsc.RawReader{stage2lReader("1-9")}
+		b := &stage2lPINBus{&rmBackend{readers: rr}, &stage2lPINCard{rmSimCard: &rmSimCard{iccidHex: rmCardA}}}
+		var starts atomic.Int32
+		m := NewReaderManager(db, pcsc.NewWithBackend(b), ReaderManagerOptions{
+			Proxies: &rmFakeProxy{},
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+				return &rmFakeEngine{host: h, startHook: func(string) error {
+					starts.Add(1)
+					cancel()
+					return nil
+				}}
+			},
+		})
+		defer m.Close()
+		_ = m.SyncSnapshot(ctx, rr)
+		for range 3 {
+			if err := m.SyncSnapshot(bg, rr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if starts.Load() != 1 || b.c.count.Load() != 1 || m.Snapshots()[0].Registered {
+			t.Fatalf("PIN attempt must not replay: starts=%d pinCount=%d snap=%+v", starts.Load(), b.c.count.Load(), m.Snapshots()[0])
+		}
+	})
+}
+
+func TestStage2LStaleCachedCountryAllowsLiveAutoLookupWithoutPIN(t *testing.T) {
+	cases := []struct {
+		name    string
+		initial string
+		mode    string
+		live    bool
+		allow   bool
+	}{
+		{name: "country_rescan", initial: "old", mode: "rescan", live: true, allow: true},
+		{name: "country_manual", initial: "old", mode: "manual", live: true, allow: true},
+		{name: "control_country_cold", initial: "cold", mode: "normal", live: true, allow: true},
+		{name: "control_country_both", initial: "both", mode: "normal", live: true, allow: true},
+		{name: "control_country_missing", initial: "old", mode: "normal", live: false, allow: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bg := context.Background()
+			var starts atomic.Int32
+			var cfg struct{ MCC, MNC, Proxy string }
+			p := &rmFakeProxy{resolve: func(c store.SimCard) (string, string, string, string, error) {
+				if c.MCC == "234" && tc.live {
+					return "127.0.0.1:21002", "UK", "auto", "", nil
+				}
+				if c.MCC == "310" && tc.initial == "both" {
+					return "127.0.0.1:21001", "US", "auto", "", nil
+				}
+				return "", "", "auto", "no country exit", errors.New("no mapping")
+			}}
+			db, b, m, _, _ := newRMTestFixture(t, ReaderManagerOptions{
+				Proxies: p,
+				EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+					return &rmFakeEngine{host: h, startHook: func(raw string) error {
+						starts.Add(1)
+						return json.Unmarshal([]byte(raw), &cfg)
+					}}
+				},
+			})
+			card := store.SimCard{ICCID: rmCardA, MCC: "310", MNC: "280", IMSI: "310280123456789", ProxyMode: "auto", AutoStart: true}
+			if tc.initial == "cold" {
+				card.MCC = ""
+				card.MNC = ""
+				card.IMSI = ""
+			}
+			if _, err := db.UpsertSimCard(card); err != nil {
+				t.Fatal(err)
+			}
+			a := stage2lReader("1-9")
+			rr := []pcsc.RawReader{a}
+			b.set(rr, map[string]*rmSimCard{a.Name: {iccidHex: rmCardA, imsi: "234150123456789", mnc: "15"}})
+			if err := m.SyncSnapshot(bg, rr); err != nil {
+				t.Fatal(err)
+			}
+			id := m.Snapshots()[0].ReaderID
+			if tc.mode == "rescan" {
+				if err := m.Rescan(bg, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.mode == "manual" {
+				if err := m.ManualStart(bg, id, ReaderTargetGuard{ExpectedICCID: rmCardA}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			end := m.Snapshots()[0]
+			row, err := db.GetSimCard(rmCardA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.allow {
+				if end.State != StateWaitingProxy || starts.Load() != 0 {
+					t.Fatalf("missing live exit must stay waiting_proxy: state=%s starts=%d", end.State, starts.Load())
+				}
+				return
+			}
+			if !end.Registered || cfg.Proxy != "127.0.0.1:21002" || cfg.MCC != "234" || cfg.MNC != "15" || row.MCC != "234" {
+				t.Fatalf("stale cached exit vetoed live country: snap=%+v cfg=%+v dbMCC=%s", end, cfg, row.MCC)
+			}
+		})
+	}
+
+	t.Run("control_pin_no_exit_no_pin", func(t *testing.T) {
+		bg := context.Background()
+		db, err := store.OpenV2(filepath.Join(t.TempDir(), "stage2l-pin-no-exit.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.UpsertSimCard(store.SimCard{
+			ICCID: rmCardA, IMSI: "310280123456789", MCC: "310", MNC: "280",
+			PIN: "1234", AutoStart: true, ProxyMode: "auto",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rr := []pcsc.RawReader{stage2lReader("1-9")}
+		b := &stage2lPINBus{&rmBackend{readers: rr}, &stage2lPINCard{rmSimCard: &rmSimCard{iccidHex: rmCardA}}}
+		var starts atomic.Int32
+		p := &rmFakeProxy{resolve: func(store.SimCard) (string, string, string, string, error) {
+			return "", "", "auto", "no mapping", errors.New("no mapping")
+		}}
+		m := NewReaderManager(db, pcsc.NewWithBackend(b), ReaderManagerOptions{
+			Proxies: p,
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+				return &rmFakeEngine{host: h, startHook: func(string) error {
+					starts.Add(1)
+					return nil
+				}}
+			},
+		})
+		defer m.Close()
+		if err := m.SyncSnapshot(bg, rr); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if err := m.SyncSnapshot(bg, rr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if starts.Load() != 0 || b.c.count.Load() != 0 || m.Snapshots()[0].State != StateWaitingProxy {
+			t.Fatalf("PIN card without exit must not probe or submit PIN: starts=%d pinCount=%d snap=%+v", starts.Load(), b.c.count.Load(), m.Snapshots()[0])
+		}
+	})
+}

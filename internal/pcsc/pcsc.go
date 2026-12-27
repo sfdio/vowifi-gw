@@ -724,7 +724,9 @@ func ReaderObservations(raw []RawReader) []RawReader {
 func DiffReaderSnapshots(prev, cur []RawReader) []WatchEvent {
 	conflicts := make(map[string]bool)
 	conflictKey := func(r RawReader) string {
-		if !r.SharedSlotSerial || !r.IdentityAmbiguous || r.SerialNo == "" {
+		// A duplicate serial can first be learned while both slots are
+		// empty. USB disambiguation does not make the serial unique.
+		if !r.SharedSlotSerial || r.SerialNo == "" {
 			return ""
 		}
 		return fmt.Sprintf("%s#%d", strings.ToLower(strings.TrimSpace(r.SerialNo)), r.SlotNo)
