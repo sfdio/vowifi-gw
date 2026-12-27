@@ -6990,3 +6990,674 @@ func TestStage2OReplugBarrierWaitRecoversOnFreshSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func stage2pAwait(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan did not reach scheduling gate")
+	}
+}
+
+func stage2pFinish(t *testing.T, ch <-chan error) {
+	t.Helper()
+	select {
+	case err := <-ch:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("scan did not finish")
+	}
+}
+
+func TestStage2PScanOrderAndHighFreqProgress(t *testing.T) {
+	const iccidC = "89012804332291776573"
+	const iccidSwap = "89012804332291776574"
+
+	for _, kind := range []string{"card", "reader", "swap", "same"} {
+		for _, order := range []string{"old_first", "new_first"} {
+			t.Run(kind+"_"+order, func(t *testing.T) {
+				ctx := context.Background()
+				r := stage2oNew(t, false, 0)
+				defer r.resume()
+				c := pcsc.RawReader{Name: "Gamma 02 00", SerialNo: "CC", Index: 2, USBPath: "1-15", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 3}}
+				if _, err := r.db.UpsertSimCard(store.SimCard{ICCID: iccidC, AutoStart: true, ProxyMode: "direct", MCC: "310"}); err != nil {
+					t.Fatal(err)
+				}
+				gate := &stage2nGate{Context: ctx, done: make(chan struct{}), pause: make(chan struct{}), resume: make(chan struct{})}
+				unblock := func() {
+					select {
+					case <-gate.resume:
+					default:
+						close(gate.resume)
+					}
+				}
+				defer unblock()
+				cards := map[string]*rmSimCard{
+					r.a.Name: {iccidHex: rmCardA, imsi: "310280111111111"},
+					r.b.Name: {iccidHex: rmCardB, imsi: "310280222222222"},
+					c.Name:   {iccidHex: iccidC, imsi: "310280333333333"},
+				}
+				start := []pcsc.RawReader{r.a, c}
+				r.bus.set(start, cards)
+				if err := r.m.SyncSnapshot(gate, start); err != nil {
+					t.Fatal(err)
+				}
+				start = append(start, r.b)
+				r.bus.set(start, cards)
+				if err := r.m.SyncSnapshot(ctx, start); err != nil {
+					t.Fatal(err)
+				}
+				for _, s := range r.m.Snapshots() {
+					if !s.Registered {
+						t.Fatalf("fixture not registered: %+v", s)
+					}
+				}
+				id := readerIDByKey(t, r.m, "usb:1-12#0")
+				initial, _ := r.m.Snapshot(id)
+				slot, _ := r.m.getSlot(id)
+				slot.stateMu.Lock()
+				eng := slot.runtime.engine.(*rmFakeEngine)
+				slot.stateMu.Unlock()
+
+				older := append([]pcsc.RawReader(nil), start...)
+				older[0].CardPresent = false
+				r.bus.set(older, cards)
+				oldDone := make(chan error, 1)
+				go func() { oldDone <- r.m.SyncSnapshot(ctx, older) }()
+				stage2pAwait(t, r.gate.pause)
+
+				newer := append([]pcsc.RawReader(nil), older...)
+				newer[1].CardPresent = false
+				switch kind {
+				case "card":
+					newer[2].CardPresent = false
+					delete(cards, r.b.Name)
+				case "reader":
+					newer = newer[:2]
+					delete(cards, r.b.Name)
+				case "swap":
+					newer[2].EventCounter += 2
+					cards[r.b.Name] = &rmSimCard{iccidHex: iccidSwap}
+				}
+				r.bus.set(newer, cards)
+				newDone := make(chan error, 1)
+				go func() { newDone <- r.m.SyncSnapshot(ctx, newer) }()
+				stage2pAwait(t, gate.pause)
+
+				if order == "new_first" {
+					unblock()
+					stage2pFinish(t, newDone)
+					r.resume()
+					stage2pFinish(t, oldDone)
+				} else {
+					r.resume()
+					stage2pFinish(t, oldDone)
+					unblock()
+					stage2pFinish(t, newDone)
+				}
+				after, _ := r.m.Snapshot(id)
+				guard := ReaderTargetGuard{ExpectedSlotVersion: initial.SlotVersion, ExpectedICCID: rmCardB}
+				_, sms := r.m.SendSMS(ctx, id, guard, "15550132", "synthetic")
+				_, dial := r.m.DialSession(ctx, r.ext, "synthetic", "15550132")
+				eng.mu.Lock()
+				cmds := strings.Join(eng.commands, " ")
+				eng.mu.Unlock()
+				sent := strings.Contains(cmds, `"sms"`)
+				called := strings.Contains(cmds, `"dial"`)
+				if kind == "same" {
+					if !after.Registered || initial.OpGen != after.OpGen || sms != nil || dial != nil || !sent || !called {
+						t.Fatalf("unchanged B disturbed: %+v sms=%v dial=%v sent=%v called=%v", after, sms, dial, sent, called)
+					}
+					return
+				}
+				if after.Registered || initial.OpGen == after.OpGen || sms == nil || dial == nil || sent || called || r.m.isCardOwner(id, rmCardB) {
+					t.Fatalf("stale B survived: state=%s sameGen=%t oldSMS=%v oldDial=%v smsErr=%v dialErr=%v",
+						after.State, initial.OpGen == after.OpGen, sent, called, sms, dial)
+				}
+				if kind == "swap" && after.ICCID != iccidSwap {
+					t.Fatalf("new B identity missing: %+v", after)
+				}
+			})
+		}
+	}
+
+	for _, kind := range []string{"card", "reader", "swap", "unchanged"} {
+		t.Run("dual_"+kind, func(t *testing.T) {
+			ctx := context.Background()
+			r := stage2oNew(t, false, 0)
+			defer r.resume()
+			initial := []pcsc.RawReader{r.a, r.b}
+			r.set(initial, rmCardA)
+			if err := r.m.SyncSnapshot(ctx, initial); err != nil {
+				t.Fatal(err)
+			}
+			id := readerIDByKey(t, r.m, "usb:1-12#0")
+			before, _ := r.m.Snapshot(id)
+			if !before.Registered {
+				t.Fatal("B is not active")
+			}
+			slot, _ := r.m.getSlot(id)
+			slot.stateMu.Lock()
+			engine := slot.runtime.engine.(*rmFakeEngine)
+			slot.stateMu.Unlock()
+			db, err := sql.Open("sqlite", r.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec("CREATE TRIGGER stage2p_pause BEFORE UPDATE ON readers WHEN OLD.usb_path='1-9' BEGIN SELECT RAISE(ABORT,'A update failed'); END"); err != nil {
+				t.Fatal(err)
+			}
+			paused, resume := make(chan struct{}), make(chan struct{})
+			defer func() {
+				select {
+				case <-resume:
+				default:
+					close(resume)
+				}
+			}()
+			r.m.mu.Lock()
+			r.m.failedObsHook = func(pcsc.RawReader, pcsc.WatchEventType) { close(paused); <-resume }
+			r.m.mu.Unlock()
+			old := make(chan error, 1)
+			go func() { old <- r.m.SyncSnapshot(ctx, initial) }()
+			stage2pAwait(t, paused)
+			r.m.mu.Lock()
+			r.m.failedObsHook = nil
+			r.m.mu.Unlock()
+			if _, err := db.Exec("DROP TRIGGER stage2p_pause"); err != nil {
+				t.Fatal(err)
+			}
+			latest := append([]pcsc.RawReader(nil), initial...)
+			latest[0].CardPresent = false
+			cards := map[string]*rmSimCard{}
+			switch kind {
+			case "card":
+				latest[1].CardPresent = false
+			case "reader":
+				latest = latest[:1]
+			case "swap":
+				latest[1].EventCounter += 2
+				cards[r.b.Name] = &rmSimCard{iccidHex: iccidSwap}
+			case "unchanged":
+				cards[r.b.Name] = &rmSimCard{iccidHex: rmCardB, imsi: "310280222222222"}
+			}
+			r.bus.set(latest, cards)
+			fresh := make(chan error, 1)
+			go func() { fresh <- r.m.SyncSnapshot(ctx, latest) }()
+			r.wait(t)
+			close(resume)
+			if err := <-old; err == nil || !strings.Contains(err.Error(), "A update failed") {
+				t.Fatalf("expected A failure, got %v", err)
+			}
+			r.resume()
+			stage2pFinish(t, fresh)
+			after, _ := r.m.Snapshot(id)
+			guard := ReaderTargetGuard{ExpectedSlotVersion: before.SlotVersion, ExpectedICCID: rmCardB}
+			_, sms := r.m.SendSMS(ctx, id, guard, "15550132", "synthetic")
+			_, dial := r.m.DialSession(ctx, r.ext, "synthetic", "15550132")
+			engine.mu.Lock()
+			cmds := strings.Join(engine.commands, " ")
+			engine.mu.Unlock()
+			sent := strings.Contains(cmds, `"sms"`)
+			called := strings.Contains(cmds, `"dial"`)
+			if kind == "unchanged" {
+				if !after.Registered || after.OpGen != before.OpGen || sms != nil || dial != nil || !sent || !called {
+					t.Fatalf("stable reader interrupted: %+v", after)
+				}
+				return
+			}
+			if after.Registered || before.OpGen == after.OpGen || sms == nil || dial == nil || sent || called || r.m.isCardOwner(id, rmCardB) {
+				t.Fatalf("dual scan order violation: oldSMS=%v oldDial=%v sameGen=%v", sent, called, before.OpGen == after.OpGen)
+			}
+		})
+	}
+
+	t.Run("older_scan_progresses_tail_while_newer_paused", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		defer r.resume()
+		c := pcsc.RawReader{Name: "Gamma 02 00", SerialNo: "CC", Index: 2, USBPath: "1-15", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 3}}
+		if _, err := r.db.UpsertSimCard(store.SimCard{ICCID: iccidC, AutoStart: true, ProxyMode: "direct", MCC: "310"}); err != nil {
+			t.Fatal(err)
+		}
+		gateC := &stage2nGate{Context: ctx, done: make(chan struct{}), pause: make(chan struct{}), resume: make(chan struct{})}
+		unblockC := func() {
+			select {
+			case <-gateC.resume:
+			default:
+				close(gateC.resume)
+			}
+		}
+		defer unblockC()
+		cards := map[string]*rmSimCard{
+			r.a.Name: {iccidHex: rmCardA, imsi: "310280111111111"},
+			r.b.Name: {iccidHex: rmCardB, imsi: "310280222222222"},
+			c.Name:   {iccidHex: iccidC, imsi: "310280333333333"},
+		}
+		r.bus.set([]pcsc.RawReader{r.a, c}, cards)
+		if err := r.m.SyncSnapshot(gateC, []pcsc.RawReader{r.a, c}); err != nil {
+			t.Fatal(err)
+		}
+		r.bus.set([]pcsc.RawReader{r.a, c, r.b}, cards)
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{r.a, c, r.b}); err != nil {
+			t.Fatal(err)
+		}
+		idB := readerIDByKey(t, r.m, "usb:1-12#0")
+		idC := readerIDByKey(t, r.m, "usb:1-15#0")
+		emptyA, emptyB, emptyC := r.a, r.b, c
+		emptyA.CardPresent, emptyB.CardPresent, emptyC.CardPresent = false, false, false
+
+		// Scan 1 pauses on A, with untouched B at the tail.
+		scan1Done := make(chan error, 1)
+		go func() { scan1Done <- r.m.SyncSnapshot(ctx, []pcsc.RawReader{emptyA, emptyB}) }()
+		stage2pAwait(t, r.gate.pause)
+
+		// Scan 2 starts after Scan 1 and pauses on C before reaching B.
+		scan2Done := make(chan error, 1)
+		go func() { scan2Done <- r.m.SyncSnapshot(ctx, []pcsc.RawReader{emptyA, emptyC, emptyB}) }()
+		stage2pAwait(t, gateC.pause)
+
+		// Resume Scan 1 while Scan 2 is still paused on C: per-slot epoch lets B finish.
+		r.resume()
+		stage2pFinish(t, scan1Done)
+		midB, _ := r.m.Snapshot(idB)
+		midC, _ := r.m.Snapshot(idC)
+		if midB.State != StateEmpty || midB.CardPresent || r.m.isCardOwner(idB, rmCardB) {
+			t.Fatalf("tail slot B starved while newer scan paused on C: %+v", midB)
+		}
+		if midC.CardPresent || midC.Registered {
+			t.Fatalf("C should remain detached by newer scan: %+v", midC)
+		}
+		unblockC()
+		stage2pFinish(t, scan2Done)
+		endB, _ := r.m.Snapshot(idB)
+		if endB.State != StateEmpty || endB.CardPresent || r.m.isCardOwner(idB, rmCardB) {
+			t.Fatalf("B did not stay empty after newer scan completed: %+v", endB)
+		}
+	})
+
+	t.Run("high_frequency_burst_progress", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := store.OpenV2(filepath.Join(t.TempDir(), "stage2p-burst.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		bus := &rmBackend{}
+		m := NewReaderManager(db, pcsc.NewWithBackend(bus), ReaderManagerOptions{
+			Proxies:       &rmFakeProxy{},
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine { return &rmFakeEngine{host: h} },
+		})
+		defer m.Close()
+
+		const total = 6
+		rows := make([]pcsc.RawReader, total)
+		cards := make(map[string]*rmSimCard, total)
+		iccids := make([]string, total)
+		for i := range total {
+			iccids[i] = "8901280433229177658" + string(rune('0'+i))
+			if _, err := db.UpsertSimCard(store.SimCard{ICCID: iccids[i], AutoStart: true, ProxyMode: "direct", MCC: "310"}); err != nil {
+				t.Fatal(err)
+			}
+			rows[i] = pcsc.RawReader{
+				Name:         "Reader " + string(rune('0'+i)),
+				USBPath:      "1-1" + string(rune('0'+i)),
+				SerialNo:     "SN" + string(rune('0'+i)),
+				Index:        i,
+				CardPresent:  true,
+				EventCounter: 1,
+				ATR:          []byte{0x3b, byte(i + 1)},
+			}
+			cards[rows[i].Name] = &rmSimCard{iccidHex: iccids[i], imsi: "31028011111111" + string(rune('0'+i))}
+		}
+		const newICCID4 = "89012804332291776599"
+		if _, err := db.UpsertSimCard(store.SimCard{ICCID: newICCID4, AutoStart: true, ProxyMode: "direct", MCC: "310"}); err != nil {
+			t.Fatal(err)
+		}
+		bus.set(rows, cards)
+		if err := m.SyncSnapshot(ctx, rows); err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]string, total)
+		origGen := make([]uint64, total)
+		for i := range total {
+			ids[i] = readerIDByKey(t, m, "usb:1-1"+string(rune('0'+i))+"#0")
+			s, _ := m.Snapshot(ids[i])
+			if !s.Registered {
+				t.Fatalf("slot %d failed initial registration: %+v", i, s)
+			}
+			origGen[i] = s.OpGen
+		}
+
+		// Apply three distinct mutations: omit R3, swap R4, remove card from R5.
+		latest := make([]pcsc.RawReader, 0, total-1)
+		latestCards := make(map[string]*rmSimCard, total-2)
+		for i := range total {
+			if i == 3 {
+				continue
+			}
+			rCopy := rows[i]
+			if i == 4 {
+				rCopy.EventCounter += 2
+				rCopy.ATR = []byte{0x3b, 0x44}
+				latestCards[rCopy.Name] = &rmSimCard{iccidHex: newICCID4, imsi: "310280444444444"}
+			} else if i == 5 {
+				rCopy.CardPresent = false
+			} else {
+				latestCards[rCopy.Name] = cards[rCopy.Name]
+			}
+			latest = append(latest, rCopy)
+		}
+		bus.set(latest, latestCards)
+
+		const workers = 20
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				errs <- m.SyncSnapshot(ctx, latest)
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("burst SyncSnapshot error: %v", err)
+			}
+		}
+		for i := range 3 {
+			s, _ := m.Snapshot(ids[i])
+			if !s.Registered || s.OpGen != origGen[i] {
+				t.Fatalf("unchanged slot %d disturbed: %+v origGen=%d", i, s, origGen[i])
+			}
+		}
+		if s3, _ := m.Snapshot(ids[3]); s3.State != StateDisconnected || m.isCardOwner(ids[3], iccids[3]) {
+			t.Fatalf("omitted R3 not disconnected: %+v", s3)
+		}
+		if s4, _ := m.Snapshot(ids[4]); !s4.Registered || s4.ICCID != newICCID4 || !m.isCardOwner(ids[4], newICCID4) || m.isCardOwner(ids[4], iccids[4]) {
+			t.Fatalf("swapped R4 did not converge to new card: %+v", s4)
+		}
+		if s5, _ := m.Snapshot(ids[5]); s5.State != StateEmpty || s5.CardPresent || m.isCardOwner(ids[5], iccids[5]) {
+			t.Fatalf("removed R5 not empty: %+v", s5)
+		}
+	})
+}
+
+func TestStage2PSwapDeliveryBoundaries(t *testing.T) {
+	coreModes := []string{"counter", "atr", "serial", "watch_first", "sync_only", "later_swap", "no_prev", "call", "call_watch_first"}
+	for _, mode := range coreModes {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			call := strings.HasPrefix(mode, "call")
+			r := stage2oNew(t, !call, 0)
+			r.resume()
+			if !call {
+				r.bus.lockedName = r.a.Name
+			}
+			id := r.m.Snapshots()[0].ReaderID
+			before := []pcsc.RawReader{r.a}
+			fresh := r.a
+			switch mode {
+			case "serial":
+				fresh.SerialNo = "AA-new"
+			case "atr":
+				fresh.ATR = []byte{0x3b, 4}
+			default:
+				fresh.EventCounter += 2
+			}
+			next := []pcsc.RawReader{fresh}
+			r.set(next, rmCardB)
+			diff := pcsc.DiffReaderSnapshots(before, next)
+			if len(diff) != 1 || diff[0].Type != pcsc.WatchCardSwapped || diff[0].Prev == nil {
+				t.Fatalf("expected real swap event with Prev, got %+v", diff)
+			}
+			firstWatch := strings.HasSuffix(mode, "watch_first")
+			var err error
+			if firstWatch {
+				err = r.m.HandleWatchEvent(ctx, diff[0])
+			} else {
+				err = r.m.SyncSnapshot(ctx, next)
+			}
+			if call {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.m.DialSession(ctx, r.ext, "synthetic", "15550132"); err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || r.bus.locked.attempts.Load() != 1 {
+				t.Fatalf("first attempt=%d err=%v", r.bus.locked.attempts.Load(), err)
+			}
+			x, _ := r.m.Snapshot(id)
+			if x.ICCID != rmCardB || (call && x.Lease != LeaseCall) {
+				t.Fatalf("initial swap did not reach B: %+v", x)
+			}
+			switch mode {
+			case "watch_first", "call_watch_first", "sync_only":
+				err = r.m.SyncSnapshot(ctx, next)
+			case "later_swap", "no_prev":
+				later := fresh
+				later.EventCounter += 2
+				rows := []pcsc.RawReader{later}
+				r.set(rows, rmCardB)
+				ev := pcsc.DiffReaderSnapshots(next, rows)[0]
+				if mode == "no_prev" {
+					ev.Prev = nil
+				}
+				err = r.m.HandleWatchEvent(ctx, ev)
+			default:
+				err = r.m.HandleWatchEvent(ctx, diff[0])
+			}
+			y, _ := r.m.Snapshot(id)
+			if call {
+				if err != nil || y.OpGen != x.OpGen || y.Lease != LeaseCall || !y.Registered {
+					t.Fatalf("call interrupted by duplicate swap: lease=%s->%s sameGen=%v err=%v", x.Lease, y.Lease, x.OpGen == y.OpGen, err)
+				}
+				return
+			}
+			n := r.bus.locked.attempts.Load()
+			if mode == "later_swap" || mode == "no_prev" {
+				if err == nil || x.OpGen == y.OpGen || n != 2 {
+					t.Fatalf("distinct swap ignored: attempts=%d opGen=%d->%d err=%v", n, x.OpGen, y.OpGen, err)
+				}
+				return
+			}
+			if n != 1 || x.OpGen != y.OpGen || err != nil {
+				t.Fatalf("duplicate swap violated single attempt: attempts=%d sameGen=%v err=%v", n, x.OpGen == y.OpGen, err)
+			}
+		})
+	}
+
+	t.Run("counter_wraparound", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, true, 0)
+		r.resume()
+		id := r.m.Snapshots()[0].ReaderID
+		base := r.a
+		base.EventCounter = 65535
+		r.set([]pcsc.RawReader{base}, rmCardA)
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{base}); err != nil {
+			t.Fatal(err)
+		}
+		r.bus.lockedName = r.a.Name
+		wrapped := base
+		wrapped.EventCounter = 0
+		r.set([]pcsc.RawReader{wrapped}, rmCardB)
+		diff := pcsc.DiffReaderSnapshots([]pcsc.RawReader{base}, []pcsc.RawReader{wrapped})
+		if len(diff) != 1 || diff[0].Type != pcsc.WatchCardSwapped {
+			t.Fatalf("expected wraparound swap event, got %+v", diff)
+		}
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{wrapped}); err == nil || r.bus.locked.attempts.Load() != 1 {
+			t.Fatalf("expected one denied PIN attempt on wraparound, got err=%v attempts=%d", err, r.bus.locked.attempts.Load())
+		}
+		x, _ := r.m.Snapshot(id)
+		if err := r.m.HandleWatchEvent(ctx, diff[0]); err != nil {
+			t.Fatalf("duplicate wraparound swap failed: %v", err)
+		}
+		y, _ := r.m.Snapshot(id)
+		if y.OpGen != x.OpGen || r.bus.locked.attempts.Load() != 1 {
+			t.Fatalf("duplicate wraparound swap replayed PIN: opGen=%d->%d attempts=%d", x.OpGen, y.OpGen, r.bus.locked.attempts.Load())
+		}
+		nextSwap := pcsc.DiffReaderSnapshots([]pcsc.RawReader{wrapped}, []pcsc.RawReader{base})[0]
+		if err := r.m.HandleWatchEvent(ctx, nextSwap); err == nil {
+			t.Fatal("expected second PIN denial on reverse wraparound swap")
+		}
+		z, _ := r.m.Snapshot(id)
+		if z.OpGen == y.OpGen || r.bus.locked.attempts.Load() != 2 {
+			t.Fatalf("reverse wraparound swap was suppressed: opGen=%d->%d attempts=%d", y.OpGen, z.OpGen, r.bus.locked.attempts.Load())
+		}
+	})
+
+	t.Run("second_duplicate_not_suppressed", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, true, 0)
+		r.resume()
+		r.bus.lockedName = r.a.Name
+		id := r.m.Snapshots()[0].ReaderID
+		fresh := r.a
+		fresh.EventCounter += 2
+		r.set([]pcsc.RawReader{fresh}, rmCardB)
+		ev := pcsc.DiffReaderSnapshots([]pcsc.RawReader{r.a}, []pcsc.RawReader{fresh})[0]
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{fresh}); err == nil || r.bus.locked.attempts.Load() != 1 {
+			t.Fatalf("initial swap attempts=%d err=%v", r.bus.locked.attempts.Load(), err)
+		}
+		x, _ := r.m.Snapshot(id)
+		if err := r.m.HandleWatchEvent(ctx, ev); err != nil {
+			t.Fatalf("first duplicate should be consumed: %v", err)
+		}
+		if y, _ := r.m.Snapshot(id); y.OpGen != x.OpGen || r.bus.locked.attempts.Load() != 1 {
+			t.Fatalf("first duplicate was not suppressed: opGen=%d->%d attempts=%d", x.OpGen, y.OpGen, r.bus.locked.attempts.Load())
+		}
+		if err := r.m.HandleWatchEvent(ctx, ev); err == nil {
+			t.Fatal("second identical swap event must not be suppressed")
+		}
+		if z, _ := r.m.Snapshot(id); z.OpGen == x.OpGen || r.bus.locked.attempts.Load() != 2 {
+			t.Fatalf("second duplicate did not advance generation/probe: opGen=%d->%d attempts=%d", x.OpGen, z.OpGen, r.bus.locked.attempts.Load())
+		}
+	})
+
+	t.Run("evidence_reuse_after_remove_reinsert", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, true, 0)
+		r.resume()
+		r.bus.lockedName = r.a.Name
+		id := r.m.Snapshots()[0].ReaderID
+		fresh := r.a
+		fresh.EventCounter += 2
+		fresh.ATR = []byte{0x3b, 4}
+		r.set([]pcsc.RawReader{fresh}, rmCardB)
+		ev := pcsc.DiffReaderSnapshots([]pcsc.RawReader{r.a}, []pcsc.RawReader{fresh})[0]
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{fresh}); err == nil || r.bus.locked.attempts.Load() != 1 {
+			t.Fatalf("initial swap attempts=%d err=%v", r.bus.locked.attempts.Load(), err)
+		}
+		empty := fresh
+		empty.CardPresent = false
+		if err := r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardRemoved, Reader: empty}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardInserted, Reader: fresh}); err == nil || r.bus.locked.attempts.Load() != 2 {
+			t.Fatalf("reinsert probe attempts=%d err=%v", r.bus.locked.attempts.Load(), err)
+		}
+		// Simulate a second physical card reusing the same counter/ATR so it
+		// starts with full mock retries (avoiding pcsc's tries>=2 guard).
+		card2 := &stage2oCard{rmSimCard: &rmSimCard{iccidHex: rmCardB, imsi: "310280222222222"}}
+		r.bus.locked = card2
+		x, _ := r.m.Snapshot(id)
+		if err := r.m.HandleWatchEvent(ctx, ev); err == nil {
+			t.Fatal("stale-looking swap after remove/reinsert must not be suppressed")
+		}
+		if y, _ := r.m.Snapshot(id); y.OpGen == x.OpGen || card2.attempts.Load() != 1 {
+			t.Fatalf("swap after remove/reinsert was suppressed: opGen=%d->%d card2Attempts=%d", x.OpGen, y.OpGen, card2.attempts.Load())
+		}
+	})
+
+	t.Run("forced_swap_no_prev_on_active_call", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		r.resume()
+		id := r.m.Snapshots()[0].ReaderID
+		fresh := r.a
+		fresh.EventCounter += 2
+		r.set([]pcsc.RawReader{fresh}, rmCardB)
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{fresh}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.m.DialSession(ctx, r.ext, "synthetic", "15550132"); err != nil {
+			t.Fatal(err)
+		}
+		x, _ := r.m.Snapshot(id)
+		if err := r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardSwapped, Reader: fresh}); err != nil {
+			t.Fatal(err)
+		}
+		y, _ := r.m.Snapshot(id)
+		if y.OpGen == x.OpGen || y.Lease == LeaseCall {
+			t.Fatalf("forced swap without Prev did not revoke active call: opGen=%d->%d lease=%s", x.OpGen, y.OpGen, y.Lease)
+		}
+	})
+
+	t.Run("duplicate_swap_with_db_error_preserves_call", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		r.resume()
+		id := r.m.Snapshots()[0].ReaderID
+		fresh := r.a
+		fresh.EventCounter += 2
+		r.set([]pcsc.RawReader{fresh}, rmCardB)
+		ev := pcsc.DiffReaderSnapshots([]pcsc.RawReader{r.a}, []pcsc.RawReader{fresh})[0]
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{fresh}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.m.DialSession(ctx, r.ext, "synthetic", "15550132"); err != nil {
+			t.Fatal(err)
+		}
+		x, _ := r.m.Snapshot(id)
+		sqlDB, err := sql.Open("sqlite", r.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sqlDB.Close()
+		if _, err := sqlDB.Exec("CREATE TRIGGER stage2p_swap_err BEFORE UPDATE ON readers WHEN OLD.usb_path='1-9' BEGIN SELECT RAISE(ABORT,'fixture swap metadata unavailable'); END"); err != nil {
+			t.Fatal(err)
+		}
+		err = r.m.HandleWatchEvent(ctx, ev)
+		if err == nil || !strings.Contains(err.Error(), "fixture swap metadata") {
+			t.Fatalf("expected DB error from duplicate swap upsert, got %v", err)
+		}
+		y, _ := r.m.Snapshot(id)
+		if !y.Registered || y.OpGen != x.OpGen || y.Lease != LeaseCall {
+			t.Fatalf("duplicate swap with DB error disturbed active call: opGen=%d->%d lease=%s reg=%v", x.OpGen, y.OpGen, y.Lease, y.Registered)
+		}
+	})
+
+	t.Run("duplicate_swap_after_unchanged_sync", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, true, 0)
+		r.resume()
+		r.bus.lockedName = r.a.Name
+		id := r.m.Snapshots()[0].ReaderID
+		fresh := r.a
+		fresh.EventCounter += 2
+		r.set([]pcsc.RawReader{fresh}, rmCardB)
+		ev := pcsc.DiffReaderSnapshots([]pcsc.RawReader{r.a}, []pcsc.RawReader{fresh})[0]
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{fresh}); err == nil || r.bus.locked.attempts.Load() != 1 {
+			t.Fatalf("initial swap attempts=%d err=%v", r.bus.locked.attempts.Load(), err)
+		}
+		if err := r.m.SyncSnapshot(ctx, []pcsc.RawReader{fresh}); err != nil {
+			t.Fatalf("unchanged sync failed: %v", err)
+		}
+		x, _ := r.m.Snapshot(id)
+		if err := r.m.HandleWatchEvent(ctx, ev); err != nil {
+			t.Fatalf("delayed duplicate swap failed: %v", err)
+		}
+		y, _ := r.m.Snapshot(id)
+		if y.OpGen != x.OpGen || r.bus.locked.attempts.Load() != 1 {
+			t.Fatalf("duplicate swap after unchanged sync replayed PIN: opGen=%d->%d attempts=%d", x.OpGen, y.OpGen, r.bus.locked.attempts.Load())
+		}
+	})
+}
