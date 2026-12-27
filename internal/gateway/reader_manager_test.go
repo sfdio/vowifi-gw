@@ -6433,3 +6433,560 @@ func TestStage2NBarrierReservationInterleavings(t *testing.T) {
 		}
 	})
 }
+
+// stage2oCard never accepts a PIN and counts only data-bearing VERIFY commands.
+type stage2oCard struct {
+	*rmSimCard
+	attempts atomic.Int32
+}
+
+func (c *stage2oCard) Transmit(cmd []byte) ([]byte, error) {
+	if len(cmd) >= 5 && cmd[1] == 0x20 {
+		if len(cmd) > 5 {
+			c.attempts.Add(1)
+		}
+		return []byte{0x63, 0xc3 - byte(c.attempts.Load())}, nil
+	}
+	return c.rmSimCard.Transmit(cmd)
+}
+
+type stage2oBus struct {
+	*rmBackend
+	lockedName string
+	locked     *stage2oCard
+}
+
+func (b *stage2oBus) Open(ctx context.Context, name string) (pcsc.Card, error) {
+	if b.locked != nil && name == b.lockedName {
+		return b.locked, nil
+	}
+	return b.rmBackend.Open(ctx, name)
+}
+
+type stage2oRig struct {
+	path string
+	db   *store.V2Store
+	m    *ReaderManager
+	bus  *stage2oBus
+	a, b pcsc.RawReader
+	gate *stage2nGate
+	ext  string
+}
+
+func (r *stage2oRig) resume() {
+	select {
+	case <-r.gate.resume:
+	default:
+		close(r.gate.resume)
+	}
+}
+
+func (r *stage2oRig) wait(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.gate.pause:
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not reach cancellation gate")
+	}
+}
+
+func (r *stage2oRig) set(rows []pcsc.RawReader, first string) {
+	cards := map[string]*rmSimCard{r.b.Name: {iccidHex: rmCardB, imsi: "310280222222222"}}
+	if first != "" {
+		cards[r.a.Name] = &rmSimCard{iccidHex: first, imsi: "310280111111111"}
+	}
+	r.bus.set(rows, cards)
+}
+
+func (r *stage2oRig) delay(t *testing.T, rows []pcsc.RawReader) chan error {
+	t.Helper()
+	r.set(rows, "")
+	done := make(chan error, 1)
+	go func() { done <- r.m.SyncSnapshot(context.Background(), rows) }()
+	r.wait(t)
+	return done
+}
+
+func stage2oNew(t *testing.T, pin bool, timeout time.Duration) *stage2oRig {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "stage2o.db")
+	db, err := store.OpenV2(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	r := &stage2oRig{
+		path: path,
+		db:   db,
+		a:    pcsc.RawReader{Name: "Alpha 00 00", USBPath: "1-9", SerialNo: "AA", EventCounter: 1, CardPresent: true, ATR: []byte{0x3b, 1}},
+		b:    pcsc.RawReader{Name: "Beta 01 00", USBPath: "1-12", SerialNo: "BB", Index: 1, EventCounter: 1, CardPresent: true, ATR: []byte{0x3b, 2}},
+		gate: &stage2nGate{Context: ctx, done: make(chan struct{}), pause: make(chan struct{}), resume: make(chan struct{})},
+		bus:  &stage2oBus{rmBackend: &rmBackend{}},
+	}
+	if pin {
+		r.bus.lockedName = r.b.Name
+		r.bus.locked = &stage2oCard{rmSimCard: &rmSimCard{iccidHex: rmCardB, imsi: "310280222222222"}}
+	}
+	for _, id := range []string{rmCardA, rmCardB} {
+		card := store.SimCard{ICCID: id, AutoStart: true, ProxyMode: "direct", MCC: "310"}
+		if pin && id == rmCardB {
+			card.PIN = "1234"
+		}
+		if _, err := db.UpsertSimCard(card); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ext, err := db.CreateSIPExtension(store.SIPExtension{
+		Username: "3515", Password: "test", Enabled: true, BindType: "card", CardICCID: rmCardB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ext = ext.ID
+	r.m = NewReaderManager(db, pcsc.NewWithBackend(r.bus), ReaderManagerOptions{
+		TeardownTimeout: timeout,
+		Proxies:         &rmFakeProxy{},
+		EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+			return &rmFakeEngine{host: h}
+		},
+	})
+	t.Cleanup(func() { r.resume(); _ = r.m.Close() })
+	start := []pcsc.RawReader{r.a}
+	r.set(start, rmCardA)
+	if err := r.m.SyncSnapshot(r.gate, start); err != nil {
+		t.Fatal(err)
+	}
+	if !r.m.Snapshots()[0].Registered {
+		t.Fatal("initial A registration failed")
+	}
+	return r
+}
+
+func TestStage2OQueuedProbeFencesStaleGeneration(t *testing.T) {
+	for _, mode := range []string{"watch", "snapshot", "ordinary", "unchanged", "existing_slot_nonzero_gen"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			r := stage2oNew(t, true, 0)
+			defer r.resume()
+			emptyA := r.a
+			emptyA.CardPresent = false
+			if mode == "existing_slot_nonzero_gen" {
+				emptyB := r.b
+				emptyB.CardPresent = false
+				initRows := []pcsc.RawReader{r.a, emptyB}
+				r.set(initRows, rmCardA)
+				if err := r.m.SyncSnapshot(ctx, initRows); err != nil {
+					t.Fatal(err)
+				}
+				// Bump B's opGen above 0 while keeping it empty.
+				if err := r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardRemoved, Reader: emptyB}); err != nil {
+					t.Fatal(err)
+				}
+				idB := readerIDByKey(t, r.m, "usb:1-12#0")
+				if snap, _ := r.m.Snapshot(idB); snap.OpGen == 0 {
+					t.Fatal("expected nonzero opGen on existing slot B")
+				}
+			}
+			rows := []pcsc.RawReader{r.b, emptyA}
+			old := r.delay(t, rows)
+			id := readerIDByKey(t, r.m, "usb:1-12#0")
+			newer := append([]pcsc.RawReader(nil), rows...)
+			superseded := mode == "watch" || mode == "snapshot" || mode == "existing_slot_nonzero_gen"
+			if superseded {
+				newer[0].EventCounter += 2
+				r.set(newer, "")
+				var err error
+				if mode == "watch" {
+					es := pcsc.DiffReaderSnapshots(rows, newer)
+					if len(es) != 1 || es[0].Type != pcsc.WatchCardSwapped {
+						t.Fatalf("unexpected diff events: %v", es)
+					}
+					err = r.m.HandleWatchEvent(ctx, es[0])
+				} else {
+					err = r.m.SyncSnapshot(ctx, newer)
+				}
+				if err == nil || r.bus.locked.attempts.Load() != 1 {
+					t.Fatalf("expected one denied PIN attempt, got err=%v attempts=%d", err, r.bus.locked.attempts.Load())
+				}
+			} else if mode == "unchanged" {
+				if err := r.m.SyncSnapshot(ctx, rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, _ := r.m.Snapshot(id)
+			r.resume()
+			oldErr := <-old
+			for range 2 {
+				if err := r.m.SyncSnapshot(ctx, newer); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after, _ := r.m.Snapshot(id)
+			n := r.bus.locked.attempts.Load()
+			if n != 1 || after.Registered || (superseded && before.OpGen != after.OpGen) {
+				t.Fatalf("stale probe violation: attempts=%d triesLeft=%d opGen=%d->%d oldErr=%v",
+					n, 3-n, before.OpGen, after.OpGen, oldErr)
+			}
+		})
+	}
+
+	t.Run("watch_swap_paused_superseded", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, true, 0)
+		defer r.resume()
+		idA := readerIDByKey(t, r.m, "usb:1-9#0")
+		r.bus.lockedName = r.a.Name
+
+		swap1 := r.a
+		swap1.EventCounter = 3
+		swap1.ATR = []byte{0x3b, 3}
+		r.set([]pcsc.RawReader{swap1}, rmCardB)
+		swap1Done := make(chan error, 1)
+		go func() {
+			swap1Done <- r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardSwapped, Reader: swap1})
+		}()
+		r.wait(t)
+		afterSwap1, _ := r.m.Snapshot(idA)
+
+		swap2 := r.a
+		swap2.EventCounter = 5
+		swap2.ATR = []byte{0x3b, 5}
+		r.set([]pcsc.RawReader{swap2}, rmCardB)
+		swap2Done := make(chan error, 1)
+		go func() {
+			swap2Done <- r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardSwapped, Reader: swap2})
+		}()
+		// swap2 consumes swap1's opGen and bumps opGen once more when entering probeSlotChecked.
+		wantGen := afterSwap1.OpGen + 2
+		if !stage2dWait(t, func() bool {
+			s, _ := r.m.Snapshot(idA)
+			return s.OpGen >= wantGen
+		}) {
+			s, _ := r.m.Snapshot(idA)
+			t.Fatalf("swap2 did not enter probeSlotChecked: opGen=%d want=%d", s.OpGen, wantGen)
+		}
+		r.resume()
+		err1 := <-swap1Done
+		err2 := <-swap2Done
+		after, _ := r.m.Snapshot(idA)
+		n := r.bus.locked.attempts.Load()
+		if err1 != nil || err2 == nil || n != 1 || after.OpGen != wantGen {
+			t.Fatalf("superseded watch swap violation: err1=%v err2=%v attempts=%d opGen=%d want=%d",
+				err1, err2, n, after.OpGen, wantGen)
+		}
+	})
+}
+
+func TestStage2OExplicitRowFencesStaleSnapshot(t *testing.T) {
+	for _, mode := range []string{"watch", "snapshot", "new_slot", "genuine_empty", "omitted", "metadata_and_selector_preserved", "serial_promoted_to_usb_not_duplicated"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			r := stage2oNew(t, false, 0)
+			defer r.resume()
+			emptyA, emptyB := r.a, r.b
+			emptyA.CardPresent = false
+			emptyB.CardPresent = false
+			var origSerialBID string
+			if mode == "metadata_and_selector_preserved" {
+				emptyB.Name = "Beta Old 01 00"
+			}
+			if mode == "serial_promoted_to_usb_not_duplicated" {
+				emptyB.USBPath = ""
+				emptyB.Name = "Beta Serial 01 00"
+			}
+			if mode != "new_slot" {
+				initial := []pcsc.RawReader{r.a, emptyB}
+				r.set(initial, rmCardA)
+				if err := r.m.SyncSnapshot(ctx, initial); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "serial_promoted_to_usb_not_duplicated" {
+					origSerialBID = readerIDByKey(t, r.m, "serial:BB#0")
+				}
+			}
+			stale := []pcsc.RawReader{emptyA, emptyB}
+			if mode == "omitted" {
+				stale = stale[:1]
+			}
+			old := r.delay(t, stale)
+			fresh := []pcsc.RawReader{emptyA, r.b}
+			fresh[1].EventCounter = 2
+			if mode == "metadata_and_selector_preserved" {
+				fresh[1].Name = "Beta Fresh 01 00"
+			}
+			if mode == "serial_promoted_to_usb_not_duplicated" {
+				fresh[1].Name = "Beta USB 01 00"
+			}
+			r.set(fresh, "")
+			if mode == "metadata_and_selector_preserved" || mode == "serial_promoted_to_usb_not_duplicated" {
+				r.bus.set(fresh, map[string]*rmSimCard{fresh[1].Name: {iccidHex: rmCardB, imsi: "310280222222222"}})
+			}
+			if mode == "watch" || mode == "metadata_and_selector_preserved" {
+				es := pcsc.DiffReaderSnapshots(stale, fresh)
+				if len(es) != 1 || es[0].Type != pcsc.WatchCardInserted {
+					t.Fatalf("unexpected diff events: %v", es)
+				}
+				if err := r.m.HandleWatchEvent(ctx, es[0]); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := r.m.SyncSnapshot(ctx, fresh); err != nil {
+				t.Fatal(err)
+			}
+			id := readerIDByKey(t, r.m, "usb:1-12#0")
+			if mode == "serial_promoted_to_usb_not_duplicated" && id != origSerialBID {
+				t.Fatalf("expected in-place promotion keeping ID %s, got %s", origSerialBID, id)
+			}
+			if _, err := r.m.DialSession(ctx, r.ext, "synthetic", "15550132"); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := r.m.Snapshot(id)
+			if before.Lease != LeaseCall || !before.Registered {
+				t.Fatalf("expected live call on B, got %+v", before)
+			}
+			r.resume()
+			if err := <-old; err != nil {
+				t.Fatal(err)
+			}
+			if mode == "genuine_empty" {
+				r.set(stale, "")
+				if err := r.m.SyncSnapshot(ctx, stale); err != nil {
+					t.Fatal(err)
+				}
+				after, _ := r.m.Snapshot(id)
+				if after.Registered || after.Lease == LeaseCall || r.m.isCardOwner(id, rmCardB) {
+					t.Fatalf("genuine empty was ignored: %+v", after)
+				}
+				return
+			}
+			after, _ := r.m.Snapshot(id)
+			owned := r.m.isCardOwner(id, rmCardB)
+			if !after.Registered || before.OpGen != after.OpGen || after.Lease != LeaseCall || !owned {
+				t.Fatalf("stale explicit row disturbed B: state=%s->%s opGen=%d->%d lease=%s->%s owner=%v",
+					before.State, after.State, before.OpGen, after.OpGen, before.Lease, after.Lease, owned)
+			}
+			if mode == "metadata_and_selector_preserved" {
+				dbReader, err := r.db.GetReader(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				slot, _ := r.m.getSlot(id)
+				slot.stateMu.Lock()
+				selName := slot.selector.Name
+				slot.stateMu.Unlock()
+				if after.ReaderName != "Beta Fresh 01 00" || dbReader.ReaderName != "Beta Fresh 01 00" || selName != "Beta Fresh 01 00" {
+					t.Fatalf("stale metadata overwrote fresh state: snap=%q db=%q sel=%q", after.ReaderName, dbReader.ReaderName, selName)
+				}
+			}
+			if mode == "serial_promoted_to_usb_not_duplicated" {
+				if after.ReaderKey != "usb:1-12#0" {
+					t.Fatalf("unexpected reader key after stale row: %s", after.ReaderKey)
+				}
+				readers, err := r.db.ListReaders()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, rr := range readers {
+					if rr.ReaderKey == "serial:BB#0" {
+						t.Fatalf("phantom serial row created by stale snapshot: %+v", rr)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("failed_observation_fenced_by_obs_seq", func(t *testing.T) {
+		ctx := context.Background()
+		r := stage2oNew(t, false, 0)
+		defer r.resume()
+		idA := readerIDByKey(t, r.m, "usb:1-9#0")
+		before, _ := r.m.Snapshot(idA)
+		sqlDB, err := sql.Open("sqlite", r.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		if _, err := sqlDB.Exec(`CREATE TRIGGER stage2o_obs_fail BEFORE UPDATE ON readers WHEN OLD.usb_path='1-9' BEGIN SELECT RAISE(ABORT,'fixture metadata write unavailable'); END`); err != nil {
+			t.Fatal(err)
+		}
+		pause, resume := make(chan struct{}), make(chan struct{})
+		defer func() {
+			select {
+			case <-resume:
+			default:
+				close(resume)
+			}
+		}()
+		r.m.mu.Lock()
+		r.m.failedObsHook = func(pcsc.RawReader, pcsc.WatchEventType) {
+			close(pause)
+			<-resume
+		}
+		r.m.mu.Unlock()
+		emptyA := r.a
+		emptyA.CardPresent = false
+		done := make(chan error, 1)
+		go func() {
+			done <- r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchCardRemoved, Reader: emptyA})
+		}()
+		select {
+		case <-pause:
+		case <-time.After(4 * time.Second):
+			t.Fatal("failedObservation did not pause")
+		}
+		if _, err := sqlDB.Exec(`DROP TRIGGER stage2o_obs_fail`); err != nil {
+			t.Fatal(err)
+		}
+		r.m.mu.Lock()
+		r.m.failedObsHook = nil
+		r.m.mu.Unlock()
+
+		// Advance obsSeq on A without bumping opGen.
+		freshA := r.a
+		freshA.Name = "Alpha Updated 00 00"
+		if err := r.m.HandleWatchEvent(ctx, pcsc.WatchEvent{Type: pcsc.WatchReaderEvidence, Reader: freshA}); err != nil {
+			t.Fatal(err)
+		}
+		close(resume)
+		err = <-done
+		if err == nil || !strings.Contains(err.Error(), "fixture metadata") {
+			t.Fatalf("expected fixture metadata error, got %v", err)
+		}
+		after, _ := r.m.Snapshot(idA)
+		if !after.Registered || after.SlotVersion != before.SlotVersion || !r.m.isCardOwner(idA, rmCardA) || after.ReaderName != "Alpha Updated 00 00" {
+			t.Fatalf("stalled failedObservation disturbed newer obsSeq: before=%+v after=%+v", before, after)
+		}
+	})
+}
+
+func TestStage2OReplugBarrierWaitRecoversOnFreshSnapshot(t *testing.T) {
+	for _, mode := range []string{"cancel_watch", "cancel_sync", "timeout_watch", "timeout_sync", "normal", "removed_again", "pre_expired_ctx_during_hw_busy", "pin_not_replayed_after_recovery"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			usePIN := mode == "pin_not_replayed_after_recovery"
+			r := stage2oNew(t, usePIN, 180*time.Millisecond)
+			defer r.resume()
+			id := r.m.Snapshots()[0].ReaderID
+			if usePIN {
+				r.bus.lockedName = r.a.Name
+			}
+			done := make(chan error, 1)
+			go func() { done <- r.m.Rescan(ctx, id) }()
+			r.wait(t)
+			empty := r.a
+			empty.CardPresent = false
+			gone := []pcsc.RawReader{empty}
+			r.set(gone, "")
+			if err := r.m.SyncSnapshot(ctx, gone); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "normal" {
+				r.resume()
+				<-done
+			}
+			now := r.a
+			now.EventCounter = 3
+			rows := []pcsc.RawReader{now}
+			r.set(rows, rmCardB)
+			request := ctx
+			switch mode {
+			case "cancel_watch", "cancel_sync":
+				var cancel context.CancelFunc
+				request, cancel = context.WithTimeout(ctx, 70*time.Millisecond)
+				defer cancel()
+			case "pre_expired_ctx_during_hw_busy":
+				var cancel context.CancelFunc
+				request, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			var err error
+			if mode == "timeout_sync" || mode == "cancel_sync" || mode == "pre_expired_ctx_during_hw_busy" || mode == "pin_not_replayed_after_recovery" {
+				err = r.m.SyncSnapshot(request, rows)
+			} else {
+				evs := pcsc.DiffReaderSnapshots(gone, rows)
+				if len(evs) != 1 || evs[0].Type != pcsc.WatchCardInserted {
+					t.Fatalf("unexpected diff events: %v", evs)
+				}
+				err = r.m.HandleWatchEvent(request, evs[0])
+			}
+			if mode != "normal" {
+				switch mode {
+				case "cancel_watch", "cancel_sync":
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("expected deadline exceeded, got %v", err)
+					}
+				case "pre_expired_ctx_during_hw_busy":
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("expected context canceled, got %v", err)
+					}
+				default:
+					if !errors.Is(err, ErrTeardownPending) {
+						t.Fatalf("expected ErrTeardownPending, got %v", err)
+					}
+				}
+				if usePIN && r.bus.locked.attempts.Load() != 0 {
+					t.Fatalf("PIN must not be sent before hardware barrier acquired: attempts=%d", r.bus.locked.attempts.Load())
+				}
+				if mode == "removed_again" {
+					rows = gone
+					r.set(rows, "")
+					if e := r.m.SyncSnapshot(ctx, rows); e != nil {
+						t.Fatal(e)
+					}
+				}
+				r.resume()
+				<-done
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			slot, _ := r.m.getSlot(id)
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				slot.stateMu.Lock()
+				idle := slot.hwDone == nil
+				slot.stateMu.Unlock()
+				if idle {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("hardware barrier did not clear")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			for range 3 {
+				e := r.m.SyncSnapshot(ctx, rows)
+				if usePIN {
+					continue
+				}
+				if e != nil {
+					t.Fatal(e)
+				}
+			}
+			if mode == "removed_again" {
+				if s, _ := r.m.Snapshot(id); s.Registered || s.CardPresent || r.m.isCardOwner(id, rmCardA) {
+					t.Fatalf("final removal ignored: %+v", s)
+				}
+				return
+			}
+			if usePIN {
+				s, _ := r.m.Snapshot(id)
+				if r.bus.locked.attempts.Load() != 1 || s.Registered || s.ICCID != rmCardB || r.m.isCardOwner(id, rmCardA) {
+					t.Fatalf("PIN recovery violation: attempts=%d snap=%+v oldOwner=%v",
+						r.bus.locked.attempts.Load(), s, r.m.isCardOwner(id, rmCardA))
+				}
+				return
+			}
+			deadline = time.Now().Add(300 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				s, _ := r.m.Snapshot(id)
+				if s.Registered && s.ICCID == rmCardB && r.m.isCardOwner(id, rmCardB) && !r.m.isCardOwner(id, rmCardA) {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			s, _ := r.m.Snapshot(id)
+			t.Fatalf("replug recovery failed: state=%s present=%v registered=%v iccid=%q oldOwner=%v cause=%v",
+				s.State, s.CardPresent, s.Registered, s.ICCID, r.m.isCardOwner(id, rmCardA), err)
+		})
+	}
+}
