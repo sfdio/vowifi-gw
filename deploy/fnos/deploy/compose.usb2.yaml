@@ -1,0 +1,5 @@
+# 仅与 compose.self-pcscd.yaml 叠加，第二台的宿主机和容器路径一致
+services:
+  vowifi-gw-v2:
+    devices:
+      - "${VOWIFI_V2_USB_DEV_2:?请填写第二个节点}:${VOWIFI_V2_USB_DEV_2:?请填写第二个节点}"

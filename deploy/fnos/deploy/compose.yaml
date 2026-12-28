@@ -1,0 +1,80 @@
+name: vowifi-gw-v2-test
+
+# 阶段 3D 推荐方案（模式 A）：
+# - 宿主机原生 Tailscale（已确认 <NAS_TS_IPV4> 位于宿主机网络命名空间）-> network_mode: host
+# - 复用宿主机或独立服务容器提供的 pcscd socket（共享模式：缺失即失败退出，绝不自启第二套 pcscd）
+# - 严禁与旧版同时操作同一批读卡器；首次启动前必须先运行 scripts/nas-precheck-readonly.sh 与 validate-v2-env.sh
+# - 切勿添加 VOWIFI_V2_SIM_SCENARIO / VOWIFI_V2_SIM_SIP_ENABLED / VOWIFI_V2_ALLOW_INSECURE_LOCAL / VOWIFI_V2_SIP_SMS_ENABLED
+
+services:
+  vowifi-gw-v2:
+    # 优先使用固定摘要 ghcr.io/sfdio/vowifi-gw@sha256:... 以确保升级与回退可精确复现
+    image: "${VOWIFI_IMAGE:?请在 .env 中填写固定摘要镜像 ghcr.io/sfdio/vowifi-gw@sha256:... 或 stage3 测试标签}"
+    pull_policy: "${VOWIFI_PULL_POLICY:-missing}"
+    container_name: vowifi-gw-v2-test
+    restart: "no"
+    stop_grace_period: 20s
+    # 宿主机拥有 Tailscale IPv4 时使用 host 网络，避免 Docker NAT 干扰 SIP/RTP；不要再混用 ports: 映射
+    network_mode: host
+    environment:
+      VOWIFI_ARCH: "v2"
+      VOWIFI_DATA_DIR: "/data"
+      VOWIFI_DB_PATH: "/data/vowifi-gw-v2.db"
+      # 仅首次在已确认全新的 V2 空目录建库时设为 true；建库后立刻改回 false 并重建容器
+      VOWIFI_V2_ALLOW_INIT_DB: "${VOWIFI_V2_ALLOW_INIT_DB:-false}"
+      VOWIFI_ADMIN_PASSWORD: "${VOWIFI_ADMIN_PASSWORD:?请在 .env 中设置独立强管理员密码 VOWIFI_ADMIN_PASSWORD}"
+      VOWIFI_LISTEN_ADDR: "${VOWIFI_TAILSCALE_IPV4:?请在 .env 中设置宿主机 Tailscale IPv4}:${VOWIFI_WEB_PORT:-18090}"
+      VOWIFI_SIP_LISTEN_IP: "${VOWIFI_TAILSCALE_IPV4:?请在 .env 中设置宿主机 Tailscale IPv4}"
+      VOWIFI_SIP_ADVERTISE_IP: "${VOWIFI_SIP_ADVERTISE_IP:-${VOWIFI_TAILSCALE_IPV4:?请在 .env 中设置宿主机 Tailscale IPv4}}"
+      VOWIFI_SIP_PORT: "${VOWIFI_SIP_PORT:-15068}"
+      VOWIFI_RTP_START: "${VOWIFI_RTP_START:-22000}"
+      VOWIFI_RTP_END: "${VOWIFI_RTP_END:-22099}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - type: bind
+        source: "${VOWIFI_V2_DATA_DIR:?请预建独立的 V2 目录}"
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${VOWIFI_V2_PCSCD_SOCKET_DIR:?请确认 PC/SC 服务目录}"
+        target: /run/pcscd
+        bind:
+          create_host_path: false
+      - "/sys/bus/usb:/sys/bus/usb:ro"
+    # 共享 pcscd fail-fast 入口：若 /run/pcscd/pcscd.comm 不存在则明确报错退出，避免仓库默认 entrypoint.sh 自启第二套 pcscd
+    entrypoint:
+      - "/bin/sh"
+      - "-eu"
+      - "-c"
+      - |
+        # 交接前验证实际挂载内容，避免校验后目录被填入。
+        case "$$VOWIFI_V2_ALLOW_INIT_DB" in
+          true)
+            for item in /data/* /data/.[!.]* /data/..?*; do
+              if [ -e "$$item" ] || [ -L "$$item" ]; then
+                echo "初次建库要求空目录，原测试库请改 false 重开" >&2
+                exit 1
+              fi
+            done ;;
+          false)
+            if [ ! -f /data/vowifi-gw-v2.db ] || [ ! -s /data/vowifi-gw-v2.db ] || [ -L /data/vowifi-gw-v2.db ]; then
+              echo "缺少可重开的独立 V2 库" >&2
+              exit 1
+            fi ;;
+          *) echo "初始化开关仅接受 true 或 false" >&2; exit 1 ;;
+        esac
+        if [ ! -d /data ] || [ ! -w /data ]; then
+          echo "[v2-start] ERROR: /data 目录不存在或不可写，拒绝启动" >&2
+          exit 1
+        fi
+        if [ ! -S /run/pcscd/pcscd.comm ]; then
+          echo "[v2-start] ERROR: 共享模式未检测到 /run/pcscd/pcscd.comm，拒绝自启第二套 pcscd" >&2
+          echo "[v2-start] 请核对宿主机或独立 pcscd 服务状态，或仅在独占硬件窗口改用 compose.self-pcscd.yaml" >&2
+          exit 1
+        fi
+        if [ ! -d /sys/bus/usb/devices ]; then
+          echo "[v2-start] WARN: /sys/bus/usb/devices 不可用，ReaderKey 可能无法解析物理 USB 端口" >&2
+        fi
+        echo "[v2-start] 共享 pcscd socket 已就绪，启动 vowifi-gw (V2 真实模式)"
+        exec /usr/local/bin/vowifi-gw

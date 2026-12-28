@@ -1,0 +1,362 @@
+name: Stage 3 Image Build (GHCR)
+
+on:
+  push:
+    branches: [feat/reader-centric-stage3]
+  workflow_dispatch:
+
+concurrency:
+  group: stage3-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-verify-publish:
+    name: Build, Verify, and Publish (linux/amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate branch and compute Stage 3 image tags
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/feat/reader-centric-stage3" ]; then
+            echo "[ERROR] This workflow only publishes from refs/heads/feat/reader-centric-stage3 (got ${GITHUB_REF})" >&2
+            exit 1
+          fi
+          SHORT_SHA="${GITHUB_SHA:0:8}"
+          TEST_TAG="ghcr.io/sfdio/vowifi-gw:stage3-test"
+          SHA_TAG="ghcr.io/sfdio/vowifi-gw:stage3-${SHORT_SHA}"
+          for t in "$TEST_TAG" "$SHA_TAG"; do
+            case "$t" in
+              *:latest|*:v[0-9]*)
+                echo "[ERROR] Refusing forbidden release/latest tag: $t" >&2
+                exit 1
+                ;;
+            esac
+          done
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "test_tag=${TEST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=${SHA_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Publishing tags: ${TEST_TAG}, ${SHA_TAG}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build linux/amd64 image locally for pre-push verification
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: vowifi-gw:stage3-ci-local
+          cache-from: type=gha
+
+      - name: Verify architecture, cleanliness, and runtime dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG="vowifi-gw:stage3-ci-local"
+          ARCH="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMG")"
+          echo "IMAGE_PLATFORM=${ARCH}"
+          test "$ARCH" = "linux/amd64"
+
+          # Verify no local .env or vowifi-gw SQLite DB was baked into image.
+          docker run --rm --entrypoint /bin/sh "$IMG" -eu -c '
+            BAD="$(find / /data /usr/local/bin -maxdepth 2 \( -name ".env" -o -name ".env.*" -o -name "vowifi-gw*.db*" \) 2>/dev/null || true)"
+            if [ -n "$BAD" ]; then
+              echo "[ERROR] Unexpected sensitive/DB file in image: $BAD" >&2
+              exit 1
+            fi
+            ls -la /usr/local/bin/vowifi-gw /usr/local/bin/sing-box /usr/local/bin/lpac /usr/local/bin/entrypoint.sh
+            sh -n /usr/local/bin/entrypoint.sh
+            echo "--- sing-box version ---"
+            /usr/local/bin/sing-box version | head -n 3
+            echo "--- lpac version ---"
+            LPAC_APDU=stdio LPAC_HTTP=stdio /usr/local/bin/lpac version
+            echo "--- pcscd version ---"
+            pcscd --version
+            echo "--- debian runtime packages ---"
+            dpkg-query -W libpcsclite1 libccid libvo-amrwbenc0 libopencore-amrwb0
+            echo "--- ldd vowifi-gw ---"
+            LDD_OUT="$(ldd /usr/local/bin/vowifi-gw)"
+            echo "$LDD_OUT" | grep -E "pcsclite|amr"
+            echo "$LDD_OUT" | grep -q "libpcsclite"
+            echo "$LDD_OUT" | grep -q "libvo-amrwbenc"
+            echo "$LDD_OUT" | grep -q "libopencore-amrwb"
+            echo "PRE_PUSH_DEPS_CHECK=OK"
+          '
+
+      - name: Verify V2 temp DB init, ready signal, SIP SMS default OFF, SIGTERM exit, and reopen
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMG="vowifi-gw:stage3-ci-local"
+          TMP_DIR="$(mktemp -d)"
+          COOKIE_JAR="$(mktemp)"
+          PW="Stage3CISmokePass2026!"
+          C_NEG="vowifi-gw-ci-neg"
+          C_INIT="vowifi-gw-ci-init"
+          C_REOPEN="vowifi-gw-ci-reopen"
+
+          cleanup() {
+            docker rm -f "$C_NEG" "$C_INIT" "$C_REOPEN" >/dev/null 2>&1 || true
+            rm -rf "$TMP_DIR" "$COOKIE_JAR"
+          }
+          trap cleanup EXIT
+
+          chmod 0777 "$TMP_DIR"
+
+          # Negative check: missing DB with ALLOW_INIT_DB=false must fail without creating DB.
+          set +e
+          docker run --rm --name "$C_NEG" \
+            -v "${TMP_DIR}:/data" \
+            -e VOWIFI_ARCH=v2 \
+            -e VOWIFI_DATA_DIR=/data \
+            -e VOWIFI_DB_PATH=/data/vowifi-gw-v2.db \
+            -e VOWIFI_V2_ALLOW_INIT_DB=false \
+            -e VOWIFI_ADMIN_PASSWORD="$PW" \
+            -e VOWIFI_LISTEN_ADDR=0.0.0.0:18090 \
+            -e VOWIFI_SIP_LISTEN_IP=127.0.0.1 \
+            -e VOWIFI_SIP_PORT=15068 \
+            -e VOWIFI_RTP_START=22000 \
+            -e VOWIFI_RTP_END=22099 \
+            --entrypoint /usr/local/bin/vowifi-gw \
+            "$IMG" >/tmp/ci-neg.log 2>&1
+          NEG_RC=$?
+          set -e
+          echo "NEG_MISSING_DB_EXIT=${NEG_RC}"
+          test "$NEG_RC" -ne 0
+          test ! -e "${TMP_DIR}/vowifi-gw-v2.db"
+          grep -q "does not exist" /tmp/ci-neg.log
+          echo "NEG_MISSING_DB_REFUSED=OK"
+
+          wait_ready_and_verify() {
+            local cname="$1" phase="$2"
+            local ready=0
+            for _ in $(seq 1 40); do
+              if docker logs "$cname" 2>&1 | grep -q "vowifi-gw v2 ready"; then
+                if curl -fsS http://127.0.0.1:18090/api/health 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True and d.get("arch")=="v2"'; then
+                  ready=1
+                  break
+                fi
+              fi
+              sleep 0.5
+            done
+            if [ "$ready" -ne 1 ]; then
+              echo "[ERROR] ${phase}: V2 service did not become ready in time" >&2
+              docker logs "$cname" 2>&1 || true
+              exit 1
+            fi
+            echo "${phase}_READY_AND_PUBLIC_HEALTH=OK"
+
+            # Unauthenticated access to protected V2 endpoint must return 401.
+            UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18090/api/v2/sip/sms/status)"
+            echo "${phase}_UNAUTH_SIP_SMS_HTTP=${UNAUTH_CODE}"
+            test "$UNAUTH_CODE" = "401"
+
+            # Login using cookie jar (do not print password or cookie).
+            rm -f "$COOKIE_JAR"
+            curl -fsS -c "$COOKIE_JAR" -H 'Content-Type: application/json' \
+              -d "{\"password\":\"${PW}\"}" \
+              http://127.0.0.1:18090/api/auth/login >/dev/null
+
+            curl -fsS -b "$COOKIE_JAR" http://127.0.0.1:18090/api/v2/health | \
+              python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True and d.get("arch")=="v2" and d.get("sim_mode") is False; print("HEALTH_VERIFIED", d.get("arch"), "sim_mode=", d.get("sim_mode"), "version=", d.get("version"))'
+
+            curl -fsS -b "$COOKIE_JAR" http://127.0.0.1:18090/api/v2/sip/sms/status | \
+              python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("enabled") is False, d; print("SIP_SMS_DEFAULT_OFF=OK enabled=", d.get("enabled"), "sip_listening=", d.get("sip_listening"))'
+
+            # Graceful shutdown via SIGTERM.
+            docker stop -t 15 "$cname" >/dev/null
+            EXIT_CODE="$(docker inspect --format '{{.State.ExitCode}}' "$cname")"
+            echo "${phase}_SIGTERM_EXIT_CODE=${EXIT_CODE}"
+            test "$EXIT_CODE" = "0"
+            docker logs "$cname" 2>&1 | grep -q "shutting down vowifi-gw v2"
+            echo "${phase}_GRACEFUL_SHUTDOWN_LOG=OK"
+          }
+
+          # Phase 1: initialize fresh empty temp DB (ALLOW_INIT_DB=true).
+          docker run -d --name "$C_INIT" \
+            -p 127.0.0.1:18090:18090 \
+            -v "${TMP_DIR}:/data" \
+            -e VOWIFI_ARCH=v2 \
+            -e VOWIFI_DATA_DIR=/data \
+            -e VOWIFI_DB_PATH=/data/vowifi-gw-v2.db \
+            -e VOWIFI_V2_ALLOW_INIT_DB=true \
+            -e VOWIFI_ADMIN_PASSWORD="$PW" \
+            -e VOWIFI_LISTEN_ADDR=0.0.0.0:18090 \
+            -e VOWIFI_SIP_LISTEN_IP=127.0.0.1 \
+            -e VOWIFI_SIP_PORT=15068 \
+            -e VOWIFI_RTP_START=22000 \
+            -e VOWIFI_RTP_END=22099 \
+            --entrypoint /usr/local/bin/vowifi-gw \
+            "$IMG" >/dev/null
+          wait_ready_and_verify "$C_INIT" "INIT"
+          test -s "${TMP_DIR}/vowifi-gw-v2.db"
+          echo "INIT_DB_CREATED_NONEMPTY=OK"
+
+          # Phase 2: reopen existing V2 temp DB (ALLOW_INIT_DB=false).
+          docker run -d --name "$C_REOPEN" \
+            -p 127.0.0.1:18090:18090 \
+            -v "${TMP_DIR}:/data" \
+            -e VOWIFI_ARCH=v2 \
+            -e VOWIFI_DATA_DIR=/data \
+            -e VOWIFI_DB_PATH=/data/vowifi-gw-v2.db \
+            -e VOWIFI_V2_ALLOW_INIT_DB=false \
+            -e VOWIFI_ADMIN_PASSWORD="$PW" \
+            -e VOWIFI_LISTEN_ADDR=0.0.0.0:18090 \
+            -e VOWIFI_SIP_LISTEN_IP=127.0.0.1 \
+            -e VOWIFI_SIP_PORT=15068 \
+            -e VOWIFI_RTP_START=22000 \
+            -e VOWIFI_RTP_END=22099 \
+            --entrypoint /usr/local/bin/vowifi-gw \
+            "$IMG" >/dev/null
+          wait_ready_and_verify "$C_REOPEN" "REOPEN"
+          echo "V2_RUNTIME_SMOKE_ALL_PASSED=OK"
+
+      - name: Validate deploy/fnos Compose templates with real Docker Compose v2
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose version
+          for sh in deploy/fnos/scripts/*.sh; do
+            bash -n "$sh"
+            test -x "$sh"
+          done
+          python3 - <<'PY'
+          import os, subprocess, tempfile
+          from pathlib import Path
+
+          val = Path("deploy/fnos/scripts/validate-v2-env.sh").resolve()
+          secret = "SyntheticComposeCheckPW99"
+          pin_img = "ghcr.io/sfdio/vowifi-gw@sha256:" + ("a" * 64)
+
+          with tempfile.TemporaryDirectory() as td:
+              tp = Path(td)
+              old_d, new_d, pc_d = tp / "old", tp / "new", tp / "pc"
+              for d in (old_d, new_d, pc_d):
+                  d.mkdir()
+              base_env = {"PATH": os.environ["PATH"], "HOME": td, "LC_ALL": "C.UTF-8"}
+
+              def check(kv, mode, expect_ok, extra=None):
+                  ep = tp / "test.env"
+                  ep.write_text("".join(f"{k}={v}\n" for k, v in kv), encoding="utf-8")
+                  r = subprocess.run(
+                      ["bash", str(val), "--env-file", str(ep), "--mode", mode, "--old-data-dir", str(old_d)],
+                      env={**base_env, **(extra or {})},
+                      text=True, capture_output=True, timeout=20,
+                  )
+                  assert secret not in r.stdout + r.stderr, "secret leaked!"
+                  assert (r.returncode == 0) == expect_ok, f"mode={mode} expect={expect_ok} got={r.returncode}\nSTDOUT:{r.stdout}\nSTDERR:{r.stderr}"
+                  return r
+
+              common = [
+                  ("VOWIFI_IMAGE", pin_img),
+                  ("VOWIFI_PULL_POLICY", "missing"),
+                  ("VOWIFI_ARCH", "v2"),
+                  ("VOWIFI_V2_DATA_DIR", str(new_d)),
+                  ("VOWIFI_V2_ALLOW_INIT_DB", "true"),
+                  ("VOWIFI_ADMIN_PASSWORD", secret),
+                  ("VOWIFI_TAILSCALE_IPV4", "100.80.7.9"),
+                  ("VOWIFI_V2_PCSCD_SOCKET_DIR", str(pc_d)),
+              ]
+              # 4 valid modes
+              r1 = check(common, "shared-pcscd", True)
+              print("COMPOSE_OK shared-pcscd:", r1.stdout.splitlines()[0])
+              r2 = check(common + [("VOWIFI_V2_USB_DEV_1", "/dev/bus/usb/003/123")], "self-pcscd", True)
+              print("COMPOSE_OK self-pcscd-single:", r2.stdout.splitlines()[0])
+              r3 = check(common + [("VOWIFI_V2_USB_DEV_1", "/dev/bus/usb/003/123"), ("VOWIFI_V2_USB_DEV_2", "/dev/bus/usb/003/124")], "self-pcscd", True)
+              print("COMPOSE_OK self-pcscd-dual:", r3.stdout.splitlines()[0])
+              r4 = check(common + [("VOWIFI_TAILSCALE_CONTAINER", "ts-kernel")], "tailscale-isolated", True)
+              print("COMPOSE_OK tailscale-isolated:", r4.stdout.splitlines()[0])
+
+              # Negative controls: inherited data dir, inherited image, :latest, duplicate USB
+              check(common, "shared-pcscd", False, extra={"VOWIFI_V2_DATA_DIR": str(old_d)})
+              check(common, "shared-pcscd", False, extra={"VOWIFI_IMAGE": "ghcr.io/sfdio/vowifi-gw:stage3-test"})
+              check([("VOWIFI_IMAGE", "ghcr.io/sfdio/vowifi-gw:latest")] + common[1:], "shared-pcscd", False)
+              check(common + [("VOWIFI_V2_USB_DEV_1", "/dev/bus/usb/003/123"), ("VOWIFI_V2_USB_DEV_2", "/dev/bus/usb/003/123")], "self-pcscd", False)
+              print("DEPLOY_FNOS_COMPOSE_V2_VALIDATION=ALL_PASSED")
+          PY
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/amd64 Stage 3 image to GHCR
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ steps.meta.outputs.test_tag }}
+            ${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify actual GHCR pull by digest and tags
+        shell: bash
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TEST_TAG: ${{ steps.meta.outputs.test_tag }}
+          SHA_TAG: ${{ steps.meta.outputs.sha_tag }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          DIGEST_REF="ghcr.io/sfdio/vowifi-gw@${DIGEST}"
+
+          # Remove local CI build image so verification must actually pull from GHCR.
+          docker rmi -f vowifi-gw:stage3-ci-local || true
+          docker pull "$DIGEST_REF"
+          docker pull "$SHA_TAG"
+          docker pull "$TEST_TAG"
+
+          PULLED_ARCH="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$DIGEST_REF")"
+          echo "PULLED_PLATFORM=${PULLED_ARCH}"
+          test "$PULLED_ARCH" = "linux/amd64"
+
+          DIGEST_ID="$(docker image inspect --format '{{.Id}}' "$DIGEST_REF")"
+          SHA_TAG_ID="$(docker image inspect --format '{{.Id}}' "$SHA_TAG")"
+          TEST_TAG_ID="$(docker image inspect --format '{{.Id}}' "$TEST_TAG")"
+          echo "DIGEST_REF=${DIGEST_REF}"
+          echo "DIGEST_IMAGE_ID=${DIGEST_ID}"
+          echo "SHA_TAG_IMAGE_ID=${SHA_TAG_ID}"
+          echo "TEST_TAG_IMAGE_ID=${TEST_TAG_ID}"
+          test "$DIGEST_ID" = "$SHA_TAG_ID"
+          test "$DIGEST_ID" = "$TEST_TAG_ID"
+
+          docker image inspect --format '{{json .RepoDigests}}' "$DIGEST_REF" | grep -q "$DIGEST"
+
+          docker run --rm --entrypoint /bin/sh "$DIGEST_REF" -eu -c '
+            /usr/local/bin/sing-box version | head -n 1
+            LPAC_APDU=stdio LPAC_HTTP=stdio /usr/local/bin/lpac version
+            pcscd --version | head -n 1
+          '
+          echo "GHCR_PULL_VERIFY=OK"
+
+          {
+            echo "## Stage 3 GHCR Image Published"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Platform: \`${PULLED_ARCH}\`"
+            echo "- Immutable digest ref: \`${DIGEST_REF}\`"
+            echo "- Tags:"
+            echo "  - \`${TEST_TAG}\`"
+            echo "  - \`${SHA_TAG}\`"
+            echo "- Verified: dependencies (pcsc/amrwb/libccid/pcscd/lpac/sing-box), V2 temp DB init & reopen, ready signal, SIP SMS default OFF, graceful SIGTERM exit 0, deploy/fnos Compose v2 checks, real GHCR pull by digest & tags."
+          } >> "$GITHUB_STEP_SUMMARY"
