@@ -1128,3 +1128,164 @@ func TestSharedSerialTransitionMatrix(t *testing.T) {
 		}
 	}
 }
+
+type stage3AWatchBackend struct {
+	watchFn func(ctx context.Context, prev []RawReader) ([]RawReader, error)
+	listFn  func(ctx context.Context) ([]RawReader, error)
+}
+
+func (b *stage3AWatchBackend) Available() bool { return true }
+func (b *stage3AWatchBackend) Open(context.Context, string) (Card, error) {
+	return nil, ErrNoCard
+}
+func (b *stage3AWatchBackend) ListReaders(ctx context.Context) ([]RawReader, error) {
+	return b.listFn(ctx)
+}
+func (b *stage3AWatchBackend) WatchOnce(ctx context.Context, prev []RawReader) ([]RawReader, error) {
+	return b.watchFn(ctx, prev)
+}
+
+func TestStage3AWatchSnapshotsRecoveryAndErrorPreservesPrev(t *testing.T) {
+	r1 := RawReader{Name: "Sim Reader 00 00", USBPath: "1-9", SerialNo: "S3A-1", CardPresent: true, EventCounter: 1, ATR: []byte{0x3b, 0x01}}
+	r2 := RawReader{Name: "Sim Reader 00 00", USBPath: "1-9", SerialNo: "S3A-1", CardPresent: true, EventCounter: 3, ATR: []byte{0x3b, 0x02}}
+	r3 := RawReader{Name: "Sim Reader 00 00", USBPath: "1-9", SerialNo: "S3A-1", CardPresent: true, EventCounter: 5, ATR: []byte{0x3b, 0x03}}
+
+	var (
+		watchStep  atomic.Int32
+		listCalls  atomic.Int32
+		sampleErrs atomic.Int32
+		inCallback atomic.Bool
+		overlap    atomic.Bool
+		snapStep   atomic.Int32
+	)
+	prevOnErrRetry := make(chan []RawReader, 1)
+	recoveryDone := make(chan struct{}, 1)
+	errSeen := make(chan error, 1)
+	gotSnaps := make(chan []RawReader, 4)
+
+	b := &stage3AWatchBackend{
+		watchFn: func(ctx context.Context, prev []RawReader) ([]RawReader, error) {
+			step := watchStep.Add(1)
+			switch step {
+			case 1:
+				return []RawReader{r1}, nil
+			case 2:
+				return nil, errors.New("mock pcsc watch error")
+			case 3:
+				cp := make([]RawReader, len(prev))
+				copy(cp, prev)
+				prevOnErrRetry <- cp
+				return []RawReader{r2}, nil
+			default:
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+		},
+		listFn: func(ctx context.Context) ([]RawReader, error) {
+			listCalls.Add(1)
+			return []RawReader{r3}, nil
+		},
+	}
+
+	svc := NewWithBackend(b)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- svc.WatchSnapshots(ctx, func(prev, cur []RawReader) time.Duration {
+			if !inCallback.CompareAndSwap(false, true) {
+				overlap.Store(true)
+			}
+			defer inCallback.Store(false)
+			cp := make([]RawReader, len(cur))
+			copy(cp, cur)
+			gotSnaps <- cp
+			switch snapStep.Add(1) {
+			case 1:
+				return 0
+			case 2:
+				// Ask WatchSnapshots to perform a fresh complete ListReaders recovery sample.
+				return 35 * time.Millisecond
+			case 3:
+				recoveryDone <- struct{}{}
+				return 0
+			default:
+				return 0
+			}
+		}, func(err error) {
+			sampleErrs.Add(1)
+			select {
+			case errSeen <- err:
+			default:
+			}
+		})
+	}()
+
+	// Step 1: initial snapshot r1.
+	select {
+	case s1 := <-gotSnaps:
+		if len(s1) != 1 || s1[0].EventCounter != 1 {
+			t.Fatalf("unexpected initial snapshot: %+v", s1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial snapshot")
+	}
+
+	// Step 2: sampling error fires callback without emitting an empty snapshot.
+	select {
+	case err := <-errSeen:
+		if err == nil {
+			t.Fatal("expected non-nil sample error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sample error")
+	}
+
+	// Step 3: retry watch call receives preserved prev=[r1] (never cleared to empty).
+	select {
+	case prev := <-prevOnErrRetry:
+		if len(prev) != 1 || prev[0].EventCounter != 1 {
+			t.Fatalf("sampling error corrupted prev snapshot: %+v", prev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-error watch retry")
+	}
+	select {
+	case s2 := <-gotSnaps:
+		if len(s2) != 1 || s2[0].EventCounter != 3 {
+			t.Fatalf("unexpected second snapshot (expected r2, not empty): %+v", s2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for r2 snapshot")
+	}
+
+	// Step 4: positive recoveryDelay triggered fresh complete ListReaders snapshot r3.
+	select {
+	case <-recoveryDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ListReaders recovery snapshot")
+	}
+	select {
+	case s3 := <-gotSnaps:
+		if len(s3) != 1 || s3[0].EventCounter != 5 {
+			t.Fatalf("unexpected recovery snapshot: %+v", s3)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for r3 snapshot payload")
+	}
+
+	if listCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 ListReaders recovery call, got %d", listCalls.Load())
+	}
+	if sampleErrs.Load() != 1 {
+		t.Fatalf("expected 1 sample error, got %d", sampleErrs.Load())
+	}
+	if overlap.Load() {
+		t.Fatal("onSnapshot callbacks overlapped concurrently")
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("WatchSnapshots returned unexpected error on cancel: %v", err)
+	}
+}

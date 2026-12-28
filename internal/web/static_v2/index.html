@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f5f7fb">
+<title>设备管理 · VoWiFi Gateway</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%232259e7'/%3E%3Cpath d='M7.6 14.1q12.4-10.5 24.8 0M12.1 19.2q7.9-6.9 15.8 0M16.5 24.4q3.5-3 7 0' fill='none' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='20' cy='29.8' r='2' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login-screen" class="login-screen hidden">
+  <form id="login-form" class="login-card" autocomplete="on">
+    <div id="login-logo" class="login-brand"></div>
+    <h1>VoWiFi Gateway</h1>
+    <p class="login-sub">请输入管理员密码解锁读卡器控制台</p>
+    <label class="login-field">
+      <span class="sr-only">管理员密码</span>
+      <input id="login-password" type="password" placeholder="管理员密码" autocomplete="current-password" required>
+    </label>
+    <button id="login-btn" type="submit" class="btn accent login-submit">登录控制台</button>
+    <div id="login-error" class="login-error" role="alert"></div>
+  </form>
+</div>
+
+<div id="app-shell" class="hidden">
+  <header>
+    <div class="wrap bar">
+      <button type="button" class="plain iconbtn mobile" id="hamburger" aria-label="打开导航"></button>
+      <button type="button" class="brand plain" id="brand-btn" aria-label="VoWiFi Gateway 首页">
+        <span id="brand-logo" class="brand-logo"></span>
+        <span>VoWiFi<em> Gateway</em></span>
+      </button>
+      <nav id="nav" aria-label="主要功能"></nav>
+      <div class="tools">
+        <span class="demo hidden" id="sim-badge"></span>
+        <span class="vline hidden" id="sim-vline"></span>
+        <button type="button" class="plain iconbtn" id="theme-btn" aria-label="切换深浅主题" title="切换深浅主题"></button>
+        <button type="button" class="plain iconbtn hidden" id="logout-btn" aria-label="退出登录" title="退出登录"></button>
+      </div>
+    </div>
+  </header>
+  <main id="main" class="wrap"></main>
+  <dialog id="drawer"><div id="detail"></div></dialog>
+  <div id="snack" role="status" aria-live="polite"></div>
+</div>
+
+<script src="/icons.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

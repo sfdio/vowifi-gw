@@ -840,6 +840,99 @@ func (s *Service) Watch(ctx context.Context, onEvent func(WatchEvent)) error {
 	return nil
 }
 
+// WatchSnapshots delivers ordered complete raw reader snapshots from a single
+// serial watch loop on the service backend. When onSnapshot returns a positive
+// recoveryDelay, the next iteration waits for that delay (interruptible by ctx)
+// and requests a fresh complete snapshot from the same backend without
+// fabricating RawReader values from ReaderInfo. Sampling errors never clear prev
+// and never look like an empty snapshot list.
+func (s *Service) WatchSnapshots(
+	ctx context.Context,
+	onSnapshot func(prev, cur []RawReader) (recoveryDelay time.Duration),
+	onSampleError func(err error),
+) error {
+	if s == nil || s.backend == nil {
+		return ErrUnavailable
+	}
+	var (
+		prev            []RawReader
+		recoveryDelay   time.Duration
+		sampleFailCount int
+	)
+	waitTimer := func(d time.Duration) bool {
+		if d <= 0 {
+			return ctx.Err() == nil
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		}
+	}
+	sampleBackoff := func(attempt int) time.Duration {
+		switch {
+		case attempt <= 1:
+			return 200 * time.Millisecond
+		case attempt == 2:
+			return 500 * time.Millisecond
+		case attempt == 3:
+			return time.Second
+		case attempt == 4:
+			return 2 * time.Second
+		default:
+			return 5 * time.Second
+		}
+	}
+	for ctx.Err() == nil {
+		if recoveryDelay > 0 {
+			if !waitTimer(recoveryDelay) {
+				return nil
+			}
+		}
+		var (
+			cur []RawReader
+			err error
+		)
+		if recoveryDelay > 0 {
+			cur, err = s.backend.ListReaders(ctx)
+		} else if wb, ok := s.backend.(WatchBackend); ok {
+			cur, err = wb.WatchOnce(ctx, prev)
+		} else {
+			cur, err = s.backend.ListReaders(ctx)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			sampleFailCount++
+			s.InvalidateCache()
+			if onSampleError != nil {
+				onSampleError(err)
+			}
+			if !waitTimer(sampleBackoff(sampleFailCount)) {
+				return nil
+			}
+			continue
+		}
+		sampleFailCount = 0
+		var nextDelay time.Duration
+		if onSnapshot != nil {
+			nextDelay = onSnapshot(prev, cur)
+		}
+		prev = cur
+		recoveryDelay = nextDelay
+		if _, isWatch := s.backend.(WatchBackend); !isWatch && recoveryDelay == 0 {
+			if !waitTimer(time.Second) {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
 // ProbeReader performs a non-destructive read of USIM + ISIM identity files on
 // the selected reader and restores ADF.USIM selection before releasing the lock.
 func (s *Service) ProbeReader(ctx context.Context, sel Selector, pin string) (ReaderInfo, error) {
