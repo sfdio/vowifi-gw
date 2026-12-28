@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/sfdio/vowifi-gw/internal/gateway"
+	"github.com/sfdio/vowifi-gw/internal/proxy"
 	"github.com/sfdio/vowifi-gw/internal/simdev"
 	"github.com/sfdio/vowifi-gw/internal/store"
 	"github.com/sfdio/vowifi-gw/internal/v2runtime"
@@ -37,6 +38,7 @@ type V2Config struct {
 	Sim                *simdev.Harness
 	Observer           *v2runtime.Observer
 	SIPSMS             *v2runtime.SIPSMSEngine
+	Proxies            *proxy.Manager
 }
 
 // ValidateV2AuthConfig enforces V2 authentication safety: empty password is
@@ -180,6 +182,7 @@ func (s *V2Server) Handler() http.Handler {
 
 	s.registerStage3BRoutes(api)
 	s.registerStage3CSIPSMSRoutes(api)
+	s.registerStage3DProxyRoutes(api)
 
 	if s.cfg.SimMode && s.cfg.Sim != nil {
 		api.HandleFunc("GET /api/v2/sim/scenarios", s.handleV2ListScenarios)

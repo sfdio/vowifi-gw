@@ -2491,6 +2491,9 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 	if probeErr == nil && strings.TrimSpace(probed.Error) != "" {
 		probeErr = errors.New(probed.Error)
 	}
+	if probeErr == nil && probed.PINEnabled != nil && *probed.PINEnabled {
+		probeErr = errors.New("gateway: SIM still requires PIN verification")
+	}
 	if probeErr == nil && strings.TrimSpace(probed.IMSI) == "" {
 		probeErr = errors.New("gateway: missing live USIM identity")
 	}
@@ -2501,9 +2504,6 @@ func (m *ReaderManager) startVerifiedCard(opCtx context.Context, s *readerSlot, 
 		if cachedPLMN != "" && !strings.HasPrefix(probed.IMSI, cachedPLMN) {
 			probeErr = errors.New("gateway: live IMSI conflicts with cached network code and EF.AD is unavailable")
 		}
-	}
-	if probeErr == nil && probed.PINEnabled != nil && *probed.PINEnabled {
-		probeErr = errors.New("gateway: SIM still requires PIN verification")
 	}
 	pCancel()
 	if opCtx.Err() != nil {

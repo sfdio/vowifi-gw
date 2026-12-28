@@ -3536,6 +3536,120 @@ func TestStage2IBlockedCardRejectsStartAndProbeBoundReader(t *testing.T) {
 	})
 }
 
+type pin63CxSim struct {
+	*rmSimCard
+	fcpUSIM    []byte
+	imsiDenied bool
+}
+
+func (c *pin63CxSim) Transmit(p []byte) ([]byte, error) {
+	if len(p) >= 4 && p[1] == 0xA4 && p[2] == 0x04 && p[3] == 0x04 {
+		if len(c.fcpUSIM) > 0 {
+			return append(append([]byte(nil), c.fcpUSIM...), 0x90, 0x00), nil
+		}
+		return []byte{0x90, 0x00}, nil
+	}
+	if len(p) == 5 && p[1] == 0x20 {
+		return []byte{0x63, 0xC3}, nil
+	}
+	if c.imsiDenied && len(p) > 1 && p[1] == 0xB0 && c.selEF == 0x6F07 {
+		return []byte{0x69, 0x82}, nil
+	}
+	return c.rmSimCard.Transmit(p)
+}
+
+type pin63CxBackend struct {
+	*rmBackend
+	sim *pin63CxSim
+}
+
+func (b *pin63CxBackend) Open(context.Context, string) (pcsc.Card, error) { return b.sim, nil }
+
+func TestStage3DPIN1Disabled63CxOnReaderManager(t *testing.T) {
+	fcpDisabled, _ := hex.DecodeString("620ec60c90016083010183018183010a")
+	fcpEnabled, _ := hex.DecodeString("620ec60c9001e083010183018183010a")
+
+	t.Run("fcp_c6_disabled_63c3_starts_engine", func(t *testing.T) {
+		v, err := store.OpenV2(filepath.Join(t.TempDir(), "sim.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		_, err = v.UpsertSimCard(store.SimCard{ICCID: rmCardA, ProxyMode: "direct", AutoStart: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &pin63CxBackend{&rmBackend{readers: []pcsc.RawReader{stage2iReader("1-9")}}, &pin63CxSim{rmSimCard: &rmSimCard{iccidHex: rmCardA}, fcpUSIM: fcpDisabled}}
+		var starts atomic.Int32
+		m := NewReaderManager(v, pcsc.NewWithBackend(b), ReaderManagerOptions{
+			Proxies: &rmFakeProxy{},
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+				return &rmFakeEngine{host: h, startHook: func(string) error { starts.Add(1); return nil }}
+			},
+		})
+		defer m.Close()
+		if err := m.SyncSnapshot(context.Background(), b.readers); err != nil {
+			t.Fatal(err)
+		}
+		sn := m.Snapshots()[0]
+		if starts.Load() != 1 || !sn.Registered || sn.State != StateReady {
+			t.Fatalf("expected FCP 0xC6 disabled + 63 C3 to start, got snap=%+v starts=%d", sn, starts.Load())
+		}
+	})
+
+	t.Run("fcp_c6_enabled_63c3_refused_with_pin_error", func(t *testing.T) {
+		v, err := store.OpenV2(filepath.Join(t.TempDir(), "sim.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		_, err = v.UpsertSimCard(store.SimCard{ICCID: rmCardA, ProxyMode: "direct", AutoStart: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &pin63CxBackend{&rmBackend{readers: []pcsc.RawReader{stage2iReader("1-9")}}, &pin63CxSim{rmSimCard: &rmSimCard{iccidHex: rmCardA}, fcpUSIM: fcpEnabled, imsiDenied: true}}
+		var starts atomic.Int32
+		m := NewReaderManager(v, pcsc.NewWithBackend(b), ReaderManagerOptions{
+			Proxies: &rmFakeProxy{},
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+				return &rmFakeEngine{host: h, startHook: func(string) error { starts.Add(1); return nil }}
+			},
+		})
+		defer m.Close()
+		_ = m.SyncSnapshot(context.Background(), b.readers)
+		sn := m.Snapshots()[0]
+		if starts.Load() != 0 || sn.Registered || sn.State != StateError || !strings.Contains(sn.LastError, "SIM still requires PIN verification") {
+			t.Fatalf("expected FCP 0xC6 enabled + 63 C3 refused with PIN error, got snap=%+v starts=%d", sn, starts.Load())
+		}
+	})
+
+	t.Run("no_fcp_c6_63c3_refused_with_pin_error", func(t *testing.T) {
+		v, err := store.OpenV2(filepath.Join(t.TempDir(), "sim.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		_, err = v.UpsertSimCard(store.SimCard{ICCID: rmCardA, ProxyMode: "direct", AutoStart: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &pin63CxBackend{&rmBackend{readers: []pcsc.RawReader{stage2iReader("1-9")}}, &pin63CxSim{rmSimCard: &rmSimCard{iccidHex: rmCardA}}}
+		var starts atomic.Int32
+		m := NewReaderManager(v, pcsc.NewWithBackend(b), ReaderManagerOptions{
+			Proxies: &rmFakeProxy{},
+			EngineFactory: func(h mobilecore.Host) VoWiFiEngine {
+				return &rmFakeEngine{host: h, startHook: func(string) error { starts.Add(1); return nil }}
+			},
+		})
+		defer m.Close()
+		_ = m.SyncSnapshot(context.Background(), b.readers)
+		sn := m.Snapshots()[0]
+		if starts.Load() != 0 || sn.Registered || sn.State != StateError || !strings.Contains(sn.LastError, "SIM still requires PIN verification") {
+			t.Fatalf("expected no FCP 0xC6 + 63 C3 refused with PIN error, got snap=%+v starts=%d", sn, starts.Load())
+		}
+	})
+}
+
 func stage2jCard(t *testing.T, v *store.V2Store, id string) {
 	t.Helper()
 	_, err := v.UpsertSimCard(store.SimCard{ICCID: id, MCC: "310", ProxyMode: "direct", AutoStart: true})

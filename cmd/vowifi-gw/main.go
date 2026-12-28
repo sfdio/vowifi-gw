@@ -439,6 +439,7 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 		Sim:                simH,
 		Observer:           obs,
 		SIPSMS:             sipSMS,
+		Proxies:            pxMgr,
 	}, st, rm, logger)
 	if err != nil {
 		if sipSrv != nil {

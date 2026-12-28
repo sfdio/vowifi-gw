@@ -42,6 +42,12 @@
     callFilter: 'all', // 'all' | 'unassigned'
     sipExtensions: [],
     sipSMS: null,
+    proxies: [],
+    proxyStatus: null,
+    countryExits: {},
+    proxyImportText: '',
+    newExitCountry: '',
+    newExitProxyID: '',
     scenarios: [],
     currentScenario: 0,
     lastSyncLabel: '—',
@@ -392,6 +398,11 @@
       jobs.push(apiJSON('/api/v2/calls' + cq));
       jobs.push(apiJSON('/api/v2/sip/extensions'));
       jobs.push(apiJSON('/api/v2/sip/sms/status'));
+    } else if (reqPage === 4) {
+      jobs.push(apiJSON('/api/v2/proxies'));
+      jobs.push(apiJSON('/api/v2/country-exits'));
+    } else if (reqPage === 0) {
+      jobs.push(apiJSON('/api/v2/proxies'));
     }
     Promise.all(jobs).then((results) => {
       if (seq < state.appliedSeq) return;
@@ -412,6 +423,13 @@
         state.calls = Array.isArray(results[4].items) ? results[4].items : [];
         state.sipExtensions = Array.isArray(results[5].items) ? results[5].items : [];
         state.sipSMS = results[6] || null;
+      } else if (reqPage === 4 && state.page === 4 && results[4] && results[5]) {
+        state.proxyStatus = results[4].status || null;
+        state.proxies = Array.isArray(results[4].items) ? results[4].items : [];
+        state.countryExits = (results[5].exits && typeof results[5].exits === 'object') ? results[5].exits : {};
+      } else if (reqPage === 0 && results[4]) {
+        state.proxyStatus = results[4].status || null;
+        state.proxies = Array.isArray(results[4].items) ? results[4].items : [];
       }
       state.lastSyncLabel = fmtTime(readersRes.generated_at || health.generated_at);
       state.loadError = '';
@@ -755,8 +773,12 @@
     } else if (state.page === 3) {
       const actCnt = state.readers.filter((r) => r.runtime && r.runtime.call && r.runtime.call.state && r.runtime.call.state !== 'idle').length;
       kicker.textContent = '活跃通话 ' + actCnt + ' 通 · 未归属话单 ' + (h.unassigned_calls || 0) + ' 条';
+    } else if (state.page === 4) {
+      const ps = state.proxyStatus || {};
+      const exitCnt = Object.keys(state.countryExits || {}).length;
+      kicker.textContent = (h.sim_mode ? '模拟环境' : (ps.running ? 'sing-box 运行中' : 'sing-box 未运行')) + ' · 节点 ' + state.proxies.length + ' 个 · 国家出口 ' + exitCnt + ' 项';
     } else {
-      kicker.textContent = '读卡器中心架构 V2 · 代理配置将在 3C 接入';
+      kicker.textContent = '读卡器中心架构 V2';
     }
 
     const actions = el('div', { class: 'right' }, [
@@ -917,14 +939,270 @@
       return renderSIPAndCallsPage();
     }
 
-    return el('div', { class: 'preview' }, [
-      titleRow('globe', '代理与出口（只读预览）'),
+    return renderProxiesPage();
+  }
+
+  function renderProxiesPage() {
+    const h = state.health || {};
+    const ps = state.proxyStatus || { available: false, running: false, active_count: 0 };
+    const wrap = el('div', { class: 'page-stack' });
+
+    const statusPanel = el('section', { class: 'card-panel' }, [
+      el('div', { class: 'card-panel-head' }, [
+        el('div', { class: 'flex sec-title-row' }, [
+          toneIcon('globe', ps.running ? 'green' : 'amber'),
+          el('h2', { text: '代理引擎状态（策略 A）' }),
+          statusPill(h.sim_mode ? '模拟模式' : (ps.running ? '运行中' : '未运行'), h.sim_mode ? 'blue' : (ps.running ? 'green' : 'amber'))
+        ]),
+        el('button', {
+          type: 'button',
+          class: 'btn sm',
+          onClick: () => scheduleRefresh()
+        }, [I.icon('refresh'), '刷新'])
+      ]),
       el('section', { class: 'group' }, el('dl', null, [
-        kvRow('运行环境', h.sim_mode ? '模拟代理出口（不启动真实 sing-box）' : '策略 A（缺出口进入 waiting_proxy）'),
-        kvRow('已配置且在线出口', state.readers.filter((r) => r.runtime && r.runtime.proxy_name).map((r) => r.display_name + ' → ' + r.runtime.proxy_name).join('、') || '暂无')
+        kvRow('sing-box', h.sim_mode ? '模拟出口（不启动真实进程）' : (ps.available ? (ps.version || '已安装') : '未检测到')),
+        kvRow('活跃入站数', String(ps.active_count || 0)),
+        ps.last_error ? kvRow('最近错误', ps.last_error) : null,
+        kvRow('在线卡出口', state.readers.filter((r) => r.runtime && r.runtime.proxy_name).map((r) => r.display_name + ' → ' + r.runtime.proxy_name).join('、') || '暂无')
       ])),
-      el('p', { class: 'help', text: '阶段 3C 将开放代理节点导入、探活及按国家自动出口映射管理。auto 模式下绝不静默回退直连。' })
+      el('p', { class: 'help', text: 'auto 模式下无匹配国家出口或节点不可用时进入 waiting_proxy，禁止静默回退直连；仅显式配置 direct 的卡片才直连。' })
     ]);
+    wrap.appendChild(statusPanel);
+
+    const importErrSlot = el('div');
+    const importTA = el('textarea', {
+      id: 'proxy-import-text',
+      class: 'form-textarea',
+      rows: 4,
+      placeholder: '每行粘贴一个分享链接（支持 vless://、vmess://、ss://、trojan://、hy2://、hysteria2://、socks5:// 等，导入后自动脱敏展示）',
+      onInput: (e) => { state.proxyImportText = e.target.value; }
+    });
+    importTA.value = state.proxyImportText || '';
+    const importForm = el('form', {
+      onSubmit: async (e) => {
+        e.preventDefault();
+        clear(importErrSlot);
+        const rawText = (state.proxyImportText || '').trim();
+        if (!rawText) {
+          importErrSlot.appendChild(el('div', { class: 'alert-box warn', text: '请先输入至少一条代理链接' }));
+          return;
+        }
+        try {
+          const res = await apiJSON('/api/v2/proxies/import', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: rawText })
+          });
+          state.proxyImportText = '';
+          importTA.value = '';
+          const errList = Array.isArray(res.errors) ? res.errors : [];
+          if (errList.length) {
+            snack('成功导入 ' + (res.imported || 0) + ' 个节点，' + errList.length + ' 行失败');
+          } else {
+            snack('已导入 ' + (res.imported || 0) + ' 个代理节点');
+          }
+          scheduleRefresh();
+        } catch (err) {
+          importErrSlot.appendChild(el('div', { class: 'alert-box err', text: err.message }));
+        }
+      }
+    }, [
+      importErrSlot,
+      el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'proxy-import-text', text: '批量导入分享链接' }), importTA]),
+      el('div', { class: 'btn-row' }, [
+        el('button', { type: 'submit', class: 'btn primary sm', text: '导入并重载' }),
+        el('button', {
+          type: 'button',
+          class: 'btn sm',
+          text: '清空输入',
+          onClick: () => { state.proxyImportText = ''; importTA.value = ''; clear(importErrSlot); }
+        })
+      ])
+    ]);
+    wrap.appendChild(el('section', { class: 'card-panel' }, [
+      el('div', { class: 'card-panel-head' }, [el('h2', { text: '导入代理节点' })]),
+      importForm
+    ]));
+
+    const listPanel = el('section', { class: 'card-panel' }, [
+      el('div', { class: 'card-panel-head' }, [el('h2', { text: '节点列表 (' + state.proxies.length + ')' })])
+    ]);
+    if (!state.proxies.length) {
+      listPanel.appendChild(el('p', { class: 'inline-note', text: '暂无代理节点。导入后可为国家代码指定自动出口，或在卡片档案中选择 fixed proxy。' }));
+    } else {
+      state.proxies.forEach((p) => {
+        const countryIn = el('input', {
+          class: 'form-input country-input',
+          type: 'text',
+          placeholder: '国家码',
+          value: p.country || ''
+        });
+        const metaParts = [
+          String(p.protocol || '').toUpperCase(),
+          p.server_display || '—',
+          p.local_port ? ('本地 :' + p.local_port) : '未分配端口',
+          p.last_latency_ms ? (p.last_latency_ms + ' ms') : null,
+          p.last_exit_ip ? ('出口 ' + p.last_exit_ip) : null
+        ].filter(Boolean).join(' · ');
+        const badges = el('span', { class: 'ext-badges' }, [
+          el('span', { class: 'badge-xs ' + (p.enabled ? 'green' : 'gray'), text: p.enabled ? '已启用' : '已停用' }),
+          p.country ? el('span', { class: 'badge-xs blue', text: p.country.toUpperCase() }) : null,
+          p.last_error ? el('span', { class: 'badge-xs gray', text: '探测异常' }) : null
+        ]);
+        listPanel.appendChild(el('div', { class: 'ext-card' }, [
+          el('div', { class: 'ext-info' }, [
+            el('div', { class: 'ext-head' }, [el('strong', { text: p.name || p.id }), badges]),
+            el('div', { class: 'inline-note', text: metaParts }),
+            el('div', { class: 'inline-note', text: p.redacted_uri || '—' }),
+            p.last_error ? el('div', { class: 'inline-note', text: '最近错误：' + p.last_error }) : null
+          ]),
+          el('div', { class: 'btn-row' }, [
+            countryIn,
+            el('button', {
+              type: 'button',
+              class: 'btn sm',
+              text: '保存国家',
+              onClick: async () => {
+                try {
+                  await apiJSON('/api/v2/proxies/' + encodeURIComponent(p.id), {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ country: countryIn.value.trim().toLowerCase() })
+                  });
+                  snack('已更新节点国家标签');
+                  scheduleRefresh();
+                } catch (err) {
+                  snack('更新失败：' + err.message);
+                }
+              }
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn sm',
+              text: p.enabled ? '停用' : '启用',
+              onClick: async () => {
+                try {
+                  await apiJSON('/api/v2/proxies/' + encodeURIComponent(p.id), {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: !p.enabled })
+                  });
+                  snack(p.enabled ? '已停用节点' : '已启用节点');
+                  scheduleRefresh();
+                } catch (err) {
+                  snack('操作失败：' + err.message);
+                }
+              }
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn sm',
+              disabled: Boolean(h.sim_mode),
+              text: '探活',
+              onClick: async () => {
+                try {
+                  const res = await apiJSON('/api/v2/proxies/' + encodeURIComponent(p.id) + '/probe', { method: 'POST' });
+                  if (res.ok) snack('探活成功：' + (res.latency_ms || 0) + ' ms · UDP ' + (res.udp_ok ? '可用' : '不可用'));
+                  else snack('探活失败：' + (res.error || '不可用'));
+                  scheduleRefresh();
+                } catch (err) {
+                  snack('探活失败：' + err.message);
+                }
+              }
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn danger sm',
+              text: '删除',
+              onClick: async () => {
+                if (!window.confirm('确认删除节点 ' + (p.name || p.id) + '？绑定该节点的卡片会保持 proxy 模式并进入 waiting_proxy，不会静默直连。')) return;
+                try {
+                  await apiJSON('/api/v2/proxies/' + encodeURIComponent(p.id), { method: 'DELETE' });
+                  snack('已删除代理节点');
+                  scheduleRefresh();
+                } catch (err) {
+                  snack('删除失败：' + err.message);
+                }
+              }
+            })
+          ])
+        ]));
+      });
+    }
+    wrap.appendChild(listPanel);
+
+    const exitPanel = el('section', { class: 'card-panel' }, [
+      el('div', { class: 'card-panel-head' }, [el('h2', { text: '国家自动出口映射（country_exits）' })])
+    ]);
+    const exits = Object.assign({}, state.countryExits || {});
+    const exitKeys = Object.keys(exits).sort();
+    const exitSelectors = [];
+    const buildProxySelect = (val, onChange) => {
+      const sel = el('select', { class: 'form-select', onChange: (e) => onChange(e.target.value) });
+      sel.appendChild(el('option', { value: '', text: '（移除映射）' }));
+      state.proxies.forEach((p) => {
+        sel.appendChild(el('option', { value: p.id, text: (p.name || p.id) + (p.country ? ' [' + p.country.toUpperCase() + ']' : '') }));
+      });
+      if (val && !state.proxies.some((p) => p.id === val)) {
+        sel.appendChild(el('option', { value: val, text: '未知节点 (' + val + ')' }));
+      }
+      sel.value = val || '';
+      return sel;
+    };
+    const draftExits = Object.assign({}, exits);
+    exitKeys.forEach((cc) => {
+      const sel = buildProxySelect(draftExits[cc], (v) => { draftExits[cc] = v; });
+      exitSelectors.push(el('div', { class: 'ext-card' }, [
+        el('div', { class: 'ext-info' }, [el('strong', { text: cc.toUpperCase() })]),
+        el('div', { class: 'exit-select-wrap' }, sel)
+      ]));
+    });
+    if (exitSelectors.length) exitSelectors.forEach((n) => exitPanel.appendChild(n));
+    else exitPanel.appendChild(el('p', { class: 'inline-note', text: '暂未配置国家自动出口。auto 模式卡片在缺少对应国家出口时会进入 waiting_proxy。' }));
+
+    const newCC = el('input', {
+      class: 'form-input',
+      type: 'text',
+      placeholder: '国家代码（如 us / ph / nz）',
+      value: state.newExitCountry || '',
+      onInput: (e) => { state.newExitCountry = e.target.value; }
+    });
+    const newPSel = buildProxySelect(state.newExitProxyID || '', (v) => { state.newExitProxyID = v; });
+    exitPanel.appendChild(el('div', { class: 'form-row-2 exit-add-row' }, [
+      el('div', { class: 'form-field' }, [el('label', { class: 'form-label', text: '新增国家代码' }), newCC]),
+      el('div', { class: 'form-field' }, [el('label', { class: 'form-label', text: '指定出口节点' }), newPSel])
+    ]));
+    exitPanel.appendChild(el('div', { class: 'btn-row' }, [
+      el('button', {
+        type: 'button',
+        class: 'btn primary sm',
+        text: '保存国家出口映射',
+        onClick: async () => {
+          const payload = {};
+          Object.keys(draftExits).forEach((k) => {
+            if (draftExits[k]) payload[k] = draftExits[k];
+          });
+          const addCode = (state.newExitCountry || '').trim().toLowerCase();
+          if (addCode && state.newExitProxyID) payload[addCode] = state.newExitProxyID;
+          try {
+            await apiJSON('/api/v2/country-exits', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ exits: payload })
+            });
+            state.newExitCountry = '';
+            state.newExitProxyID = '';
+            snack('已保存国家出口映射');
+            scheduleRefresh();
+          } catch (err) {
+            snack('保存失败：' + err.message);
+          }
+        }
+      })
+    ]));
+    wrap.appendChild(exitPanel);
+    return wrap;
   }
 
   function readyReaders() {
@@ -1286,7 +1564,7 @@
           state.query = '';
           window.scrollTo(0, 0);
           render();
-          if (idx === 2 || idx === 3) scheduleRefresh();
+          if (idx === 2 || idx === 3 || idx === 4) scheduleRefresh();
         }
       }));
     });
@@ -1789,6 +2067,7 @@
       name: c.name || '',
       autoStart: Boolean(c.auto_start),
       proxyMode: c.proxy_mode || 'auto',
+      proxyID: c.proxy_id || '',
       fallbackToReaderExt: Boolean(c.fallback_to_reader_ext),
       imei: c.imei || '',
       userAgent: c.user_agent || '',
@@ -1801,11 +2080,32 @@
     const nameIn = el('input', { id: 'pol-name', class: 'form-input', type: 'text', value: pd.name, onInput: (e) => { pd.name = e.target.value; } });
     const autoIn = el('input', { id: 'pol-auto', type: 'checkbox', checked: pd.autoStart, onChange: (e) => { pd.autoStart = e.target.checked; } });
     const fbIn = el('input', { id: 'pol-fb', type: 'checkbox', checked: pd.fallbackToReaderExt, onChange: (e) => { pd.fallbackToReaderExt = e.target.checked; } });
-    const modeSel = el('select', { id: 'pol-proxy', class: 'form-select', onChange: (e) => { pd.proxyMode = e.target.value; } }, [
+    const proxyIDSel = el('select', { id: 'pol-proxy-id', class: 'form-select', onChange: (e) => { pd.proxyID = e.target.value; } });
+    proxyIDSel.appendChild(el('option', { value: '', text: '（未指定 · 将进入 waiting_proxy）' }));
+    state.proxies.forEach((p) => {
+      proxyIDSel.appendChild(el('option', { value: p.id, text: (p.name || p.id) + (p.country ? ' [' + p.country.toUpperCase() + ']' : '') }));
+    });
+    if (pd.proxyID && !state.proxies.some((p) => p.id === pd.proxyID)) {
+      proxyIDSel.appendChild(el('option', { value: pd.proxyID, text: '未知/已删除节点 (' + pd.proxyID + ')' }));
+    }
+    proxyIDSel.value = pd.proxyID;
+    const proxyIDWrap = el('div', { class: 'form-field' + (pd.proxyMode === 'proxy' ? '' : ' hidden') }, [
+      el('label', { class: 'form-label', for: 'pol-proxy-id', text: '固定代理节点' }),
+      proxyIDSel
+    ]);
+    const modeSel = el('select', {
+      id: 'pol-proxy',
+      class: 'form-select',
+      onChange: (e) => {
+        pd.proxyMode = e.target.value;
+        proxyIDWrap.classList.toggle('hidden', pd.proxyMode !== 'proxy');
+      }
+    }, [
       el('option', { value: 'auto', text: 'auto（按国家自动匹配，缺出口等待）' }),
+      el('option', { value: 'proxy', text: 'proxy（固定指定代理节点）' }),
       el('option', { value: 'direct', text: 'direct（显式直连）' })
     ]);
-    modeSel.value = pd.proxyMode === 'direct' ? 'direct' : 'auto';
+    modeSel.value = (pd.proxyMode === 'direct' || pd.proxyMode === 'proxy') ? pd.proxyMode : 'auto';
     const imeiIn = el('input', { id: 'pol-imei', class: 'form-input', type: 'text', placeholder: '留空继承读卡器默认 IMEI', value: pd.imei, onInput: (e) => { pd.imei = e.target.value; } });
     const uaIn = el('input', { id: 'pol-ua', class: 'form-input', type: 'text', placeholder: '留空继承读卡器默认 User-Agent', value: pd.userAgent, onInput: (e) => { pd.userAgent = e.target.value; } });
     const pinIn = el('input', { id: 'pol-pin', class: 'form-input', type: 'password', placeholder: c.has_pin ? '已配置（留空不改）' : '可选 PIN', onInput: (e) => { pd.pin = e.target.value; } });
@@ -1819,6 +2119,7 @@
           name: pd.name,
           auto_start: pd.autoStart,
           proxy_mode: pd.proxyMode,
+          proxy_id: pd.proxyMode === 'proxy' ? pd.proxyID : '',
           fallback_to_reader_ext: pd.fallbackToReaderExt,
           imei: pd.imei,
           user_agent: pd.userAgent,
@@ -1860,6 +2161,7 @@
         el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'pol-proxy', text: '代理模式' }), modeSel]),
         el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'pol-pin', text: 'SIM PIN' }), pinIn])
       ]),
+      proxyIDWrap,
       el('label', { class: 'form-check' }, [autoIn, '插入此卡时自动启动 VoWiFi']),
       el('label', { class: 'form-check' }, [fbIn, '无卡绑定分机接听时回落读卡器分机']),
       c.has_pin ? el('label', { class: 'form-check' }, [clrPinIn, '清除已保存的 SIM PIN']) : null,
@@ -2060,7 +2362,7 @@
       state.query = '';
       window.scrollTo(0, 0);
       render();
-      if (idx === 2 || idx === 3) scheduleRefresh();
+      if (idx === 2 || idx === 3 || idx === 4) scheduleRefresh();
     }));
     openDrawer('功能导航', items, 'scenes', null);
   }

@@ -1289,3 +1289,148 @@ func TestStage3AWatchSnapshotsRecoveryAndErrorPreservesPrev(t *testing.T) {
 		t.Fatalf("WatchSnapshots returned unexpected error on cancel: %v", err)
 	}
 }
+
+type pinProbeCard struct {
+	selectedEF uint16
+	fcpUSIM    []byte
+	verifySW   []byte
+	imsiSW     []byte
+	verifyCmds int
+}
+
+func (c *pinProbeCard) BeginTransaction() error { return nil }
+func (c *pinProbeCard) EndTransaction() error   { return nil }
+func (c *pinProbeCard) Close() error            { return nil }
+func (c *pinProbeCard) Transmit(cmd []byte) ([]byte, error) {
+	usim := "A0000000871002FFFFFFFF8903020000"
+	switch cmd[1] {
+	case 0xA4:
+		if cmd[2] == 0x00 {
+			fid := (uint16(cmd[5]) << 8) | uint16(cmd[6])
+			c.selectedEF = fid
+			if fid == 0x2F00 {
+				return append(mustHex("621a8205422100260383022f008a01058b032f0607800200728801f0"), 0x90, 0x00), nil
+			}
+			return []byte{0x90, 0x00}, nil
+		}
+		return append(append([]byte(nil), c.fcpUSIM...), 0x90, 0x00), nil
+	case 0x20:
+		if len(cmd) > 4 && cmd[4] == 0x08 {
+			c.verifyCmds++
+			return []byte{0x63, 0xC2}, nil
+		}
+		return append([]byte(nil), c.verifySW...), nil
+	case 0xB0:
+		switch c.selectedEF {
+		case 0x2FE2:
+			return append(mustHex("98108240332219775677"), 0x90, 0x00), nil
+		case 0x6F07:
+			if len(c.imsiSW) > 0 {
+				return append([]byte(nil), c.imsiSW...), nil
+			}
+			// IMSI 515660123456789
+			return append(mustHex("085951661032547698"), 0x90, 0x00), nil
+		case 0x6FAD:
+			return []byte{0x00, 0x00, 0x00, 0x02, 0x90, 0x00}, nil
+		}
+	case 0xB2:
+		if c.selectedEF == 0x2F00 && cmd[2] == 1 {
+			b := mustHex(usim)
+			return append(append([]byte{0x61, byte(len(b) + 2), 0x4F, byte(len(b))}, b...), 0x90, 0x00), nil
+		}
+	}
+	return []byte{0x6A, 0x82}, nil
+}
+
+func TestProbeCardIdentityPIN1Disabled63Cx(t *testing.T) {
+	t.Run("fcp_c6_disabled_with_63c3_skips_verify", func(t *testing.T) {
+		cases := []struct {
+			name string
+			fcp  string
+		}{
+			{name: "with_usage_qualifier", fcp: "620bc609900100950108830101"},
+			{name: "real_card_ps_do_60", fcp: "620ec60c90016083010183018183010a"},
+			{name: "real_card_ps_do_70", fcp: "6211c60f90017083010183010a83010b830181"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				card := &pinProbeCard{
+					fcpUSIM:  mustHex(tc.fcp),
+					verifySW: []byte{0x63, 0xC3},
+				}
+				svc := NewWithBackend(&fakeBackend{
+					readers: []RawReader{{Name: "ESTK", USBPath: "1-12", CardPresent: true}},
+					card:    card,
+				})
+				info, err := svc.ProbeReader(context.Background(), Selector{USBPath: "1-12"}, "1234")
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if info.PINEnabled == nil || *info.PINEnabled {
+					t.Fatalf("expected PINEnabled=false from FCP 0xC6, got %+v", info.PINEnabled)
+				}
+				if card.verifyCmds != 0 {
+					t.Fatalf("expected VERIFY skipped when FCP 0xC6 disables PIN1, got %d", card.verifyCmds)
+				}
+				if info.IMSI != "515660123456789" || info.MCC != "515" || info.MNC != "66" {
+					t.Fatalf("unexpected identity: %+v", info)
+				}
+			})
+		}
+	})
+
+	t.Run("fcp_c6_enabled_with_63c3_stays_pin_required", func(t *testing.T) {
+		// PS_DO = 0xE0 -> bit 7 = 1 (PIN1 enabled)
+		card := &pinProbeCard{
+			fcpUSIM:  mustHex("620ec60c9001e083010183018183010a"),
+			verifySW: []byte{0x63, 0xC3},
+			imsiSW:   []byte{0x69, 0x82},
+		}
+		svc := NewWithBackend(&fakeBackend{
+			readers: []RawReader{{Name: "LOCKED", USBPath: "1-8", CardPresent: true}},
+			card:    card,
+		})
+		info, err := svc.ProbeReader(context.Background(), Selector{USBPath: "1-8"}, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if info.PINEnabled == nil || !*info.PINEnabled {
+			t.Fatalf("expected PINEnabled=true when FCP 0xC6 enables PIN1, got %+v", info.PINEnabled)
+		}
+		if info.IMSI != "" {
+			t.Fatalf("expected empty IMSI, got %q", info.IMSI)
+		}
+	})
+
+	t.Run("no_fcp_c6_63c3_stays_pin_required", func(t *testing.T) {
+		card := &pinProbeCard{
+			verifySW: []byte{0x63, 0xC3},
+		}
+		svc := NewWithBackend(&fakeBackend{
+			readers: []RawReader{{Name: "LEGACY", USBPath: "1-9", CardPresent: true}},
+			card:    card,
+		})
+		info, err := svc.ProbeReader(context.Background(), Selector{USBPath: "1-9"}, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if info.PINEnabled == nil || !*info.PINEnabled {
+			t.Fatalf("expected PINEnabled=true without FCP 0xC6, got %+v", info.PINEnabled)
+		}
+	})
+
+	t.Run("6983_blocked_stays_immediate_error", func(t *testing.T) {
+		card := &pinProbeCard{
+			fcpUSIM:  mustHex("620bc609900100950108830101"),
+			verifySW: []byte{0x69, 0x83},
+		}
+		svc := NewWithBackend(&fakeBackend{
+			readers: []RawReader{{Name: "BLOCKED", USBPath: "1-7", CardPresent: true}},
+			card:    card,
+		})
+		info, err := svc.ProbeReader(context.Background(), Selector{USBPath: "1-7"}, "")
+		if err == nil || info.PINEnabled == nil || !*info.PINEnabled || info.PINTries == nil || *info.PINTries != 0 {
+			t.Fatalf("expected immediate blocked PIN error, got info=%+v err=%v", info, err)
+		}
+	})
+}

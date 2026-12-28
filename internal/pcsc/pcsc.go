@@ -1444,10 +1444,12 @@ func probeCardIdentity(card Card, pin string, info *ReaderInfo, readICCIDFirst b
 		_ = selectAID(card, usimAID)
 	}()
 
-	if !selectAID(card, usimAID) {
+	fcp, ok := selectAIDWithFCP(card, usimAID)
+	if !ok {
 		info.Error = "failed to select ADF.USIM"
 		return nil
 	}
+	pin1Disabled, pin1Known := parseFCPPIN1Disabled(fcp)
 
 	// Check CHV1 status without burning a retry.
 	_, sw1, sw2, err := TransmitNormalized(card, []byte{0x00, 0x20, 0x00, 0x01, 0x00})
@@ -1461,26 +1463,31 @@ func probeCardIdentity(card Card, pin string, info *ReaderInfo, readICCIDFirst b
 			return errors.New(info.Error)
 		}
 		if sw1 == 0x63 && (sw2&0xF0) == 0xC0 {
-			enabled := true
 			tries := int(sw2 & 0x0F)
-			info.PINEnabled = &enabled
 			info.PINTries = &tries
-			if tries >= 2 && isValidPIN(pin) {
-				body := make([]byte, 8)
-				for i := range body {
-					body[i] = 0xFF
-				}
-				copy(body, []byte(pin))
-				cmd := append([]byte{0x00, 0x20, 0x00, 0x01, 0x08}, body...)
-				if beforePIN != nil {
-					if guardErr := beforePIN(); guardErr != nil {
-						return guardErr
+			if pin1Known && pin1Disabled {
+				enabled := false
+				info.PINEnabled = &enabled
+			} else {
+				enabled := true
+				info.PINEnabled = &enabled
+				if tries >= 2 && isValidPIN(pin) {
+					body := make([]byte, 8)
+					for i := range body {
+						body[i] = 0xFF
 					}
-				}
-				_, v1, v2, _ := TransmitNormalized(card, cmd)
-				if v1 == 0x90 && v2 == 0x00 {
-					enabled = false
-					info.PINEnabled = &enabled
+					copy(body, []byte(pin))
+					cmd := append([]byte{0x00, 0x20, 0x00, 0x01, 0x08}, body...)
+					if beforePIN != nil {
+						if guardErr := beforePIN(); guardErr != nil {
+							return guardErr
+						}
+					}
+					_, v1, v2, _ := TransmitNormalized(card, cmd)
+					if v1 == 0x90 && v2 == 0x00 {
+						enabled = false
+						info.PINEnabled = &enabled
+					}
 				}
 			}
 		} else if sw1 == 0x90 && sw2 == 0x00 {
@@ -1573,16 +1580,89 @@ func readICCID(card Card) string {
 }
 
 func selectAID(card Card, aidHex string) bool {
+	_, ok := selectAIDWithFCP(card, aidHex)
+	return ok
+}
+
+func selectAIDWithFCP(card Card, aidHex string) ([]byte, bool) {
 	aid, err := hex.DecodeString(aidHex)
 	if err != nil || len(aid) < 5 || len(aid) > 16 {
-		return false
+		return nil, false
 	}
 	cmd := make([]byte, 0, 6+len(aid))
 	cmd = append(cmd, 0x00, 0xA4, 0x04, 0x04, byte(len(aid)))
 	cmd = append(cmd, aid...)
 	cmd = append(cmd, 0x00)
-	_, sw1, _, err := TransmitNormalized(card, cmd)
-	return err == nil && sw1 == 0x90
+	fcp, sw1, _, err := TransmitNormalized(card, cmd)
+	return fcp, err == nil && sw1 == 0x90
+}
+
+// parseFCPPIN1Disabled inspects the ETSI TS 102 221 §11.1.1.3.9 PIN Status
+// Template DO (tag 0xC6) inside SELECT ADF.USIM FCP (tag 0x62).
+// In PS_DO (tag 0x90), MSB (0x80) corresponds to the first key reference DO
+// (tag 0x83); bit 0 means disabled and bit 1 means enabled.
+func parseFCPPIN1Disabled(fcp []byte) (disabled bool, known bool) {
+	if len(fcp) < 2 {
+		return false, false
+	}
+	body := fcp
+	if fcp[0] == 0x62 {
+		inner := tlvValues(fcp, 0x62)
+		if len(inner) == 0 {
+			return false, false
+		}
+		body = inner[0]
+	}
+	c6Vals := tlvValues(body, 0xC6)
+	if len(c6Vals) == 0 {
+		return false, false
+	}
+	c6 := c6Vals[0]
+	var ps []byte
+	keyIdx := 0
+	for i := 0; i+2 <= len(c6); {
+		tag := c6[i]
+		if tag == 0x00 || tag == 0xFF {
+			break
+		}
+		i++
+		length := int(c6[i])
+		i++
+		if length&0x80 != 0 {
+			cnt := length & 0x7F
+			if cnt < 1 || cnt > 2 || i+cnt > len(c6) {
+				break
+			}
+			length = 0
+			for k := 0; k < cnt; k++ {
+				length = (length << 8) | int(c6[i])
+				i++
+			}
+		}
+		if i+length > len(c6) {
+			break
+		}
+		val := c6[i : i+length]
+		i += length
+		switch tag {
+		case 0x90:
+			ps = val
+		case 0x83:
+			if len(val) == 1 && val[0] == 0x01 {
+				if len(ps) == 0 {
+					return false, false
+				}
+				psByte := keyIdx / 8
+				if psByte >= len(ps) {
+					return false, false
+				}
+				psBit := byte(0x80 >> (keyIdx % 8))
+				return (ps[psByte] & psBit) == 0, true
+			}
+			keyIdx++
+		}
+	}
+	return false, false
 }
 
 func findAIDsInDir(card Card) (usimAID, isimAID string) {

@@ -395,6 +395,9 @@ body:has(dialog[open]){overflow:hidden}
 .drawer-actions{margin-top:12px}
 .inline-note{font-size:12px;color:var(--dim)}
 .card-action-divider{border-top:1px solid var(--line2);padding-top:12px;margin-top:10px}
+.country-input{width:92px}
+.exit-select-wrap{min-width:220px;flex:1}
+.exit-add-row{margin-top:12px}
 
 @media(max-width:695px){
   .card-panel{padding:14px 15px}
