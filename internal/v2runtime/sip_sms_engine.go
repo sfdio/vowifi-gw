@@ -41,16 +41,47 @@ type SIPSMSEngineOptions struct {
 // SIPSMSDeliverySummary is a privacy-safe delivery status row exposed to WebUI
 // and status endpoints. It never carries message body, OTP code, or credentials.
 type SIPSMSDeliverySummary struct {
-	MessageIDTail string `json:"message_id_tail"`
-	Extension     string `json:"extension"`
-	CardTail      string `json:"card_tail"`
-	SensitiveOTP  bool   `json:"sensitive_otp"`
-	State         string `json:"state"`
-	Attempts      int    `json:"attempts"`
-	MaxAttempts   int    `json:"max_attempts"`
-	LastSIPStatus int    `json:"last_sip_status,omitempty"`
-	LastError     string `json:"last_error,omitempty"`
-	UpdatedAt     string `json:"updated_at"`
+	MessageIDTail       string `json:"message_id_tail"`
+	Extension           string `json:"extension"`
+	CardTail            string `json:"card_tail"`
+	SensitiveOTP        bool   `json:"sensitive_otp"`
+	State               string `json:"state"`
+	DisplayState        string `json:"display_state"`
+	NeedsReconciliation bool   `json:"needs_reconciliation"`
+	Attempts            int    `json:"attempts"`
+	MaxAttempts         int    `json:"max_attempts"`
+	LastSIPStatus       int    `json:"last_sip_status,omitempty"`
+	LastError           string `json:"last_error,omitempty"`
+	UpdatedAt           string `json:"updated_at"`
+}
+
+// BuildSIPSMSDeliverySummaries converts store records into privacy-safe UI rows
+// that clearly distinguish outcome_unknown (manual reconciliation) from failed.
+func BuildSIPSMSDeliverySummaries(recent []store.SIPDeliveryRecord) []SIPSMSDeliverySummary {
+	out := make([]SIPSMSDeliverySummary, 0, len(recent))
+	for _, r := range recent {
+		disp := r.State
+		needsRec := false
+		if r.State == "failed" && r.LastError == "outcome_unknown" {
+			disp = "outcome_unknown"
+			needsRec = true
+		}
+		out = append(out, SIPSMSDeliverySummary{
+			MessageIDTail:       maskTail(r.MessageID),
+			Extension:           r.ExtensionUsername,
+			CardTail:            maskTail(r.CardICCID),
+			SensitiveOTP:        r.SensitiveOTP,
+			State:               r.State,
+			DisplayState:        disp,
+			NeedsReconciliation: needsRec,
+			Attempts:            r.Attempts,
+			MaxAttempts:         r.MaxAttempts,
+			LastSIPStatus:       r.LastSIPStatus,
+			LastError:           r.LastError,
+			UpdatedAt:           time.UnixMilli(r.UpdatedAtMs).UTC().Format(time.RFC3339),
+		})
+	}
+	return out
 }
 
 // SIPSMSStatus describes the sanitized runtime status of RFC 3428 SIP MESSAGE.
@@ -79,6 +110,19 @@ type sipTxCached struct {
 	res        sipbridge.SIPMessageResult
 }
 
+type extScanKey struct {
+	enabledAtMs int64
+	extID       string
+	cardICCID   string
+	grantEpoch  int64
+	sinceMs     int64
+}
+
+type extScanCursor struct {
+	maxRowID int64
+	maxMsgID string
+}
+
 const maxSIPTxRecentEntries = 1024
 
 // SIPSMSEngine coordinates RFC 3428 SIP MESSAGE outbound authorization/dedup and
@@ -101,6 +145,7 @@ type SIPSMSEngine struct {
 
 	wakeCh     chan struct{}
 	dispatchMu sync.Mutex
+	extScan    map[extScanKey]extScanCursor
 
 	txMu       sync.Mutex
 	txInflight map[string]*sipTxInflight
@@ -151,6 +196,7 @@ func NewSIPSMSEngine(st *store.V2Store, rm *gateway.ReaderManager, bridge *SMSBr
 		now:        nowFn,
 		onChange:   opts.OnStateChange,
 		wakeCh:     make(chan struct{}, 1),
+		extScan:    make(map[extScanKey]extScanCursor),
 		txInflight: make(map[string]*sipTxInflight),
 		txRecent:   make(map[string]sipTxCached),
 	}
@@ -382,15 +428,36 @@ func (e *SIPSMSEngine) HandleOutboundSIPMessage(ctx context.Context, msg sipbrid
 		return out
 	}
 
+	tx := store.SIPOutboundTxRecord{
+		TxKey:       txKey,
+		ExtensionID: target.ExtensionID,
+		CardICCID:   target.CardICCID,
+		ReaderID:    target.ReaderID,
+		SlotVersion: target.SlotVersion,
+		ClientMsgID: clientMsgID,
+		Recipient:   recipient,
+		BodySHA256:  bodyHash,
+		CreatedAtMs: e.now().UTC().UnixMilli(),
+	}
+	if err := e.store.ReserveSIPOutboundTx(tx); err != nil {
+		e.logger.Warn("SIP SMS outbound transaction reservation failed",
+			"extension", msg.AuthUsername,
+			"card_tail", maskTail(target.CardICCID),
+			"error", err,
+		)
+		out := sipbridge.SIPMessageResult{StatusCode: 503, Reason: "Service Unavailable", ErrorCode: "sms_reservation_failed"}
+		finished = true
+		finish(out, false)
+		return out
+	}
+
 	res, err := e.bridge.SendSMSForResolvedTarget(ctx, target, recipient, msg.Body, clientMsgID)
 	var out sipbridge.SIPMessageResult
-	persistTx := false
 
 	switch {
 	case errors.Is(err, gateway.ErrSMSIDConflict):
 		out = sipbridge.SIPMessageResult{StatusCode: 409, Reason: "Conflict", ErrorCode: "sms_id_conflict"}
 	case res.EngineExecuted || res.Duplicate:
-		persistTx = true
 		out.DeliveryState = res.DeliveryState
 		out.MessageID = res.Message.ID
 		out.Duplicate = res.Duplicate
@@ -420,39 +487,26 @@ func (e *SIPSMSEngine) HandleOutboundSIPMessage(ctx context.Context, msg sipbrid
 		}
 	default:
 		out = mapOutboundError(err)
-		if out.StatusCode == 409 {
-			// Freeze slot-conflict outcomes for this transaction so a late
-			// retransmission never silently resolves onto a different card.
-			persistTx = true
-		}
 	}
 
-	if persistTx {
-		nowMs := e.now().UTC().UnixMilli()
-		if sErr := e.store.SaveSIPOutboundTx(store.SIPOutboundTxRecord{
-			TxKey:            txKey,
-			ExtensionID:      target.ExtensionID,
-			CardICCID:        target.CardICCID,
-			ReaderID:         target.ReaderID,
-			SlotVersion:      target.SlotVersion,
-			ClientMsgID:      clientMsgID,
-			Recipient:        recipient,
-			BodySHA256:       bodyHash,
-			SIPStatus:        out.StatusCode,
-			DeliveryState:    out.DeliveryState,
-			MessageID:        out.MessageID,
-			EngineExecuted:   res.EngineExecuted,
-			HistoryPersisted: res.HistoryPersisted,
-			ErrorCode:        out.ErrorCode,
-			CreatedAtMs:      nowMs,
-			UpdatedAtMs:      nowMs,
-		}); sErr != nil {
-			e.logger.Warn("failed to persist outbound SIP SMS tx record", "extension", msg.AuthUsername, "error", sErr)
-		}
+	tx.SIPStatus = out.StatusCode
+	tx.DeliveryState = out.DeliveryState
+	tx.MessageID = out.MessageID
+	tx.EngineExecuted = res.EngineExecuted
+	tx.HistoryPersisted = res.HistoryPersisted
+	tx.ErrorCode = out.ErrorCode
+	tx.UpdatedAtMs = e.now().UTC().UnixMilli()
+	saveErr := e.store.SaveSIPOutboundTx(tx)
+	if saveErr != nil {
+		e.logger.Warn("SIP SMS outbound final status write failed; durable unknown state retained",
+			"extension", msg.AuthUsername,
+			"card_tail", maskTail(target.CardICCID),
+			"error", saveErr,
+		)
 	}
 
 	finished = true
-	finish(out, persistTx)
+	finish(out, saveErr == nil)
 	if res.EngineExecuted {
 		e.emitChange("sms")
 	}
@@ -474,10 +528,35 @@ func mapOutboundError(err error) sipbridge.SIPMessageResult {
 	}
 }
 
+func isPermanentSIPReject(statusCode int) bool {
+	if statusCode < 400 || statusCode >= 500 {
+		return false
+	}
+	switch statusCode {
+	case 408, 480, 486, 487, 491:
+		return false
+	default:
+		return true
+	}
+}
+
+func (e *SIPSMSEngine) hasLiveOTPSince(extID, username string, arrival time.Time) bool {
+	if !e.transport.HasActiveRegistration(extID) {
+		return false
+	}
+	if live, ok := e.transport.(interface {
+		HasLiveRegistrationSince(string, string, time.Time) bool
+	}); ok {
+		return live.HasLiveRegistrationSince(extID, username, arrival)
+	}
+	return false
+}
+
 // SyncAndDispatch scans newly persisted eligible inbound SMS (since the
-// durable global enable watermark, never rowid), enqueues durable delivery rows
-// per authorized extension, and dispatches due rows with re-auth, expiry,
-// backoff, and OTP offline suppression.
+// durable global enable watermark, never persisting rowid), enqueues durable
+// delivery rows per authorized extension via bounded keyset pagination, and
+// dispatches due rows with atomic pre-send claim, re-auth, expiry, backoff,
+// and continuous-registration OTP protection.
 func (e *SIPSMSEngine) SyncAndDispatch(ctx context.Context) (int, error) {
 	if e == nil || e.store == nil || e.transport == nil {
 		return 0, nil
@@ -494,60 +573,121 @@ func (e *SIPSMSEngine) SyncAndDispatch(ctx context.Context) (int, error) {
 	}
 	nowMs := e.now().UTC().UnixMilli()
 
-	// Phase 1: enqueue eligible inbound SMS persisted after the enable watermark.
-	eligible, err := e.store.ListEligibleInboundMessagesForSIP(cfg.EnabledAtMs, cfg.EnabledExcludeIDs, 200)
+	// Phase 1: enqueue eligible inbound SMS per authorized extension with
+	// keyset pagination and an in-process verified tail shortcut.
+	snapMaxRowID, snapMaxMsgID, err := e.store.InboundMessageTail()
 	if err != nil {
 		return 0, err
 	}
-	for _, msg := range eligible {
+	exts, err := e.store.ListSMSReceivingExtensions()
+	if err != nil {
+		return 0, err
+	}
+	activeKeys := make(map[extScanKey]bool, len(exts))
+	exclude := make(map[string]bool, len(cfg.EnabledExcludeIDs))
+	for _, id := range cfg.EnabledExcludeIDs {
+		exclude[id] = true
+	}
+	const pageSize = 200
+	for _, ext := range exts {
 		if ctx != nil && ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		exts, lErr := e.store.ListSIPExtensionsForCard(msg.CardICCID)
-		if lErr != nil {
-			return 0, lErr
+		key := extScanKey{
+			enabledAtMs: cfg.EnabledAtMs,
+			extID:       ext.ID,
+			cardICCID:   ext.CardICCID,
+			grantEpoch:  ext.SMSGrantEpoch,
+			sinceMs:     ext.SMSReceiveSinceMs,
 		}
-		isOTP := IsSensitiveOTP(msg.Peer, msg.Body)
-		persistedMs := msg.PersistedAt.UnixMilli()
-		expiresAt := persistedMs + int64(cfg.TTLSeconds)*1000
-		maxAtt := cfg.MaxAttempts
-		if isOTP {
-			expiresAt = persistedMs + e.otpWindow.Milliseconds()
-			maxAtt = 1
-		}
-		for _, ext := range exts {
-			if !store.ExtensionAcceptsInboundWatermark(ext, msg) {
+		activeKeys[key] = true
+
+		var minRowID int64
+		if prev, ok := e.extScan[key]; ok {
+			if prev.maxRowID == snapMaxRowID && prev.maxMsgID == snapMaxMsgID {
 				continue
 			}
-			initState := "pending"
-			lastErr := ""
-			if nowMs >= expiresAt {
-				initState = "expired"
-				lastErr = "ttl_expired"
-			} else if isOTP && !e.transport.HasActiveRegistration(ext.ID) {
-				initState = "expired"
-				lastErr = "otp_offline_suppressed"
+			if prev.maxRowID > 0 && snapMaxRowID > prev.maxRowID {
+				idAtPrev, exists, mErr := e.store.MessageIDAtRowID(prev.maxRowID)
+				if mErr == nil && exists && idAtPrev == prev.maxMsgID {
+					minRowID = prev.maxRowID
+				}
 			}
-			_, _ = e.store.EnqueueSIPDelivery(store.SIPDeliveryRecord{
-				MessageID:         msg.ID,
-				ExtensionID:       ext.ID,
-				ExtensionUsername: ext.Username,
-				CardICCID:         msg.CardICCID,
-				GrantEpoch:        ext.SMSGrantEpoch,
-				SensitiveOTP:      isOTP,
-				State:             initState,
-				Attempts:          0,
-				MaxAttempts:       maxAtt,
-				NextAttemptAtMs:   nowMs,
-				ExpiresAtMs:       expiresAt,
-				LastError:         lastErr,
-				CreatedAtMs:       nowMs,
-				UpdatedAtMs:       nowMs,
-			})
+		}
+
+		since := cfg.EnabledAtMs
+		if ext.SMSReceiveSinceMs > since {
+			since = ext.SMSReceiveSinceMs
+		}
+		var afterMs int64 = -1
+		var afterID string
+		for {
+			eligible, pErr := e.store.ListUndispatchedSIPPageForExtension(ext.ID, ext.CardICCID, since, minRowID, afterMs, afterID, pageSize)
+			if pErr != nil {
+				return 0, pErr
+			}
+			for _, msg := range eligible {
+				if ctx != nil && ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
+				afterMs, afterID = msg.PersistedAt.UnixMilli(), msg.ID
+				if afterMs == cfg.EnabledAtMs && exclude[afterID] {
+					continue
+				}
+				if !store.ExtensionAcceptsInboundWatermark(ext, msg) {
+					continue
+				}
+				isOTP := IsSensitiveOTP(msg.Peer, msg.Body)
+				persistedMs := msg.PersistedAt.UnixMilli()
+				expiresAt := persistedMs + int64(cfg.TTLSeconds)*1000
+				maxAtt := cfg.MaxAttempts
+				if isOTP {
+					expiresAt = persistedMs + e.otpWindow.Milliseconds()
+					maxAtt = 1
+				}
+				initState := "pending"
+				lastErr := ""
+				if nowMs >= expiresAt {
+					initState = "expired"
+					lastErr = "ttl_expired"
+				} else if isOTP && !e.hasLiveOTPSince(ext.ID, ext.Username, msg.PersistedAt) {
+					initState = "expired"
+					lastErr = "otp_offline_suppressed"
+				}
+				_, enqueueErr := e.store.EnqueueSIPDelivery(store.SIPDeliveryRecord{
+					MessageID:         msg.ID,
+					ExtensionID:       ext.ID,
+					ExtensionUsername: ext.Username,
+					CardICCID:         msg.CardICCID,
+					GrantEpoch:        ext.SMSGrantEpoch,
+					SensitiveOTP:      isOTP,
+					State:             initState,
+					Attempts:          0,
+					MaxAttempts:       maxAtt,
+					NextAttemptAtMs:   nowMs,
+					ExpiresAtMs:       expiresAt,
+					LastError:         lastErr,
+					CreatedAtMs:       nowMs,
+					UpdatedAtMs:       nowMs,
+				})
+				if enqueueErr != nil {
+					return 0, enqueueErr
+				}
+			}
+			if len(eligible) < pageSize {
+				break
+			}
+		}
+		e.extScan[key] = extScanCursor{maxRowID: snapMaxRowID, maxMsgID: snapMaxMsgID}
+	}
+	for k := range e.extScan {
+		if !activeKeys[k] {
+			delete(e.extScan, k)
 		}
 	}
 
-	// Phase 2: dispatch due pending rows with live authorization re-check.
+	// Phase 2: dispatch due pending rows with atomic pre-send claim.
+	nowMs = e.now().UTC().UnixMilli()
 	due, err := e.store.ListDueSIPDeliveries(nowMs, 100)
 	if err != nil {
 		return 0, err
@@ -557,38 +697,97 @@ func (e *SIPSMSEngine) SyncAndDispatch(ctx context.Context) (int, error) {
 	changed := false
 
 	for _, d := range due {
+		nowMs = e.now().UTC().UnixMilli()
 		if ctx != nil && ctx.Err() != nil {
 			return delivered, ctx.Err()
 		}
 		if nowMs >= d.ExpiresAtMs {
-			_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "expired", d.Attempts, d.NextAttemptAtMs, d.LastSIPStatus, "ttl_expired", nil, nowMs)
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "expired", d.Attempts, d.NextAttemptAtMs, d.LastSIPStatus, "ttl_expired", nil, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
 			changed = true
 			continue
 		}
 		ext, gErr := e.store.GetSIPExtension(d.ExtensionID)
+		if gErr != nil && !errors.Is(gErr, store.ErrNotFound) {
+			return delivered, gErr
+		}
 		if gErr != nil || !ext.Enabled || ext.BindType != "card" || !ext.SMSReceiveEnabled ||
 			ext.CardICCID != d.CardICCID || ext.Username != d.ExtensionUsername || ext.SMSGrantEpoch != d.GrantEpoch {
-			_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "revoked", d.Attempts, d.NextAttemptAtMs, d.LastSIPStatus, "authorization_invalid", nil, nowMs)
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "revoked", d.Attempts, d.NextAttemptAtMs, d.LastSIPStatus, "authorization_invalid", nil, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
 			changed = true
 			continue
 		}
 		msg, mErr := e.store.GetMessageByID(d.MessageID)
-		if mErr != nil || msg.Direction != "in" || msg.Incomplete || msg.CardICCID != d.CardICCID ||
+		if mErr != nil && !errors.Is(mErr, store.ErrNotFound) {
+			return delivered, mErr
+		}
+		persisted := msg.PersistedAt.UnixMilli()
+		stale := persisted < cfg.EnabledAtMs || (persisted == cfg.EnabledAtMs && exclude[msg.ID])
+		if mErr != nil || stale || msg.Direction != "in" || msg.Incomplete || msg.CardICCID != d.CardICCID ||
 			strings.HasPrefix(strings.ToLower(msg.CardICCID), "unassigned:") {
-			_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "revoked", d.Attempts, d.NextAttemptAtMs, d.LastSIPStatus, "message_ineligible", nil, nowMs)
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "revoked", d.Attempts, d.NextAttemptAtMs, d.LastSIPStatus, "message_ineligible", nil, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
 			changed = true
 			continue
 		}
-		if d.SensitiveOTP && (d.Attempts > 0 || !e.transport.HasActiveRegistration(d.ExtensionID)) {
-			_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "expired", d.Attempts, d.NextAttemptAtMs, d.LastSIPStatus, "otp_no_offline_replay", nil, nowMs)
+		if d.SensitiveOTP {
+			if d.Attempts > 0 || !e.transport.HasActiveRegistration(d.ExtensionID) {
+				if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "expired", d.Attempts, d.NextAttemptAtMs, d.LastSIPStatus, "otp_no_offline_replay", nil, cfg.EnabledAtMs, nowMs); err != nil {
+					return delivered, err
+				}
+				changed = true
+				continue
+			}
+			if !e.hasLiveOTPSince(d.ExtensionID, d.ExtensionUsername, msg.PersistedAt) {
+				if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "expired", d.Attempts, d.NextAttemptAtMs, d.LastSIPStatus, "otp_offline_suppressed", nil, cfg.EnabledAtMs, nowMs); err != nil {
+					return delivered, err
+				}
+				changed = true
+				continue
+			}
+		} else if !e.transport.HasActiveRegistration(d.ExtensionID) {
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "pending", d.Attempts, nowMs+e.offlineIV.Milliseconds(), 0, "client_offline", nil, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
 			changed = true
 			continue
 		}
 
-		sendRes, sErr := e.transport.SendSIPMessage(ctx, d.ExtensionID, d.ExtensionUsername, msg.Peer, msg.Body, msg.ID)
+		// Atomically reserve before network I/O; no SQLite transaction spans SIP.
+		nowMs = e.now().UTC().UnixMilli()
+		claimed, claimErr := e.store.ClaimSIPDelivery(d, cfg.EnabledAtMs, nowMs)
+		if claimErr != nil {
+			return delivered, claimErr
+		}
+		if !claimed {
+			changed = true
+			continue
+		}
+
+		var sendRes sipbridge.SIPMessageSendResult
+		var sErr error
+		if d.SensitiveOTP {
+			if live, ok := e.transport.(interface {
+				SendLiveSIPMessage(context.Context, string, string, string, string, string, time.Time) (sipbridge.SIPMessageSendResult, error)
+			}); ok {
+				sendRes, sErr = live.SendLiveSIPMessage(ctx, d.ExtensionID, d.ExtensionUsername, msg.Peer, msg.Body, msg.ID, msg.PersistedAt)
+			} else {
+				sErr = sipbridge.ErrNoSIPRegistration
+			}
+		} else {
+			sendRes, sErr = e.transport.SendSIPMessage(ctx, d.ExtensionID, d.ExtensionUsername, msg.Peer, msg.Body, msg.ID)
+		}
+
+		nowMs = e.now().UTC().UnixMilli()
 		if sErr == nil {
 			delAt := nowMs
-			_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "delivered", d.Attempts+1, nowMs, sendRes.StatusCode, "", &delAt, nowMs)
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "delivered", d.Attempts+1, nowMs, sendRes.StatusCode, "", &delAt, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
 			delivered++
 			changed = true
 			e.logger.Info("SIP MESSAGE inbound delivered",
@@ -602,10 +801,13 @@ func (e *SIPSMSEngine) SyncAndDispatch(ctx context.Context) (int, error) {
 
 		if errors.Is(sErr, sipbridge.ErrNoSIPRegistration) {
 			if d.SensitiveOTP {
-				_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "expired", d.Attempts, nowMs, 0, "otp_offline_suppressed", nil, nowMs)
+				if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "expired", d.Attempts, nowMs, 0, "otp_offline_suppressed", nil, cfg.EnabledAtMs, nowMs); err != nil {
+					return delivered, err
+				}
 			} else {
-				// Offline clients do not burn retry attempts; wait for REGISTER wake or TTL expiry.
-				_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "pending", d.Attempts, nowMs+e.offlineIV.Milliseconds(), 0, "client_offline", nil, nowMs)
+				if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "pending", d.Attempts, nowMs+e.offlineIV.Milliseconds(), 0, "client_offline", nil, cfg.EnabledAtMs, nowMs); err != nil {
+					return delivered, err
+				}
 			}
 			changed = true
 			continue
@@ -616,15 +818,25 @@ func (e *SIPSMSEngine) SyncAndDispatch(ctx context.Context) (int, error) {
 			firstErr = sErr
 		}
 		if d.SensitiveOTP {
-			_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "expired", attempts, nowMs, sendRes.StatusCode, "otp_delivery_failed_no_retry", nil, nowMs)
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "expired", attempts, nowMs, sendRes.StatusCode, "otp_delivery_failed_no_retry", nil, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
+		} else if isPermanentSIPReject(sendRes.StatusCode) {
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "failed", attempts, nowMs, sendRes.StatusCode, fmt.Sprintf("sip_permanent_%d", sendRes.StatusCode), nil, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
 		} else if attempts >= d.MaxAttempts {
-			_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "failed", attempts, nowMs, sendRes.StatusCode, "max_attempts_reached", nil, nowMs)
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "failed", attempts, nowMs, sendRes.StatusCode, "max_attempts_reached", nil, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
 		} else {
 			backoff := e.baseBack << (attempts - 1)
 			if backoff > e.maxBack || backoff <= 0 {
 				backoff = e.maxBack
 			}
-			_ = e.store.UpdateSIPDeliveryOutcome(d.MessageID, d.ExtensionID, "pending", attempts, nowMs+backoff.Milliseconds(), sendRes.StatusCode, fmt.Sprintf("sip_error_%d", sendRes.StatusCode), nil, nowMs)
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "pending", attempts, nowMs+backoff.Milliseconds(), sendRes.StatusCode, fmt.Sprintf("sip_error_%d", sendRes.StatusCode), nil, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
 		}
 		changed = true
 		e.logger.Warn("SIP MESSAGE inbound delivery failed",
@@ -636,6 +848,9 @@ func (e *SIPSMSEngine) SyncAndDispatch(ctx context.Context) (int, error) {
 		)
 	}
 
+	if len(due) == 100 && delivered > 0 {
+		e.NotifyWake()
+	}
 	if changed {
 		e.emitChange("sip_sms_delivery")
 	}
@@ -650,7 +865,12 @@ func (e *SIPSMSEngine) Run(ctx context.Context) error {
 	}
 	evCh, unsub := e.rm.Subscribe()
 	defer unsub()
-	_, _ = e.SyncAndDispatch(ctx)
+	dispatch := func() {
+		if _, err := e.SyncAndDispatch(ctx); err != nil && ctx.Err() == nil {
+			e.logger.Warn("SIP SMS dispatch incomplete; check delivery status")
+		}
+	}
+	dispatch()
 	ticker := time.NewTicker(e.poll)
 	defer ticker.Stop()
 	for {
@@ -658,16 +878,16 @@ func (e *SIPSMSEngine) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-e.wakeCh:
-			_, _ = e.SyncAndDispatch(ctx)
+			dispatch()
 		case ev, ok := <-evCh:
 			if !ok {
 				return nil
 			}
 			if ev.Type == "sms" {
-				_, _ = e.SyncAndDispatch(ctx)
+				dispatch()
 			}
 		case <-ticker.C:
-			_, _ = e.SyncAndDispatch(ctx)
+			dispatch()
 		}
 	}
 }
@@ -677,7 +897,7 @@ func (e *SIPSMSEngine) Status() (SIPSMSStatus, error) {
 		OTPOfflineReplay:     false,
 		RegisteredExtensions: []string{},
 		Counts: map[string]int{
-			"pending": 0, "delivered": 0, "failed": 0, "expired": 0, "revoked": 0,
+			"pending": 0, "delivered": 0, "outcome_unknown": 0, "failed": 0, "expired": 0, "revoked": 0,
 		},
 		RecentDeliveries: []SIPSMSDeliverySummary{},
 	}
@@ -701,19 +921,6 @@ func (e *SIPSMSEngine) Status() (SIPSMSStatus, error) {
 		return st, err
 	}
 	st.Counts = counts
-	for _, r := range recent {
-		st.RecentDeliveries = append(st.RecentDeliveries, SIPSMSDeliverySummary{
-			MessageIDTail: maskTail(r.MessageID),
-			Extension:     r.ExtensionUsername,
-			CardTail:      maskTail(r.CardICCID),
-			SensitiveOTP:  r.SensitiveOTP,
-			State:         r.State,
-			Attempts:      r.Attempts,
-			MaxAttempts:   r.MaxAttempts,
-			LastSIPStatus: r.LastSIPStatus,
-			LastError:     r.LastError,
-			UpdatedAt:     time.UnixMilli(r.UpdatedAtMs).UTC().Format(time.RFC3339),
-		})
-	}
+	st.RecentDeliveries = BuildSIPSMSDeliverySummaries(recent)
 	return st, nil
 }

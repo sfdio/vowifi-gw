@@ -196,6 +196,7 @@ var V2SchemaStatements = []string{
 		persisted_at   INTEGER NOT NULL DEFAULT 0
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_v2_messages_card_created ON messages(card_iccid, created_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_v2_messages_in_card_persisted ON messages(card_iccid, persisted_at, id) WHERE direction = 'in' AND incomplete = 0`,
 	`CREATE TABLE IF NOT EXISTS sms_parts (
 		id             INTEGER PRIMARY KEY AUTOINCREMENT,
 		card_iccid     TEXT NOT NULL,
@@ -1180,7 +1181,9 @@ func (s *V2Store) UpdateSIPExtension(ext SIPExtension) (SIPExtension, error) {
 	userChanged := cur.Username != ext.Username
 	disabledNow := cur.Enabled && !ext.Enabled
 	recvRevoked := cur.SMSReceiveEnabled && !ext.SMSReceiveEnabled
-	recvGranted := (!cur.SMSReceiveEnabled && ext.SMSReceiveEnabled) || (ext.SMSReceiveEnabled && cardChanged) || (ext.SMSReceiveEnabled && !cur.Enabled && ext.Enabled)
+	recvGranted := (!cur.SMSReceiveEnabled && ext.SMSReceiveEnabled) ||
+		(ext.SMSReceiveEnabled && (cardChanged || userChanged)) ||
+		(ext.SMSReceiveEnabled && !cur.Enabled && ext.Enabled)
 
 	if recvRevoked || disabledNow || cardChanged || userChanged {
 		revokePending = true

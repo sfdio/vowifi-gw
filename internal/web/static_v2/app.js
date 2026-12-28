@@ -180,6 +180,24 @@
     }
   }
 
+  function sipDeliveryStateMeta(d) {
+    if (d.display_state === 'outcome_unknown' || d.needs_reconciliation || (d.state === 'failed' && d.last_error === 'outcome_unknown')) {
+      return {
+        label: '结果未知 · 待核对',
+        tone: 'amber',
+        detail: '写回异常，已暂停自动补发（请先核对分机端是否已收到）'
+      };
+    }
+    switch (String(d.display_state || d.state || '').toLowerCase()) {
+      case 'delivered': return { label: '已投递', tone: 'green', detail: '分机已确认' };
+      case 'pending': return { label: '待投递', tone: 'blue', detail: d.last_error || '等待投递' };
+      case 'failed': return { label: '明确失败', tone: 'red', detail: d.last_error || '投递失败' };
+      case 'expired': return { label: '已过期', tone: 'gray', detail: d.last_error || '已过期或已抑制' };
+      case 'revoked': return { label: '已撤销', tone: 'gray', detail: d.last_error || '授权已撤销' };
+      default: return { label: d.state || '未知', tone: 'gray', detail: d.last_error || '—' };
+    }
+  }
+
   function applyTheme(dark) {
     document.documentElement.classList.toggle('dark', dark);
     try { localStorage.setItem('vgw_v2_theme', dark ? 'dark' : 'light'); } catch (_) {}
@@ -1138,26 +1156,32 @@
       el('section', { class: 'group' }, el('dl', null, [
         kvRow('SIP 监听', smsSt.sip_listening ? (smsSt.listen_addr || '已监听') : '未启动（启用本地 SIP 监听后可用）'),
         kvRow('已注册分机', regSet.size ? Array.from(regSet).join('、') : '暂无客户端注册'),
-        kvRow('投递统计', '待投递 ' + (counts.pending || 0) + ' · 已投递 ' + (counts.delivered || 0) + ' · 已过期 ' + (counts.expired || 0) + ' · 已撤销 ' + (counts.revoked || 0) + ' · 失败 ' + (counts.failed || 0)),
+        kvRow('投递统计', '待投递 ' + (counts.pending || 0) + ' · 已投递 ' + (counts.delivered || 0) + ' · 结果未知(待核对) ' + (counts.outcome_unknown || 0) + ' · 明确失败 ' + (counts.failed || 0) + ' · 已过期 ' + (counts.expired || 0) + ' · 已撤销 ' + (counts.revoked || 0)),
         kvRow('隐私策略', '默认不离线补发验证码 · 日志与状态接口不输出正文')
       ]))
     ]);
+    if ((counts.outcome_unknown || 0) > 0) {
+      smsPanel.appendChild(el('div', { class: 'alert-box warn', id: 'sip-sms-reconcile-banner' }, [
+        el('strong', { text: '存在 ' + counts.outcome_unknown + ' 条结果未知（待核对）投递记录' }),
+        el('span', { text: '外部 SIP 投递与本地 SQLite 写入不构成单一原子事务。为避免重复推送，系统已暂停自动补发，请先在对应分机核对是否已收到，切勿据此盲目重发。' })
+      ]));
+    }
     if (Array.isArray(smsSt.recent_deliveries) && smsSt.recent_deliveries.length) {
       const dList = el('div', { class: 'msg-list' });
       smsSt.recent_deliveries.slice(0, 6).forEach((d) => {
-        const tone = d.state === 'delivered' ? 'green' : (d.state === 'pending' ? 'amber' : 'gray');
+        const meta = sipDeliveryStateMeta(d);
         dList.appendChild(el('div', { class: 'msg-item' }, [
           el('div', { class: 'msg-head' }, [
             el('div', { class: 'msg-peer' }, [
               el('span', { text: '分机 ' + d.extension + ' · 卡 ' + d.card_tail }),
-              statusPill(d.state, tone),
+              statusPill(meta.label, meta.tone),
               d.sensitive_otp ? el('span', { class: 'badge-xs gray', text: '验证码' }) : null
             ]),
             el('span', { class: 'inline-note', text: '尝试 ' + d.attempts + '/' + d.max_attempts })
           ]),
           el('div', {
             class: 'msg-meta',
-            text: ['ID ' + d.message_id_tail, d.last_sip_status ? ('SIP ' + d.last_sip_status) : '无 SIP 响应', d.last_error || '正常'].join(' · ')
+            text: ['ID ' + d.message_id_tail, d.last_sip_status ? ('SIP ' + d.last_sip_status) : '无 SIP 响应', meta.detail].join(' · ')
           })
         ]));
       });

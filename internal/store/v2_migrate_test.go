@@ -284,8 +284,8 @@ func TestFullV1ToV2MigrationPreflightDedupConflictAndRollbackDrill(t *testing.T)
 	if res.IntegrityCheck != "ok" || res.ForeignKeyViolations != 0 {
 		t.Fatalf("unexpected integrity=%s fk=%d", res.IntegrityCheck, res.ForeignKeyViolations)
 	}
-	if len(res.V2IndexesVerified) != 10 {
-		t.Fatalf("expected 10 idx_v2_* indexes verified (incl. idx_v2_sip_sms_del_state_next), got %v", res.V2IndexesVerified)
+	if len(res.V2IndexesVerified) != 11 {
+		t.Fatalf("expected 11 idx_v2_* indexes verified (incl. idx_v2_sip_sms_del_state_next and idx_v2_messages_in_card_persisted), got %v", res.V2IndexesVerified)
 	}
 	// Verify reconciliation numbers: calls old=4, migrated=1, dedup=2, conflict=1
 	var foundCall, foundPart bool
@@ -1165,6 +1165,9 @@ func TestOpenV2RejectsLegacyV2WithoutPersistedAt(t *testing.T) {
 	}
 	replaced := false
 	for _, stmt := range append(append([]string(nil), V2SharedTables...), V2SchemaStatements...) {
+		if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE INDEX") && strings.Contains(stmt, "persisted_at") {
+			continue
+		}
 		if strings.Contains(stmt, "persisted_at") {
 			next := strings.Replace(stmt, ",\n\t\tpersisted_at   INTEGER NOT NULL DEFAULT 0", "", 1)
 			if next == stmt {

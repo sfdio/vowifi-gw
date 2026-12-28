@@ -57,6 +57,7 @@ type LineController interface {
 }
 
 type Registration struct {
+	LiveSince  time.Time `json:"-"`
 	LineID     string    `json:"line_id"`
 	Username   string    `json:"username"`
 	Contact    string    `json:"contact"`
@@ -649,7 +650,11 @@ func (s *Server) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 	existing := s.regs[lineID]
 	filtered := make([]Registration, 0, len(existing)+1)
 	now := time.Now().UTC()
+	liveSince := now
 	for _, r := range existing {
+		if r.ExpiresAt.After(now) && r.SourceAddr == src && r.Contact == contactURI && r.Username == username && r.Transport == transport && !r.LiveSince.IsZero() {
+			liveSince = r.LiveSince
+		}
 		if !r.ExpiresAt.After(now) || r.SourceAddr == src || (contactURI != "" && r.Contact == contactURI) {
 			continue
 		}
@@ -657,6 +662,7 @@ func (s *Server) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	if expires > 0 && contactURI != "" {
 		filtered = append(filtered, Registration{
+			LiveSince:  liveSince,
 			LineID:     lineID,
 			Username:   username,
 			Contact:    contactURI,

@@ -347,6 +347,119 @@ func (s *V2Store) ListEligibleInboundMessagesForSIP(sinceMs int64, excludeIDs []
 	return out, rows.Err()
 }
 
+// ListSMSReceivingExtensions returns enabled card-bound extensions that are
+// authorized to receive inbound SMS over SIP MESSAGE.
+func (s *V2Store) ListSMSReceivingExtensions() ([]SIPExtension, error) {
+	rows, err := s.db.Query(`SELECT ` + sipExtSelectCols + `
+		FROM sip_extensions
+		WHERE enabled = 1
+		  AND bind_type = 'card'
+		  AND sms_receive_enabled = 1
+		  AND sms_grant_epoch > 0
+		  AND card_iccid <> ''
+		  AND card_iccid NOT GLOB 'unassigned:*'
+		ORDER BY card_iccid ASC, priority ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]SIPExtension, 0)
+	for rows.Next() {
+		ext, err := scanSIPExtension(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ext)
+	}
+	return out, rows.Err()
+}
+
+// InboundMessageTail returns the current O(1) tail (rowid, id) of messages.
+// It is used strictly as an in-process scan shortcut (never persisted).
+func (s *V2Store) InboundMessageTail() (int64, string, error) {
+	var rowID int64
+	var id string
+	err := s.db.QueryRow(`SELECT rowid, id FROM messages ORDER BY rowid DESC LIMIT 1`).Scan(&rowID, &id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", nil
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	return rowID, id, nil
+}
+
+// MessageIDAtRowID verifies in O(1) that an in-process tail rowid still refers
+// to the same message ID (detecting deletes or VACUUM shifts).
+func (s *V2Store) MessageIDAtRowID(rowID int64) (string, bool, error) {
+	if rowID <= 0 {
+		return "", false, nil
+	}
+	var id string
+	err := s.db.QueryRow(`SELECT id FROM messages WHERE rowid = ?`, rowID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return id, true, nil
+}
+
+// ListUndispatchedSIPPageForExtension uses keyset pagination over
+// (persisted_at, id) and excludes messages already having a sip_sms_deliveries
+// row for extID so processed rows never crowd out later rows past page 200.
+// When minRowID > 0 (verified in-process tail checkpoint only), it narrows the
+// scan to rows appended after minRowID without ever persisting rowid.
+func (s *V2Store) ListUndispatchedSIPPageForExtension(extID, cardICCID string, sinceMs, minRowID, afterMs int64, afterID string, limit int) ([]V2Message, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if minRowID > 0 {
+		rows, err = s.db.Query(`SELECT m.id, m.card_iccid, m.reader_id, m.legacy_line_id, m.direction, m.peer, m.body, m.status,
+			COALESCE(m.dedup_key,''), m.read, m.incomplete, m.created_at, m.persisted_at
+			FROM messages m
+			WHERE m.rowid > ?
+			  AND m.direction = 'in'
+			  AND m.incomplete = 0
+			  AND m.card_iccid = ?
+			  AND m.persisted_at >= ?
+			  AND (m.persisted_at, m.id) > (?, ?)
+			  AND NOT EXISTS (SELECT 1 FROM sip_sms_deliveries d WHERE d.message_id = m.id AND d.extension_id = ?)
+			ORDER BY m.persisted_at ASC, m.id ASC
+			LIMIT ?`, minRowID, cardICCID, sinceMs, afterMs, afterID, extID, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT m.id, m.card_iccid, m.reader_id, m.legacy_line_id, m.direction, m.peer, m.body, m.status,
+			COALESCE(m.dedup_key,''), m.read, m.incomplete, m.created_at, m.persisted_at
+			FROM messages m
+			WHERE m.direction = 'in'
+			  AND m.incomplete = 0
+			  AND m.card_iccid = ?
+			  AND m.persisted_at >= ?
+			  AND (m.persisted_at, m.id) > (?, ?)
+			  AND NOT EXISTS (SELECT 1 FROM sip_sms_deliveries d WHERE d.message_id = m.id AND d.extension_id = ?)
+			ORDER BY m.persisted_at ASC, m.id ASC
+			LIMIT ?`, cardICCID, sinceMs, afterMs, afterID, extID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	page := make([]V2Message, 0)
+	for rows.Next() {
+		m, err := scanV2Message(rows)
+		if err != nil {
+			return nil, err
+		}
+		page = append(page, m)
+	}
+	return page, rows.Err()
+}
+
 // ExtensionAcceptsInboundWatermark reports whether msg arrived strictly after
 // ext's receive authorization watermark.
 func ExtensionAcceptsInboundWatermark(ext SIPExtension, msg V2Message) bool {
@@ -466,15 +579,85 @@ func (s *V2Store) GetSIPDelivery(messageID, extensionID string) (SIPDeliveryReco
 	))
 }
 
+// ClaimSIPDelivery atomically verifies feature switch, enable watermark,
+// extension authorization, expiry, and pending state before network I/O.
+// Existing schemas have no "uncertain" enum: failed + outcome_unknown marks
+// rows requiring manual reconciliation if outcome write-back fails or crashes.
+func (s *V2Store) ClaimSIPDelivery(d SIPDeliveryRecord, enabledAtMs, nowMs int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE sip_sms_deliveries
+		SET state='failed', last_error='outcome_unknown', updated_at=?
+		WHERE message_id=? AND extension_id=? AND state='pending'
+		  AND attempts=? AND grant_epoch=? AND expires_at>? AND next_attempt_at<=?
+		  AND EXISTS(SELECT 1 FROM settings WHERE key='sip_sms.enabled' AND value='true')
+		  AND EXISTS(SELECT 1 FROM settings WHERE key='sip_sms.enabled_at_ms' AND value=?)
+		  AND EXISTS(SELECT 1 FROM sip_extensions e
+		      WHERE e.id=? AND e.username=? AND e.enabled=1
+		        AND e.bind_type='card' AND e.card_iccid=?
+		        AND e.sms_receive_enabled=1 AND e.sms_grant_epoch=?)`,
+		nowMs,
+		strings.TrimSpace(d.MessageID), strings.TrimSpace(d.ExtensionID),
+		d.Attempts, d.GrantEpoch, nowMs, nowMs,
+		strconv.FormatInt(enabledAtMs, 10),
+		strings.TrimSpace(d.ExtensionID), d.ExtensionUsername, d.CardICCID, d.GrantEpoch,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (s *V2Store) UpdateSIPDeliveryOutcome(messageID, extensionID, state string, attempts int, nextAttemptAtMs int64, lastSIPStatus int, lastErr string, deliveredAtMs *int64, nowMs int64) error {
+	return s.UpdateSIPDeliveryOutcomeChecked(messageID, extensionID, state, attempts, nextAttemptAtMs, lastSIPStatus, lastErr, deliveredAtMs, 0, nowMs)
+}
+
+// UpdateSIPDeliveryOutcomeChecked persists the final or retry state while
+// preventing stale callbacks from reviving revoked/expired/delivered/definite-
+// failed rows, and converting pending reschedules to revoked if the switch or
+// extension authorization changed concurrently.
+func (s *V2Store) UpdateSIPDeliveryOutcomeChecked(messageID, extensionID, state string, attempts int, nextAttemptAtMs int64, lastSIPStatus int, lastErr string, deliveredAtMs *int64, enabledAtMs, nowMs int64) error {
 	var delAt any
 	if deliveredAtMs != nil {
 		delAt = *deliveredAtMs
 	}
+	enabledAtStr := strconv.FormatInt(enabledAtMs, 10)
 	_, err := s.db.Exec(`UPDATE sip_sms_deliveries
-		SET state=?, attempts=?, next_attempt_at=?, last_sip_status=?, last_error=?, delivered_at=COALESCE(?, delivered_at), updated_at=?
-		WHERE message_id=? AND extension_id=?`,
-		state, attempts, nextAttemptAtMs, lastSIPStatus, lastErr, delAt, nowMs,
+		SET state = CASE
+			WHEN ? = 'pending' AND (
+				NOT EXISTS(SELECT 1 FROM settings WHERE key='sip_sms.enabled' AND value='true')
+				OR (? > 0 AND NOT EXISTS(SELECT 1 FROM settings WHERE key='sip_sms.enabled_at_ms' AND value=?))
+				OR NOT EXISTS(SELECT 1 FROM sip_extensions e
+					WHERE e.id = sip_sms_deliveries.extension_id
+					  AND e.username = sip_sms_deliveries.extension_username
+					  AND e.card_iccid = sip_sms_deliveries.card_iccid
+					  AND e.bind_type = 'card'
+					  AND e.enabled = 1
+					  AND e.sms_receive_enabled = 1
+					  AND e.sms_grant_epoch = sip_sms_deliveries.grant_epoch)
+			) THEN 'revoked'
+			ELSE ?
+		END,
+		last_error = CASE
+			WHEN ? = 'pending' AND (
+				NOT EXISTS(SELECT 1 FROM settings WHERE key='sip_sms.enabled' AND value='true')
+				OR (? > 0 AND NOT EXISTS(SELECT 1 FROM settings WHERE key='sip_sms.enabled_at_ms' AND value=?))
+				OR NOT EXISTS(SELECT 1 FROM sip_extensions e
+					WHERE e.id = sip_sms_deliveries.extension_id
+					  AND e.username = sip_sms_deliveries.extension_username
+					  AND e.card_iccid = sip_sms_deliveries.card_iccid
+					  AND e.bind_type = 'card'
+					  AND e.enabled = 1
+					  AND e.sms_receive_enabled = 1
+					  AND e.sms_grant_epoch = sip_sms_deliveries.grant_epoch)
+			) THEN 'authorization_revoked'
+			ELSE ?
+		END,
+		attempts=?, next_attempt_at=?, last_sip_status=?, delivered_at=COALESCE(?, delivered_at), updated_at=?
+		WHERE message_id=? AND extension_id=?
+		  AND (state='pending' OR (state='failed' AND last_error='outcome_unknown'))`,
+		state, enabledAtMs, enabledAtStr, state,
+		state, enabledAtMs, enabledAtStr, lastErr,
+		attempts, nextAttemptAtMs, lastSIPStatus, delAt, nowMs,
 		strings.TrimSpace(messageID), strings.TrimSpace(extensionID),
 	)
 	return err
@@ -493,13 +676,18 @@ func (s *V2Store) WakePendingSIPDeliveriesForExtension(extID string, nowMs int64
 // ONLY (never plaintext message bodies, OTP codes, or SIP credentials).
 func (s *V2Store) SummarizeSIPDeliveries(recentLimit int) (map[string]int, []SIPDeliveryRecord, error) {
 	counts := map[string]int{
-		"pending":   0,
-		"delivered": 0,
-		"failed":    0,
-		"expired":   0,
-		"revoked":   0,
+		"pending":         0,
+		"delivered":       0,
+		"outcome_unknown": 0,
+		"failed":          0,
+		"expired":         0,
+		"revoked":         0,
 	}
-	rows, err := s.db.Query(`SELECT state, COUNT(*) FROM sip_sms_deliveries GROUP BY state`)
+	rows, err := s.db.Query(`SELECT
+		CASE WHEN state='failed' AND last_error='outcome_unknown' THEN 'outcome_unknown' ELSE state END AS bucket,
+		COUNT(*)
+		FROM sip_sms_deliveries
+		GROUP BY bucket`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -560,29 +748,57 @@ func (s *V2Store) GetSIPOutboundTx(txKey string) (SIPOutboundTxRecord, error) {
 	return r, nil
 }
 
-func (s *V2Store) SaveSIPOutboundTx(rec SIPOutboundTxRecord) error {
-	nowMs := time.Now().UTC().UnixMilli()
-	if rec.CreatedAtMs <= 0 {
-		rec.CreatedAtMs = nowMs
+// ReserveSIPOutboundTx atomically claims an outbound SIP MESSAGE transaction
+// before invoking ReaderManager.SendSMSEx so an interrupted or failed final
+// status write remains durably non-replayable (504/unknown) across restarts
+// and extension rebinds.
+func (s *V2Store) ReserveSIPOutboundTx(r SIPOutboundTxRecord) error {
+	if r.CreatedAtMs <= 0 {
+		r.CreatedAtMs = time.Now().UTC().UnixMilli()
 	}
-	if rec.UpdatedAtMs <= 0 {
-		rec.UpdatedAtMs = nowMs
-	}
-	_, err := s.db.Exec(`INSERT INTO sip_sms_outbound_tx
-		(tx_key, extension_id, card_iccid, reader_id, slot_version, client_msg_id, recipient, body_sha256, sip_status, delivery_state, message_id, engine_executed, history_persisted, error_code, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(tx_key) DO UPDATE SET
-			sip_status=excluded.sip_status,
-			delivery_state=excluded.delivery_state,
-			message_id=excluded.message_id,
-			engine_executed=excluded.engine_executed,
-			history_persisted=excluded.history_persisted,
-			error_code=excluded.error_code,
-			updated_at=excluded.updated_at`,
-		rec.TxKey, rec.ExtensionID, rec.CardICCID, rec.ReaderID, rec.SlotVersion,
-		rec.ClientMsgID, rec.Recipient, rec.BodySHA256, rec.SIPStatus, rec.DeliveryState,
-		rec.MessageID, boolInt(rec.EngineExecuted), boolInt(rec.HistoryPersisted), rec.ErrorCode,
-		rec.CreatedAtMs, rec.UpdatedAtMs,
+	res, err := s.db.Exec(`INSERT INTO sip_sms_outbound_tx
+		(tx_key, extension_id, card_iccid, reader_id, slot_version, client_msg_id, recipient, body_sha256,
+		 sip_status, delivery_state, error_code, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,504,'unknown','sms_outcome_unknown',?,?)
+		ON CONFLICT(tx_key) DO NOTHING`,
+		r.TxKey, r.ExtensionID, r.CardICCID, r.ReaderID, r.SlotVersion,
+		r.ClientMsgID, r.Recipient, r.BodySHA256, r.CreatedAtMs, r.CreatedAtMs,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("store: SIP outbound transaction already reserved")
+	}
+	return nil
+}
+
+// SaveSIPOutboundTx updates an already-reserved outbound SIP transaction only
+// when extension, card, recipient, and body SHA-256 all still match.
+func (s *V2Store) SaveSIPOutboundTx(r SIPOutboundTxRecord) error {
+	if r.UpdatedAtMs <= 0 {
+		r.UpdatedAtMs = time.Now().UTC().UnixMilli()
+	}
+	res, err := s.db.Exec(`UPDATE sip_sms_outbound_tx
+		SET sip_status=?, delivery_state=?, message_id=?, engine_executed=?, history_persisted=?, error_code=?, updated_at=?
+		WHERE tx_key=? AND extension_id=? AND card_iccid=? AND recipient=? AND body_sha256=?`,
+		r.SIPStatus, r.DeliveryState, r.MessageID, boolInt(r.EngineExecuted), boolInt(r.HistoryPersisted),
+		r.ErrorCode, r.UpdatedAtMs,
+		r.TxKey, r.ExtensionID, r.CardICCID, r.Recipient, r.BodySHA256,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrNotFound
+	}
+	return nil
 }

@@ -35,7 +35,7 @@ func (s *V2Server) handleV2GetSIPSMSStatus(w http.ResponseWriter, _ *http.Reques
 		if cErr != nil {
 			err = cErr
 		} else {
-			counts, _, sErr := s.store.SummarizeSIPDeliveries(20)
+			counts, recent, sErr := s.store.SummarizeSIPDeliveries(20)
 			if sErr != nil {
 				err = sErr
 			} else {
@@ -47,7 +47,7 @@ func (s *V2Server) handleV2GetSIPSMSStatus(w http.ResponseWriter, _ *http.Reques
 					TTLSeconds:           cfg.TTLSeconds,
 					MaxAttempts:          cfg.MaxAttempts,
 					Counts:               counts,
-					RecentDeliveries:     []v2runtime.SIPSMSDeliverySummary{},
+					RecentDeliveries:     v2runtime.BuildSIPSMSDeliverySummaries(recent),
 				}
 			}
 		}

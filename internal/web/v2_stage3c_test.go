@@ -93,3 +93,68 @@ func TestStage3CSIPSMSStatusConfigAPIAndPrivacy(t *testing.T) {
 		t.Fatalf("status endpoint leaked sensitive data: code=%d raw=%s", code, raw)
 	}
 }
+
+func TestStage3CSIPSMSStatusDistinguishesOutcomeUnknownVsFailed(t *testing.T) {
+	f := newStage3BFixture(t)
+	defer f.stop()
+
+	const secretBody = "SENSITIVE-OTP-445566"
+	_, _, _ = f.st.SaveMessage(store.V2Message{
+		ID: "rec-unk-1", CardICCID: simdev.CardAICCID, ReaderID: "rdr-demo-01",
+		Direction: "in", Peer: "+18005550199", Body: secretBody, Status: "received",
+	})
+	now := time.Now().UTC().UnixMilli()
+	_, _ = f.st.EnqueueSIPDelivery(store.SIPDeliveryRecord{
+		MessageID: "rec-unk-1", ExtensionID: "ext-demo-1001", ExtensionUsername: "1001",
+		CardICCID: simdev.CardAICCID, GrantEpoch: 1, State: "failed",
+		NextAttemptAtMs: now, ExpiresAtMs: now + 60000, LastError: "outcome_unknown",
+	})
+	_, _ = f.st.EnqueueSIPDelivery(store.SIPDeliveryRecord{
+		MessageID: "rec-fail-1", ExtensionID: "ext-demo-1001", ExtensionUsername: "1001",
+		CardICCID: simdev.CardAICCID, GrantEpoch: 1, State: "failed",
+		Attempts: 5, MaxAttempts: 5, LastSIPStatus: 503,
+		NextAttemptAtMs: now, ExpiresAtMs: now + 60000, LastError: "max_attempts_reached",
+	})
+
+	// Test both nil-engine fallback path and live-engine path.
+	for _, tc := range []struct {
+		name string
+		eng  *v2runtime.SIPSMSEngine
+	}{
+		{"fallback_nil_engine", nil},
+		{"live_engine", v2runtime.NewSIPSMSEngine(f.st, f.rm, nil, nil, v2runtime.SIPSMSEngineOptions{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.srv.cfg.SIPSMS = tc.eng
+			code, body := f.doJSON(t, http.MethodGet, "/api/v2/sip/sms/status", nil, nil)
+			if code != 200 {
+				t.Fatalf("expected 200, got %d body=%v", code, body)
+			}
+			counts := body["counts"].(map[string]any)
+			if int(counts["outcome_unknown"].(float64)) != 1 || int(counts["failed"].(float64)) != 1 {
+				t.Fatalf("expected outcome_unknown=1 failed=1, got counts=%v", counts)
+			}
+			recent := body["recent_deliveries"].([]any)
+			if len(recent) != 2 {
+				t.Fatalf("expected 2 recent deliveries, got %d", len(recent))
+			}
+			var gotUnk, gotFail bool
+			for _, item := range recent {
+				m := item.(map[string]any)
+				if m["display_state"] == "outcome_unknown" && m["needs_reconciliation"] == true {
+					gotUnk = true
+				}
+				if m["display_state"] == "failed" && m["needs_reconciliation"] == false && m["last_error"] == "max_attempts_reached" {
+					gotFail = true
+				}
+			}
+			if !gotUnk || !gotFail {
+				t.Fatalf("recent deliveries did not distinguish outcome_unknown vs failed: %v", recent)
+			}
+			raw, _ := json.Marshal(body)
+			if strings.Contains(string(raw), secretBody) || strings.Contains(string(raw), "445566") {
+				t.Fatalf("status endpoint leaked message content: %s", raw)
+			}
+		})
+	}
+}

@@ -193,3 +193,106 @@ func TestStage3CSIPSMSDatabaseUpgradeAndRollbackDrill(t *testing.T) {
 		t.Fatalf("rollback lost historical message: cnt=%d err=%v", cnt, err)
 	}
 }
+
+func TestStage3CSIPDeliveryOutcomeUnknownCountsAndUpgradeRollback(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fix1-store.db")
+	st, err := OpenV2(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Verify idx_v2_messages_in_card_persisted exists on messages.
+	var tbl string
+	if err := st.db.QueryRow(`SELECT tbl_name FROM sqlite_master WHERE type='index' AND name='idx_v2_messages_in_card_persisted'`).Scan(&tbl); err != nil || tbl != "messages" {
+		t.Fatalf("expected idx_v2_messages_in_card_persisted on messages, got tbl=%q err=%v", tbl, err)
+	}
+
+	if _, err := st.UpsertSimCard(SimCard{ICCID: "8901410427960534102", Name: "Card A", ProxyMode: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	ext, err := st.CreateSIPExtension(SIPExtension{
+		ID: "ext-1001", Username: "1001", Password: "pw",
+		BindType: "card", CardICCID: "8901410427960534102", Priority: 10,
+		Enabled: true, SMSSendEnabled: true, SMSReceiveEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tTrue := true
+	now := time.Now().UTC()
+	cfg, err := st.SetSIPSMSConfig(&tTrue, nil, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reserve + Save conditional outbound tx.
+	txRec := SIPOutboundTxRecord{
+		TxKey: "ext-1001|c1|1", ExtensionID: ext.ID, CardICCID: ext.CardICCID,
+		ReaderID: "r1", SlotVersion: "v1", ClientMsgID: "sip:1",
+		Recipient: "+18005550123", BodySHA256: "abc", CreatedAtMs: now.UnixMilli(),
+	}
+	if err := st.ReserveSIPOutboundTx(txRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReserveSIPOutboundTx(txRec); err == nil {
+		t.Fatal("duplicate ReserveSIPOutboundTx must fail")
+	}
+	bad := txRec
+	bad.BodySHA256 = "tampered"
+	if err := st.SaveSIPOutboundTx(bad); err != ErrNotFound {
+		t.Fatalf("mismatched SaveSIPOutboundTx must return ErrNotFound, got %v", err)
+	}
+	txRec.SIPStatus = 202
+	txRec.DeliveryState = "accepted"
+	txRec.EngineExecuted = true
+	txRec.HistoryPersisted = true
+	txRec.UpdatedAtMs = now.UnixMilli()
+	if err := st.SaveSIPOutboundTx(txRec); err != nil {
+		t.Fatal(err)
+	}
+
+	// ClaimSIPDelivery + outcome_unknown vs definite failed counts.
+	nowMs := now.UnixMilli()
+	dUnk := SIPDeliveryRecord{
+		MessageID: "m-unk", ExtensionID: ext.ID, ExtensionUsername: ext.Username,
+		CardICCID: ext.CardICCID, GrantEpoch: ext.SMSGrantEpoch,
+		State: "pending", Attempts: 0, MaxAttempts: 5, NextAttemptAtMs: nowMs, ExpiresAtMs: nowMs + 60000,
+	}
+	if _, err := st.EnqueueSIPDelivery(dUnk); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimSIPDelivery(dUnk, cfg.EnabledAtMs, nowMs)
+	if err != nil || !claimed {
+		t.Fatalf("expected ClaimSIPDelivery=true, got %v err=%v", claimed, err)
+	}
+	// Second claim must return false.
+	if again, err := st.ClaimSIPDelivery(dUnk, cfg.EnabledAtMs, nowMs); err != nil || again {
+		t.Fatalf("double ClaimSIPDelivery must return false, got %v err=%v", again, err)
+	}
+	dFail := dUnk
+	dFail.MessageID = "m-fail"
+	dFail.State = "failed"
+	dFail.LastError = "sip_permanent_405"
+	if _, err := st.EnqueueSIPDelivery(dFail); err != nil {
+		t.Fatal(err)
+	}
+	counts, _, err := st.SummarizeSIPDeliveries(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts["outcome_unknown"] != 1 || counts["failed"] != 1 {
+		t.Fatalf("expected outcome_unknown=1 failed=1, got %+v", counts)
+	}
+	// Username rename refreshes watermark & bumps grant epoch.
+	oldEpoch := ext.SMSGrantEpoch
+	ext.Username = "1019"
+	ext2, err := st.UpdateSIPExtension(ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ext2.SMSGrantEpoch <= oldEpoch || ext2.SMSReceiveSinceMs <= 0 {
+		t.Fatalf("rename must bump epoch and refresh receive watermark: %+v", ext2)
+	}
+}

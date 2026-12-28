@@ -358,15 +358,46 @@ func (s *Server) handleMessage(req *sip.Request, tx sip.ServerTransaction) {
 	respondSIPMessage(req, tx, res)
 }
 
+// HasLiveRegistrationSince reports whether the exact registration contact that
+// SendLiveSIPMessage would pick has been continuously registered strictly
+// before arrival (equal millisecond timestamps conservatively return false).
+func (s *Server) HasLiveRegistrationSince(extID, expectedUsername string, arrival time.Time) bool {
+	if arrival.IsZero() {
+		return false
+	}
+	regs := s.activeRegsForLine(strings.TrimSpace(extID))
+	if len(regs) == 0 {
+		return false
+	}
+	target := regs[0]
+	if expectedUsername != "" && target.Username != expectedUsername {
+		return false
+	}
+	return !target.LiveSince.IsZero() && target.LiveSince.UnixMilli() < arrival.UnixMilli()
+}
+
 // SendSIPMessage delivers one persisted inbound SMS as RFC 3428 SIP MESSAGE
 // to an actively registered extension matching expectedUsername.
 // Never logs plaintext message bodies.
 func (s *Server) SendSIPMessage(ctx context.Context, extID, expectedUsername, sender, body, msgID string) (SIPMessageSendResult, error) {
+	return s.sendForRegistration(ctx, extID, expectedUsername, sender, body, msgID, nil)
+}
+
+// SendLiveSIPMessage checks the same selected contact that is used for I/O.
+// Equal millisecond timestamps cannot prove that registration came first.
+func (s *Server) SendLiveSIPMessage(ctx context.Context, extID, expectedUsername, sender, body, msgID string, arrival time.Time) (SIPMessageSendResult, error) {
+	return s.sendForRegistration(ctx, extID, expectedUsername, sender, body, msgID, &arrival)
+}
+
+func (s *Server) sendForRegistration(ctx context.Context, extID, expectedUsername, sender, body, msgID string, arrival *time.Time) (SIPMessageSendResult, error) {
 	regs := s.activeRegsForLine(strings.TrimSpace(extID))
 	if len(regs) == 0 {
 		return SIPMessageSendResult{}, ErrNoSIPRegistration
 	}
 	target := regs[0]
+	if arrival != nil && (arrival.IsZero() || target.LiveSince.IsZero() || target.LiveSince.UnixMilli() >= arrival.UnixMilli()) {
+		return SIPMessageSendResult{}, ErrNoSIPRegistration
+	}
 	if expectedUsername != "" && target.Username != expectedUsername {
 		return SIPMessageSendResult{}, ErrNoSIPRegistration
 	}
