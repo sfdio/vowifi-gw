@@ -59,9 +59,8 @@ type SMSBridge struct {
 	logger *slog.Logger
 	poll   time.Duration
 
-	mu               sync.Mutex
-	cursorPersisted  int64
-	cursorID         string
+	scanMu           sync.Mutex
+	cursor           int64
 	deliveredByExtMs map[string]struct{} // key: extID + "\x00" + msgID
 }
 
@@ -162,35 +161,33 @@ func (b *SMSBridge) SyncPendingInbound(ctx context.Context) (int, error) {
 	if b == nil || b.store == nil || b.sink == nil {
 		return 0, nil
 	}
-	b.mu.Lock()
-	afterMs := b.cursorPersisted
-	afterID := b.cursorID
-	b.mu.Unlock()
-
+	// One scan at a time. Do not commit progress beyond any failed
+	// delivery, even if a later page is completely successful.
+	b.scanMu.Lock()
+	defer b.scanMu.Unlock()
+	after := b.cursor
 	deliveredTotal := 0
 	var firstErr error
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return deliveredTotal, ctx.Err()
 		}
-		msgs, err := b.store.ListInboundMessagesAfter(afterMs, afterID, 100)
+		msgs, err := b.store.ListInboundRowsAfter(after, 100)
 		if err != nil {
 			return deliveredTotal, err
 		}
 		if len(msgs) == 0 {
 			break
 		}
-		allCurrentBatchOK := true
 		for _, m := range msgs {
 			if ctx != nil && ctx.Err() != nil {
 				return deliveredTotal, ctx.Err()
 			}
-			// Defense in depth: never echo outbound or deliver unassigned history.
-			if m.Direction != "in" || strings.HasPrefix(m.CardICCID, "unassigned:") {
-				if allCurrentBatchOK {
-					afterMs = m.PersistedAt.UnixMilli()
-					afterID = m.ID
-					b.advanceCursor(afterMs, afterID)
+			after = m.Position
+			// Defense in depth: never echo outbound, incomplete, or unassigned history.
+			if m.Direction != "in" || m.Incomplete || m.CardICCID == "" || strings.HasPrefix(m.CardICCID, "unassigned:") {
+				if firstErr == nil {
+					b.cursor = after
 				}
 				continue
 			}
@@ -199,16 +196,14 @@ func (b *SMSBridge) SyncPendingInbound(ctx context.Context) (int, error) {
 				if firstErr == nil {
 					firstErr = err
 				}
-				allCurrentBatchOK = false
 				continue
 			}
-			msgOK := true
 			for _, ext := range exts {
 				if !ext.Enabled || ext.BindType != "card" || !ext.SMSReceiveEnabled || ext.CardICCID != m.CardICCID {
 					continue
 				}
 				dKey := ext.ID + "\x00" + m.ID
-				if b.alreadyDelivered(dKey) {
+				if _, delivered := b.deliveredByExtMs[dKey]; delivered {
 					continue
 				}
 				d := InboundSMSDelivery{
@@ -230,24 +225,13 @@ func (b *SMSBridge) SyncPendingInbound(ctx context.Context) (int, error) {
 					if firstErr == nil {
 						firstErr = dErr
 					}
-					msgOK = false
 					continue
 				}
-				b.markDelivered(dKey)
+				b.deliveredByExtMs[dKey] = struct{}{}
 				deliveredTotal++
 			}
-			if !msgOK {
-				allCurrentBatchOK = false
-			}
-			if allCurrentBatchOK {
-				afterMs = m.PersistedAt.UnixMilli()
-				afterID = m.ID
-				b.advanceCursor(afterMs, afterID)
-			} else {
-				// Advance scan cursor locally for this call so later messages
-				// aren't starved, while persistent cursor stays behind the failed row.
-				afterMs = m.PersistedAt.UnixMilli()
-				afterID = m.ID
+			if firstErr == nil {
+				b.cursor = after
 			}
 		}
 		if len(msgs) < 100 {
@@ -255,28 +239,6 @@ func (b *SMSBridge) SyncPendingInbound(ctx context.Context) (int, error) {
 		}
 	}
 	return deliveredTotal, firstErr
-}
-
-func (b *SMSBridge) alreadyDelivered(key string) bool {
-	b.mu.Lock()
-	_, ok := b.deliveredByExtMs[key]
-	b.mu.Unlock()
-	return ok
-}
-
-func (b *SMSBridge) markDelivered(key string) {
-	b.mu.Lock()
-	b.deliveredByExtMs[key] = struct{}{}
-	b.mu.Unlock()
-}
-
-func (b *SMSBridge) advanceCursor(ms int64, id string) {
-	b.mu.Lock()
-	if ms > b.cursorPersisted || (ms == b.cursorPersisted && id > b.cursorID) {
-		b.cursorPersisted = ms
-		b.cursorID = id
-	}
-	b.mu.Unlock()
 }
 
 // Run uses ReaderManager.Subscribe() purely as a low-latency wake-up signal

@@ -448,3 +448,216 @@ func TestStage3BCallSessionStopPersistenceAndCardPolicyConflict(t *testing.T) {
 		t.Fatalf("expected 400 for reader-bound SMS permission, got %d", code)
 	}
 }
+
+func TestStage3BDeleteOfflineCardRejectsReinsertedCard(t *testing.T) {
+	f := newStage3BFixture(t)
+	defer f.stop()
+	ctx := context.Background()
+
+	// Pull Card A out and confirm slot is empty before DELETE starts.
+	if err := f.h.ApplyScenario(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := f.rm.Snapshot("rdr-demo-01"); err != nil || s.State != gateway.StateEmpty {
+		t.Fatalf("need empty reader before delete test: snap=%+v err=%v", s, err)
+	}
+	beforeMsgs, err := f.st.ListMessagesFiltered(simdev.CardAICCID, "", 20)
+	if err != nil || len(beforeMsgs) == 0 {
+		t.Fatalf("expected seeded Card A history, len=%d err=%v", len(beforeMsgs), err)
+	}
+
+	// Deterministic synchronization point right after the advisory HTTP snapshot
+	// check and before ReaderManager.DeleteOfflineCard(iccid).
+	hookRan := false
+	f.srv.beforeDeleteOfflineCardHook = func(hctx context.Context, iccid string) {
+		if iccid != simdev.CardAICCID {
+			return
+		}
+		hookRan = true
+		if err := f.h.ApplyScenario(hctx, 5); err != nil {
+			t.Errorf("reinsert scenario 5 failed: %v", err)
+		}
+		s, err := f.rm.Snapshot("rdr-demo-01")
+		if err != nil || s.State != gateway.StateReady || s.ICCID != simdev.CardAICCID {
+			t.Errorf("reinsert was not ready before authoritative delete check: snap=%+v err=%v", s, err)
+		}
+	}
+
+	code, body := f.doJSON(t, http.MethodDelete, "/api/v2/cards/"+simdev.CardAICCID, nil, nil)
+	f.srv.beforeDeleteOfflineCardHook = nil
+	if !hookRan {
+		t.Fatal("beforeDeleteOfflineCardHook did not execute")
+	}
+	errObj, _ := body["error"].(map[string]any)
+	if code != http.StatusConflict || errObj["code"] != "card_active" {
+		t.Fatalf("reinserted Card A delete must return 409 card_active, got code=%d body=%v", code, body)
+	}
+	if _, err := f.st.GetSimCard(simdev.CardAICCID); err != nil {
+		t.Fatalf("reinserted Card A record must remain intact: %v", err)
+	}
+	if msgs, err := f.st.ListMessagesFiltered(simdev.CardAICCID, "", 20); err != nil || len(msgs) != len(beforeMsgs) {
+		t.Fatalf("Card A history must remain intact: got=%d want=%d err=%v", len(msgs), len(beforeMsgs), err)
+	}
+	if ext, err := f.st.GetSIPExtensionByUsername("1001"); err != nil || !ext.Enabled {
+		t.Fatalf("Card A extension 1001 must remain enabled: ext=%+v err=%v", ext, err)
+	}
+
+	// Control: offline Card B can still be deleted, preserving history and disabling 1002.
+	codeB, bodyB := f.doJSON(t, http.MethodDelete, "/api/v2/cards/"+simdev.CardBICCID, nil, nil)
+	if codeB != http.StatusOK || bodyB["history_preserved"] != true {
+		t.Fatalf("offline Card B control delete failed: code=%d body=%v", codeB, bodyB)
+	}
+	if _, err := f.st.GetSimCard(simdev.CardBICCID); err != store.ErrNotFound {
+		t.Fatalf("expected Card B removed, got %v", err)
+	}
+	if extB, err := f.st.GetSIPExtensionByUsername("1002"); err != nil || extB.Enabled {
+		t.Fatalf("expected ext 1002 disabled, got ext=%+v err=%v", extB, err)
+	}
+	if msgsB, err := f.st.ListMessagesFiltered(simdev.CardBICCID, "", 20); err != nil || len(msgsB) == 0 {
+		t.Fatalf("expected Card B history preserved, got len=%d err=%v", len(msgsB), err)
+	}
+}
+
+func TestStage3BSendSMSClientMsgIDConflict(t *testing.T) {
+	f := newStage3BFixture(t)
+	defer f.stop()
+
+	snap, err := f.rm.Snapshot("rdr-demo-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		cid      string
+		to       string
+		text     string
+		wantCode int
+		wantDup  bool
+	}{
+		{"original", "fix1-a", "+18005550101", "ORIGINAL-SECRET-X", 200, false},
+		{"identical_replay", "fix1-a", "+18005550101", "ORIGINAL-SECRET-X", 200, true},
+		{"different_recipient", "fix1-a", "+18005550102", "ORIGINAL-SECRET-X", 409, false},
+		{"different_body", "fix1-a", "+18005550101", "DIFFERENT-Y", 409, false},
+		{"persisted_only_different_body", "fix1-db", "+18005550101", "DIFFERENT-Y", 409, false},
+	} {
+		if tc.cid == "fix1-db" {
+			if _, _, err := f.st.SaveMessage(store.V2Message{
+				CardICCID: snap.ICCID, ReaderID: snap.ReaderID, Direction: "out",
+				Peer: tc.to, Body: "STORED-SECRET-X", Status: "accepted",
+				DedupKey: "out:" + snap.ICCID + ":" + tc.cid,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		code, out := f.doJSON(t, http.MethodPost, "/api/v2/readers/rdr-demo-01/sms", map[string]any{
+			"slot_version":   snap.SlotVersion,
+			"expected_iccid": snap.ICCID,
+			"recipient":      tc.to,
+			"text":           tc.text,
+			"client_msg_id":  tc.cid,
+		}, nil)
+		if code != tc.wantCode {
+			t.Fatalf("%s: got status %d want %d body=%v", tc.name, code, tc.wantCode, out)
+		}
+		if tc.wantCode == 200 && out["duplicate"] != tc.wantDup {
+			t.Fatalf("%s: got duplicate=%v want %v", tc.name, out["duplicate"], tc.wantDup)
+		}
+		if tc.wantCode == 409 {
+			errObj, _ := out["error"].(map[string]any)
+			if errObj["code"] != "sms_id_conflict" {
+				t.Fatalf("%s: expected error.code=sms_id_conflict, got %v", tc.name, out)
+			}
+			if _, hasMsg := out["message"]; hasMsg {
+				t.Fatalf("%s: 409 conflict must not return prior message: %v", tc.name, out)
+			}
+			raw, _ := json.Marshal(out)
+			if bytes.Contains(raw, []byte("SECRET-X")) {
+				t.Fatalf("%s: 409 conflict leaked prior message text: %s", tc.name, raw)
+			}
+		}
+	}
+	if n := f.h.SMSSendCount(snap.ICCID); n != 1 {
+		t.Fatalf("expected strictly 1 engine execution, got %d", n)
+	}
+}
+
+func TestStage3BMarkMessagesReadScopeRestriction(t *testing.T) {
+	f := newStage3BFixture(t)
+	defer f.stop()
+
+	db, err := sql.Open("sqlite", f.dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, card := range []string{simdev.CardBICCID, "unassigned:fixture"} {
+		if _, _, err := f.st.SaveMessage(store.V2Message{
+			CardICCID: card, Direction: "in", Peer: "scope-test", Body: "scope-body", Status: "received",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doRaw := func(raw string) (int, map[string]any) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, f.ts.URL+"/api/v2/messages/read", bytes.NewBufferString(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(f.ck)
+		resp, err := f.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	unread := func() int {
+		n, err := f.st.CountUnreadMessages()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		wantCode  int
+		wantCount int
+	}{
+		{"empty_raw", "", 400, 3},
+		{"empty_object", "{}", 400, 3},
+		{"invalid_json", `"no object"`, 400, 3},
+		{"malformed_json", "{bad", 400, 3},
+		{"trailing_token", `{"scope":"assigned"} {}`, 400, 3},
+		{"unknown_field", `{"scope":"assigned","extra":1}`, 400, 3},
+		{"scope_unassigned", `{"scope":"unassigned"}`, 400, 3},
+		{"scope_all", `{"scope":"all"}`, 400, 3},
+		{"iccid_unassigned", `{"iccid":"unassigned:fixture"}`, 400, 3},
+		{"iccid_unassigned_upper", `{"iccid":"UNASSIGNED:fixture"}`, 400, 3},
+		{"iccid_blank", `{"iccid":"   "}`, 400, 3},
+		{"contradictory", `{"iccid":"` + simdev.CardAICCID + `","scope":"assigned"}`, 400, 3},
+		{"single_card_a", `{"iccid":"` + simdev.CardAICCID + `"}`, 200, 2},
+		{"assigned_all", `{"scope":"assigned"}`, 200, 1},
+	} {
+		if _, err := db.Exec(`UPDATE messages SET read=0 WHERE id='msg-demo-a1' OR peer='scope-test'`); err != nil {
+			t.Fatal(err)
+		}
+		if got := unread(); got != 3 {
+			t.Fatalf("%s: fixture did not reset to 3 unread, got %d", tc.name, got)
+		}
+		code, out := doRaw(tc.raw)
+		if got := unread(); code != tc.wantCode || got != tc.wantCount {
+			t.Fatalf("%s: got status=%d unread=%d body=%v (want status=%d unread=%d)", tc.name, code, got, out, tc.wantCode, tc.wantCount)
+		}
+		if tc.wantCode == 400 {
+			errObj, _ := out["error"].(map[string]any)
+			if errObj["code"] != "invalid_scope" {
+				t.Fatalf("%s: expected invalid_scope error code, got %v", tc.name, out)
+			}
+		}
+	}
+}

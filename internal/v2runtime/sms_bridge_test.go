@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -363,3 +364,123 @@ func TestStage3BSMSBridgeChineseConcatDedupAndFiltering(t *testing.T) {
 }
 
 func ptrStr(s string) *string { return &s }
+
+func TestStage3BSMSBridgeInboundScanEdgeCases(t *testing.T) {
+	for _, kind := range []string{"short_control", "across_pages", "same_ms_smaller_id", "incomplete_filtered", "multi_ext_partial_retry_auth_and_unassigned"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := context.Background()
+			st, err := store.OpenV2(filepath.Join(t.TempDir(), "bridge_edge.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if err := simdev.NewHarness(st).SeedDemoStore(); err != nil {
+				t.Fatal(err)
+			}
+			sink := &fakeSMSSink{}
+			b := NewSMSBridge(st, nil, sink, SMSBridgeOptions{})
+			syncExpect := func(wantErr bool) {
+				t.Helper()
+				_, err := b.SyncPendingInbound(ctx)
+				if (err != nil) != wantErr {
+					t.Fatalf("sync err=%v wantErr=%v", err, wantErr)
+				}
+			}
+			syncExpect(false)
+			base := len(sink.snapshot())
+			at := time.Now().UTC().Add(time.Minute).Truncate(time.Millisecond)
+			add := func(id, card, dir string, partial bool) {
+				t.Helper()
+				if _, ok, err := st.SaveMessage(store.V2Message{
+					ID: id, CardICCID: card, ReaderID: "rdr-demo-01",
+					Direction: dir, Peer: "test", Body: "body-" + id,
+					Status: "received", PersistedAt: at, Incomplete: partial,
+				}); err != nil || !ok {
+					t.Fatalf("SaveMessage %s failed: ok=%v err=%v", id, ok, err)
+				}
+			}
+
+			switch kind {
+			case "short_control", "across_pages":
+				want := 3
+				if kind == "across_pages" {
+					want = 101
+				}
+				for i := 0; i < want; i++ {
+					add(fmt.Sprintf("edge-%03d", i), simdev.CardAICCID, "in", false)
+				}
+				sink.failFor = map[string]int{"ext-demo-1001": 1}
+				syncExpect(true)
+				syncExpect(false)
+				syncExpect(false)
+				got := sink.snapshot()[base:]
+				seen := map[string]bool{}
+				for _, m := range got {
+					if seen[m.MessageID] || m.Username != "1001" {
+						t.Fatalf("duplicate or wrong ext: %+v", m)
+					}
+					seen[m.MessageID] = true
+				}
+				if len(got) != want || !seen["edge-000"] {
+					t.Fatalf("got=%d want=%d first=%v", len(got), want, seen["edge-000"])
+				}
+			case "same_ms_smaller_id":
+				add("edge-z", simdev.CardAICCID, "in", false)
+				syncExpect(false)
+				add("edge-a", simdev.CardAICCID, "in", false)
+				syncExpect(false)
+				got := sink.snapshot()[base:]
+				if len(got) != 2 || got[0].MessageID != "edge-z" || got[1].MessageID != "edge-a" {
+					t.Fatalf("same-ms smaller-ID missed or reordered: %+v", got)
+				}
+			case "incomplete_filtered":
+				add("edge-partial", simdev.CardAICCID, "in", true)
+				syncExpect(false)
+				if got := sink.snapshot()[base:]; len(got) != 0 {
+					t.Fatalf("incomplete SMS must not be delivered: %+v", got)
+				}
+			case "multi_ext_partial_retry_auth_and_unassigned":
+				ext2, err := st.CreateSIPExtension(store.SIPExtension{
+					Username: "1009", Password: "pw", BindType: "card",
+					CardICCID: simdev.CardAICCID, Enabled: true,
+					SMSSendEnabled: false, SMSReceiveEnabled: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				add("edge-unassigned", "unassigned:legacy", "in", false)
+				add("edge-outbound", simdev.CardAICCID, "out", false)
+				add("edge-m1", simdev.CardAICCID, "in", false)
+				// ext2 fails once while 1001 succeeds; retry must NOT duplicate 1001.
+				sink.failFor = map[string]int{ext2.ID: 1}
+				syncExpect(true)
+				syncExpect(false)
+				got := sink.snapshot()[base:]
+				if len(got) != 2 {
+					t.Fatalf("expected 1 delivery to 1001 and 1 to 1009, got %d: %+v", len(got), got)
+				}
+				// Next message fails for ext2, then ext2 receive permission is revoked before retry.
+				add("edge-m2", simdev.CardAICCID, "in", false)
+				sink.failFor = map[string]int{ext2.ID: 1}
+				syncExpect(true)
+				ext2.SMSReceiveEnabled = false
+				if _, err := st.UpdateSIPExtension(ext2); err != nil {
+					t.Fatal(err)
+				}
+				syncExpect(false)
+				got = sink.snapshot()[base:]
+				if len(got) != 3 {
+					t.Fatalf("revoked ext 1009 must not receive edge-m2 on retry, got %d: %+v", len(got), got)
+				}
+				for _, d := range got {
+					if d.MessageID == "edge-unassigned" || d.MessageID == "edge-outbound" {
+						t.Fatalf("forbidden message delivered: %+v", d)
+					}
+					if d.MessageID == "edge-m2" && d.Username == "1009" {
+						t.Fatalf("revoked extension received retried message: %+v", d)
+					}
+				}
+			}
+		})
+	}
+}

@@ -81,6 +81,8 @@ type V2Server struct {
 	hintSeq    atomic.Uint64
 	closeCh    chan struct{}
 	closeOnce  sync.Once
+
+	beforeDeleteOfflineCardHook func(ctx context.Context, iccid string)
 }
 
 func NewV2Server(cfg V2Config, st *store.V2Store, rm *gateway.ReaderManager, logger *slog.Logger) (*V2Server, error) {

@@ -499,6 +499,19 @@ var ErrSMSHistory = errors.New("gateway: outgoing SMS history write failed")
 // reported an uncertain outcome; callers must NOT auto-retry.
 var ErrSMSOutcomeUnknown = errors.New("gateway: outgoing SMS outcome unknown (do not replay)")
 
+// ErrSMSIDConflict is distinct from slot drift: reusing client_msg_id on the
+// same card with a different recipient or body is rejected without disclosing
+// the prior cached or persisted message.
+var ErrSMSIDConflict = errors.New("gateway: client_msg_id already bound to a different SMS")
+
+func sameSMSIntent(iccidA, toA, bodyA, iccidB, toB, bodyB string) bool {
+	return iccidA == iccidB && toA == toB && bodyA == bodyB
+}
+
+func sameSMSRequest(msg store.V2Message, iccid, recipient, body string) bool {
+	return msg.Direction == "out" && sameSMSIntent(msg.CardICCID, msg.Peer, msg.Body, iccid, recipient, body)
+}
+
 type SMSRequest struct {
 	Recipient   string
 	Text        string
@@ -514,14 +527,20 @@ type SMSSendResult struct {
 }
 
 type smsInflightCall struct {
-	done chan struct{}
-	res  SMSSendResult
-	err  error
+	done      chan struct{}
+	cardICCID string
+	recipient string
+	text      string
+	res       SMSSendResult
+	err       error
 }
 
 type smsCachedOutcome struct {
-	res SMSSendResult
-	err error
+	cardICCID string
+	recipient string
+	text      string
+	res       SMSSendResult
+	err       error
 }
 
 const maxSMSRecentEntries = 512
@@ -560,7 +579,7 @@ func deliveryStateForStoredStatus(status string) string {
 	}
 }
 
-func (m *ReaderManager) beginSMSDedup(ctx context.Context, dedupKey string) (cached *smsCachedOutcome, finish func(SMSSendResult, error), err error) {
+func (m *ReaderManager) beginSMSDedup(ctx context.Context, dedupKey, cardICCID, recipient, text string) (cached *smsCachedOutcome, finish func(SMSSendResult, error), err error) {
 	if dedupKey == "" {
 		return nil, func(SMSSendResult, error) {}, nil
 	}
@@ -572,25 +591,42 @@ func (m *ReaderManager) beginSMSDedup(ctx context.Context, dedupKey string) (cac
 		m.smsRecent = make(map[string]smsCachedOutcome)
 	}
 	if inf, ok := m.smsInflight[dedupKey]; ok {
+		if !sameSMSIntent(inf.cardICCID, inf.recipient, inf.text, cardICCID, recipient, text) {
+			m.smsMu.Unlock()
+			return nil, nil, ErrSMSIDConflict
+		}
 		m.smsMu.Unlock()
 		select {
 		case <-inf.done:
+			if inf.res.Message.CardICCID != "" && !sameSMSRequest(inf.res.Message, cardICCID, recipient, text) {
+				return nil, nil, ErrSMSIDConflict
+			}
 			res := inf.res
 			res.Duplicate = true
 			res.EngineExecuted = false
-			return &smsCachedOutcome{res: res, err: inf.err}, nil, nil
+			return &smsCachedOutcome{cardICCID: inf.cardICCID, recipient: inf.recipient, text: inf.text, res: res, err: inf.err}, nil, nil
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
 		}
 	}
 	if rec, ok := m.smsRecent[dedupKey]; ok {
+		if !sameSMSIntent(rec.cardICCID, rec.recipient, rec.text, cardICCID, recipient, text) ||
+			(rec.res.Message.CardICCID != "" && !sameSMSRequest(rec.res.Message, cardICCID, recipient, text)) {
+			m.smsMu.Unlock()
+			return nil, nil, ErrSMSIDConflict
+		}
 		res := rec.res
 		res.Duplicate = true
 		res.EngineExecuted = false
 		m.smsMu.Unlock()
-		return &smsCachedOutcome{res: res, err: rec.err}, nil, nil
+		return &smsCachedOutcome{cardICCID: rec.cardICCID, recipient: rec.recipient, text: rec.text, res: res, err: rec.err}, nil, nil
 	}
-	entry := &smsInflightCall{done: make(chan struct{})}
+	entry := &smsInflightCall{
+		done:      make(chan struct{}),
+		cardICCID: cardICCID,
+		recipient: recipient,
+		text:      text,
+	}
 	m.smsInflight[dedupKey] = entry
 	m.smsMu.Unlock()
 
@@ -603,7 +639,13 @@ func (m *ReaderManager) beginSMSDedup(ctx context.Context, dedupKey string) (cac
 			if _, exists := m.smsRecent[dedupKey]; !exists {
 				m.smsOrder = append(m.smsOrder, dedupKey)
 			}
-			m.smsRecent[dedupKey] = smsCachedOutcome{res: res, err: callErr}
+			m.smsRecent[dedupKey] = smsCachedOutcome{
+				cardICCID: cardICCID,
+				recipient: recipient,
+				text:      text,
+				res:       res,
+				err:       callErr,
+			}
 			for len(m.smsOrder) > maxSMSRecentEntries {
 				oldest := m.smsOrder[0]
 				m.smsOrder = m.smsOrder[1:]
@@ -684,11 +726,14 @@ func (m *ReaderManager) sendSMSCore(ctx context.Context, readerID string, guard 
 	if clientID := strings.TrimSpace(req.ClientMsgID); clientID != "" {
 		dedupKey = "out:" + cardICCID + ":" + clientID
 	}
-	cached, finish, dErr := m.beginSMSDedup(ctx, dedupKey)
+	cached, finish, dErr := m.beginSMSDedup(ctx, dedupKey, cardICCID, recipient, req.Text)
 	if dErr != nil {
 		return SMSSendResult{}, dErr
 	}
 	if cached != nil {
+		if cached.res.Message.CardICCID != "" && !sameSMSRequest(cached.res.Message, cardICCID, recipient, req.Text) {
+			return SMSSendResult{}, ErrSMSIDConflict
+		}
 		return cached.res, cached.err
 	}
 	finished := false
@@ -701,6 +746,11 @@ func (m *ReaderManager) sendSMSCore(ctx context.Context, readerID string, guard 
 	if dedupKey != "" && m.store != nil {
 		existing, gErr := m.store.GetMessageByDedupKey(dedupKey)
 		if gErr == nil {
+			if !sameSMSRequest(existing, cardICCID, recipient, req.Text) {
+				finished = true
+				finish(SMSSendResult{}, ErrSMSIDConflict)
+				return SMSSendResult{}, ErrSMSIDConflict
+			}
 			res := SMSSendResult{
 				Message:          existing,
 				DeliveryState:    deliveryStateForStoredStatus(existing.Status),

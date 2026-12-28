@@ -1,7 +1,9 @@
 package web
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -238,6 +240,15 @@ func (s *V2Server) handleV2SendSMS(w http.ResponseWriter, r *http.Request) {
 	rNames, cNames := s.nameMaps()
 	w.Header().Set("Cache-Control", "no-store")
 
+	if errors.Is(err, gateway.ErrSMSIDConflict) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": map[string]any{
+				"code":    "sms_id_conflict",
+				"message": "提交编号已用于其他短信，请核对发送历史",
+			},
+		})
+		return
+	}
 	if res.EngineExecuted || res.Duplicate {
 		msgDTO := s.toMessageDTO(res.Message, rNames, cNames)
 		switch res.DeliveryState {
@@ -702,7 +713,28 @@ func (s *V2Server) handleV2DeleteOfflineCard(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	if err := s.store.DeleteOfflineCard(iccid, false); err != nil {
+	if s.rm == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": map[string]any{"code": "manager_unavailable", "message": "无法核实卡片是否离线"},
+		})
+		return
+	}
+	if s.beforeDeleteOfflineCardHook != nil {
+		s.beforeDeleteOfflineCardHook(r.Context(), iccid)
+	}
+	if err := s.rm.DeleteOfflineCard(iccid); err != nil {
+		if errors.Is(err, gateway.ErrTargetConflict) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": map[string]any{"code": "card_active", "message": "卡片仍在使用，不能删除档案"},
+			})
+			return
+		}
+		if errors.Is(err, store.ErrInvalidTarget) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{"code": "invalid_iccid", "message": "无效的 ICCID"},
+			})
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "card_not_found", "message": "未找到对应离线卡片"}})
 			return
@@ -745,11 +777,31 @@ func (s *V2Server) handleV2MarkMessagesRead(w http.ResponseWriter, r *http.Reque
 	}
 	var req struct {
 		ICCID string `json:"iccid"`
+		Scope string `json:"scope"`
 	}
-	if r.ContentLength > 0 {
-		_ = readJSON(r, &req)
+	defer func() { _ = r.Body.Close() }()
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&req)
+	if err == nil {
+		var extra any
+		if tErr := dec.Decode(&extra); tErr != io.EOF {
+			err = errors.New("trailing json token")
+		}
 	}
-	if err := s.store.MarkMessagesRead(strings.TrimSpace(req.ICCID)); err != nil {
+	id := strings.TrimSpace(req.ICCID)
+	switch {
+	case err == nil && req.Scope == "" && id != "" && !strings.HasPrefix(strings.ToLower(id), "unassigned:"):
+		err = s.store.MarkMessagesRead(id)
+	case err == nil && req.Scope == "assigned" && req.ICCID == "":
+		err = s.store.MarkAssignedInboundRead()
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": map[string]any{"code": "invalid_scope", "message": "请明确选择卡片或全部已归属短信"},
+		})
+		return
+	}
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"code": "storage_error", "message": "更新已读状态失败"}})
 		return
 	}

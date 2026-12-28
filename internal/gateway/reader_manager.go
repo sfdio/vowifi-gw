@@ -268,6 +268,11 @@ type ReaderManager struct {
 	bgWG            sync.WaitGroup
 	failedObsHook   func(r pcsc.RawReader, ev pcsc.WatchEventType)
 
+	// Serializes offline deletion with probe persistence through ownership
+	// publication. Acquire before mu/stateMu. Hardware calls, engine stops,
+	// and event callbacks stay outside.
+	cardPresenceMu sync.RWMutex
+
 	// Independent lock for outgoing SMS client_msg_id deduplication; never
 	// held across obsMu/mu/stateMu/rt.mu or I/O calls.
 	smsMu       sync.Mutex
@@ -2197,40 +2202,14 @@ func (m *ReaderManager) probeSlotChecked(ctx context.Context, readerID string, e
 
 	iccid = strings.TrimSpace(iccid)
 	m.reconcileProbeOwnership(s, opGen, iccid)
-	now := m.now()
-	card, err := m.store.UpsertSimCard(store.SimCard{
-		ICCID:        iccid,
-		LastReaderID: s.id,
-		LastSeenAt:   &now,
-		AutoStart:    false, // new unknown cards always default to standby
-	})
+	card, claimed, err := m.recordAndClaim(s, opGen, iccid)
 	if err != nil {
-		s.setStateIfOpGen(opGen, StateError, err.Error())
+		if !errors.Is(err, context.Canceled) {
+			s.setStateIfOpGen(opGen, StateError, err.Error())
+		}
 		return err
 	}
-	if strings.TrimSpace(card.EID) == "" {
-		if eid, lErr := m.store.LookupEIDByICCID(card.ICCID); lErr == nil && eid != "" {
-			_ = m.store.LinkCardEID(card.ICCID, eid)
-			card.EID = eid
-		}
-	}
-
-	s.stateMu.Lock()
-	if s.opGen != opGen {
-		s.stateMu.Unlock()
-		return context.Canceled
-	}
-	s.verifiedICCID = card.ICCID
-	s.verifiedPolicyVersion = card.PolicyVersion
-	s.verifiedEID = card.EID
-	s.reader.LastICCID = card.ICCID
-	if s.manualHoldICCID != "" && !strings.EqualFold(s.manualHoldICCID, card.ICCID) {
-		s.manualHoldICCID = ""
-	}
-	s.updatedAt = m.now()
-	s.stateMu.Unlock()
-
-	if !m.claimCardOwnership(s.id, card.ICCID) {
+	if !claimed {
 		s.setStateIfOpGen(opGen, StateDuplicateICCIDConflict, ErrDuplicateICCID.Error())
 		return nil
 	}
@@ -2243,6 +2222,77 @@ func (m *ReaderManager) probeSlotChecked(ctx context.Context, readerID string, e
 		return nil
 	}
 	return m.startVerifiedCard(opCtx, s, opGen, card, sel)
+}
+
+func (m *ReaderManager) recordAndClaim(s *readerSlot, opGen uint64, iccid string) (store.SimCard, bool, error) {
+	m.cardPresenceMu.RLock()
+	defer m.cardPresenceMu.RUnlock()
+	now := m.now()
+	card, err := m.store.UpsertSimCard(store.SimCard{
+		ICCID:        iccid,
+		LastReaderID: s.id,
+		LastSeenAt:   &now,
+		AutoStart:    false, // new unknown cards always default to standby
+	})
+	if err != nil {
+		return store.SimCard{}, false, err
+	}
+	if strings.TrimSpace(card.EID) == "" {
+		if eid, lErr := m.store.LookupEIDByICCID(card.ICCID); lErr == nil && eid != "" {
+			_ = m.store.LinkCardEID(card.ICCID, eid)
+			card.EID = eid
+		}
+	}
+
+	s.stateMu.Lock()
+	if s.opGen != opGen {
+		s.stateMu.Unlock()
+		return store.SimCard{}, false, context.Canceled
+	}
+	s.verifiedICCID = card.ICCID
+	s.verifiedPolicyVersion = card.PolicyVersion
+	s.verifiedEID = card.EID
+	s.reader.LastICCID = card.ICCID
+	if s.manualHoldICCID != "" && !strings.EqualFold(s.manualHoldICCID, card.ICCID) {
+		s.manualHoldICCID = ""
+	}
+	s.updatedAt = m.now()
+	s.stateMu.Unlock()
+
+	return card, m.claimCardOwnership(s.id, card.ICCID), nil
+}
+
+// DeleteOfflineCard checks authoritative ownership, including teardown and
+// unverified replacement windows, serialized against probe persistence via
+// cardPresenceMu. Never hold mu/stateMu during SQLite I/O.
+func (m *ReaderManager) DeleteOfflineCard(iccid string) error {
+	iccid = strings.TrimSpace(iccid)
+	if iccid == "" || strings.HasPrefix(strings.ToLower(iccid), "unassigned:") {
+		return store.ErrInvalidTarget
+	}
+	if m.store == nil {
+		return errors.New("gateway: store unavailable")
+	}
+	m.cardPresenceMu.Lock()
+	defer m.cardPresenceMu.Unlock()
+	m.mu.RLock()
+	_, owned := m.activeCardOwner[iccid]
+	if !owned {
+		for _, slot := range m.slots {
+			slot.stateMu.Lock()
+			owned = slot.present && slot.verifiedICCID == iccid
+			slot.stateMu.Unlock()
+			if owned {
+				break
+			}
+		}
+	}
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed || owned {
+		return ErrTargetConflict
+	}
+	return m.store.DeleteOfflineCard(iccid, false)
 }
 
 func (s *readerSlot) isManualHoldForLocked(iccid string) bool {

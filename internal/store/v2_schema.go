@@ -1661,10 +1661,18 @@ type V2Message struct {
 }
 
 func scanV2Message(sc interface{ Scan(...any) error }) (V2Message, error) {
+	return scanV2MessageFields(sc, nil)
+}
+
+func scanV2MessageFields(sc interface{ Scan(...any) error }, rowID *int64) (V2Message, error) {
 	var m V2Message
 	var rd, inc int
 	var cMs, pMs int64
-	if err := sc.Scan(&m.ID, &m.CardICCID, &m.ReaderID, &m.LegacyLineID, &m.Direction, &m.Peer, &m.Body, &m.Status, &m.DedupKey, &rd, &inc, &cMs, &pMs); err != nil {
+	fields := []any{&m.ID, &m.CardICCID, &m.ReaderID, &m.LegacyLineID, &m.Direction, &m.Peer, &m.Body, &m.Status, &m.DedupKey, &rd, &inc, &cMs, &pMs}
+	if rowID != nil {
+		fields = append(fields, rowID)
+	}
+	if err := sc.Scan(fields...); err != nil {
 		return V2Message{}, err
 	}
 	m.Read = rd != 0
@@ -1794,38 +1802,59 @@ func (s *V2Store) ListMessagesFiltered(cardICCID, scope string, limit int) ([]V2
 	return out, rows.Err()
 }
 
-// ListInboundMessagesAfter reads persisted, assigned inbound SMS in durable
-// insertion order so downstream adapters never depend solely on lossy events.
-func (s *V2Store) ListInboundMessagesAfter(afterPersistedMs int64, afterID string, limit int) ([]V2Message, error) {
+// InboundRow.Position is a process-local SQLite rowid scan position for
+// Stage 3B append-only simulation history ONLY. Do NOT persist rowids as
+// Stage 3C cross-restart delivery receipts (3C requires a dedicated table).
+type InboundRow struct {
+	V2Message
+	Position int64
+}
+
+// ListInboundRowsAfter reads persisted, complete, assigned inbound SMS in
+// append-only rowid order so same-millisecond inserts and multi-page retries
+// never skip messages.
+func (s *V2Store) ListInboundRowsAfter(position int64, limit int) ([]InboundRow, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	const cols = `id, card_iccid, reader_id, legacy_line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at, persisted_at`
-	rows, err := s.db.Query(`SELECT `+cols+` FROM messages
-		WHERE direction='in'
+	rows, err := s.db.Query(`SELECT id, card_iccid, reader_id, legacy_line_id, direction, peer, body, status,
+		COALESCE(dedup_key,''), read, incomplete, created_at, persisted_at, rowid
+		FROM messages
+		WHERE rowid > ?
+		  AND direction = 'in'
+		  AND incomplete = 0
+		  AND card_iccid <> ''
 		  AND card_iccid NOT GLOB 'unassigned:*'
-		  AND (persisted_at > ? OR (persisted_at = ? AND id > ?))
-		ORDER BY persisted_at ASC, id ASC LIMIT ?`,
-		afterPersistedMs, afterPersistedMs, strings.TrimSpace(afterID), limit,
-	)
+		ORDER BY rowid ASC LIMIT ?`, position, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]V2Message, 0)
+	out := make([]InboundRow, 0, limit)
 	for rows.Next() {
-		m, err := scanV2Message(rows)
+		var pos int64
+		m, err := scanV2MessageFields(rows, &pos)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, m)
+		out = append(out, InboundRow{V2Message: m, Position: pos})
 	}
 	return out, rows.Err()
 }
 
+// MarkAssignedInboundRead marks unread inbound SMS belonging to assigned cards
+// as read while leaving unassigned:* read-only history untouched.
+func (s *V2Store) MarkAssignedInboundRead() error {
+	_, err := s.db.Exec(`UPDATE messages SET read=1 WHERE read=0 AND direction='in' AND card_iccid<>'' AND card_iccid NOT GLOB 'unassigned:*'`)
+	return err
+}
+
 func (s *V2Store) MarkMessagesRead(cardICCID string) error {
 	if card := strings.TrimSpace(cardICCID); card != "" {
-		_, err := s.db.Exec(`UPDATE messages SET read=1 WHERE card_iccid=? AND read=0`, card)
+		if strings.HasPrefix(strings.ToLower(card), "unassigned:") {
+			return ErrInvalidTarget
+		}
+		_, err := s.db.Exec(`UPDATE messages SET read=1 WHERE card_iccid=? AND direction='in' AND read=0`, card)
 		return err
 	}
 	_, err := s.db.Exec(`UPDATE messages SET read=1 WHERE read=0`)

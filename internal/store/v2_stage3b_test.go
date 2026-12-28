@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestStage3BSIPExtensionSMSPermissionsUpgradeAndGuard(t *testing.T) {
@@ -103,5 +104,64 @@ func TestStage3BSIPExtensionSMSPermissionsUpgradeAndGuard(t *testing.T) {
 	}
 	if !cExt.SMSSendEnabled || cExt.SMSReceiveEnabled {
 		t.Fatalf("unexpected card SMS perms: %+v", cExt)
+	}
+}
+
+func TestStage3BInboundRowsOrderAndReadScopeStore(t *testing.T) {
+	st, err := OpenV2(filepath.Join(t.TempDir(), "inbound_read.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const cardA = "8901410427960534102"
+	const cardB = "8944108023456786931"
+	at := time.Date(2026, 12, 27, 18, 0, 0, 123*1e6, time.UTC)
+
+	save := func(id, card, dir string, partial bool) {
+		t.Helper()
+		if _, ok, err := st.SaveMessage(V2Message{
+			ID: id, CardICCID: card, ReaderID: "r1", Direction: dir,
+			Peer: "peer", Body: "body-" + id, Status: "received",
+			PersistedAt: at, Incomplete: partial,
+		}); err != nil || !ok {
+			t.Fatalf("SaveMessage %s failed: ok=%v err=%v", id, ok, err)
+		}
+	}
+
+	// Same-millisecond insert with larger ID first, then filtered rows, then smaller ID.
+	save("msg-z", cardA, "in", false)
+	rows1, err := st.ListInboundRowsAfter(0, 100)
+	if err != nil || len(rows1) != 1 || rows1[0].ID != "msg-z" {
+		t.Fatalf("unexpected first scan: %+v err=%v", rows1, err)
+	}
+	save("msg-partial", cardA, "in", true)
+	save("msg-out", cardA, "out", false)
+	save("msg-unassigned", "unassigned:legacy", "in", false)
+	save("msg-a", cardA, "in", false)
+	rows2, err := st.ListInboundRowsAfter(rows1[0].Position, 100)
+	if err != nil || len(rows2) != 1 || rows2[0].ID != "msg-a" {
+		t.Fatalf("expected only same-ms smaller-ID complete assigned inbound msg-a, got %+v err=%v", rows2, err)
+	}
+
+	// Read-scope isolation: Card B + unassigned remain untouched by Card A / assigned mark.
+	save("msg-b", cardB, "in", false)
+	if err := st.MarkMessagesRead("unassigned:legacy"); !errors.Is(err, ErrInvalidTarget) {
+		t.Fatalf("expected ErrInvalidTarget marking unassigned read, got %v", err)
+	}
+	if err := st.MarkMessagesRead("  UNASSIGNED:legacy"); !errors.Is(err, ErrInvalidTarget) {
+		t.Fatalf("expected ErrInvalidTarget for uppercase unassigned, got %v", err)
+	}
+	if err := st.MarkMessagesRead(cardA); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.CountUnreadMessages(); err != nil || n != 2 {
+		t.Fatalf("expected 2 unread (cardB + unassigned) after marking cardA, got %d err=%v", n, err)
+	}
+	if err := st.MarkAssignedInboundRead(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.CountUnreadMessages(); err != nil || n != 1 {
+		t.Fatalf("expected 1 unread (unassigned only) after MarkAssignedInboundRead, got %d err=%v", n, err)
 	}
 }

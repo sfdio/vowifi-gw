@@ -932,10 +932,11 @@
       el('button', {
         type: 'button',
         class: 'btn sm',
-        disabled: !(h.unread_sms > 0),
+        disabled: state.msgFilter === 'unassigned' || !(h.unread_sms > 0),
         onClick: async () => {
           try {
-            const payload = state.msgFilter !== 'all' && state.msgFilter !== 'unassigned' ? { iccid: state.msgFilter } : {};
+            if (state.msgFilter === 'unassigned') return;
+            const payload = state.msgFilter === 'all' ? { scope: 'assigned' } : { iccid: state.msgFilter };
             await apiJSON('/api/v2/messages/read', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -1555,6 +1556,12 @@
               tone: 'warn',
               title: '发送结果未知（超时或断线）',
               detail: '系统不会自动重发，避免重复计费。草稿已保留供核对。'
+            };
+          } else if (res.status === 409 && d.error && d.error.code === 'sms_id_conflict') {
+            comp.outcome = {
+              tone: 'warn',
+              title: '提交编号冲突（与换卡无关）',
+              detail: ((d.error && d.error.message) || '该提交编号已用于其他短信') + '。已拒绝本次提交，请先核对发送历史，系统不会自动重发。'
             };
           } else if (res.status === 412 || res.status === 409) {
             comp.outcome = {
