@@ -119,12 +119,14 @@ func (s *Server) isCallClosed(callID string) bool {
 }
 
 type Config struct {
-	ListenPort  int
-	AdvertiseIP string
-	RTPStart    int
-	RTPEnd      int
-	UserAgent   string
-	OnLog       func(level, lineID, message string)
+	ListenIP           string
+	ListenPort         int
+	AllowEphemeralPort bool
+	AdvertiseIP        string
+	RTPStart           int
+	RTPEnd             int
+	UserAgent          string
+	OnLog              func(level, lineID, message string)
 }
 
 type Server struct {
@@ -142,6 +144,8 @@ type Server struct {
 	mu            sync.RWMutex
 	advIPOverride string
 	advIPSet      bool
+	msgHandler    SIPMessageHandler
+	onRegister    func(lineID, username string)
 	regs          map[string][]Registration // lineID -> bindings
 	calls         map[string]*activeCall    // sipCallID -> call
 	nonces        map[string]time.Time
@@ -155,7 +159,7 @@ func NewServer(cfg Config, controller LineController, logger *slog.Logger) (*Ser
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if cfg.ListenPort <= 0 {
+	if cfg.ListenPort <= 0 && !cfg.AllowEphemeralPort {
 		cfg.ListenPort = 5068
 	}
 	if cfg.UserAgent == "" {
@@ -200,14 +204,52 @@ func NewServer(cfg Config, controller LineController, logger *slog.Logger) (*Ser
 	srv.OnAck(s.handleAck)
 	srv.OnCancel(s.handleCancel)
 	srv.OnBye(s.handleBye)
+	srv.OnMessage(s.handleMessage)
 	return s, nil
 }
 
 func (s *Server) Start() error {
-	addr := fmt.Sprintf("0.0.0.0:%d", s.cfg.ListenPort)
-	udpConn, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		return fmt.Errorf("sip: listen udp %s: %w", addr, err)
+	listenIP := strings.TrimSpace(s.cfg.ListenIP)
+	if listenIP == "" {
+		listenIP = "0.0.0.0"
+	}
+	var (
+		udpConn net.PacketConn
+		tcpLn   net.Listener
+		err     error
+		addr    string
+	)
+	if s.cfg.AllowEphemeralPort && s.cfg.ListenPort == 0 {
+		for attempt := 0; attempt < 8; attempt++ {
+			candAddr := net.JoinHostPort(listenIP, "0")
+			udpConn, err = net.ListenPacket("udp", candAddr)
+			if err != nil {
+				return fmt.Errorf("sip: listen udp %s: %w", candAddr, err)
+			}
+			port := udpConn.LocalAddr().(*net.UDPAddr).Port
+			tcpAddr := net.JoinHostPort(listenIP, strconv.Itoa(port))
+			tcpLn, err = net.Listen("tcp", tcpAddr)
+			if err == nil {
+				addr = tcpAddr
+				break
+			}
+			_ = udpConn.Close()
+			udpConn = nil
+		}
+		if err != nil {
+			return fmt.Errorf("sip: listen tcp ephemeral port on %s: %w", listenIP, err)
+		}
+	} else {
+		addr = net.JoinHostPort(listenIP, strconv.Itoa(s.cfg.ListenPort))
+		udpConn, err = net.ListenPacket("udp", addr)
+		if err != nil {
+			return fmt.Errorf("sip: listen udp %s: %w", addr, err)
+		}
+		tcpLn, err = net.Listen("tcp", addr)
+		if err != nil {
+			_ = udpConn.Close()
+			return fmt.Errorf("sip: listen tcp %s: %w", addr, err)
+		}
 	}
 	s.udpConn = udpConn
 	go func() {
@@ -215,18 +257,13 @@ func (s *Server) Start() error {
 			s.logger.Warn("SIP UDP server stopped", "error", err)
 		}
 	}()
-	tcpLn, err := net.Listen("tcp", addr)
-	if err != nil {
-		_ = udpConn.Close()
-		return fmt.Errorf("sip: listen tcp %s: %w", addr, err)
-	}
 	s.tcpLn = tcpLn
 	go func() {
 		if err := s.srv.ServeTCP(tcpLn); err != nil && s.ctx.Err() == nil {
 			s.logger.Warn("SIP TCP server stopped", "error", err)
 		}
 	}()
-	s.logger.Info("SIP server listening", "addr", addr, "advertise_ip", s.advertiseIP(""))
+	s.logger.Info("SIP server listening", "addr", s.ListenAddr(), "advertise_ip", s.advertiseIP(""))
 	return nil
 }
 
@@ -564,7 +601,12 @@ func (s *Server) sendChallenge(req *sip.Request, tx sip.ServerTransaction) {
 
 func (s *Server) handleOptions(req *sip.Request, tx sip.ServerTransaction) {
 	res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
-	res.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER"))
+	if s.isMessageEnabled() {
+		res.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER, MESSAGE"))
+		res.AppendHeader(sip.NewHeader("Accept", "text/plain"))
+	} else {
+		res.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER"))
+	}
 	_ = tx.Respond(res)
 }
 
@@ -630,6 +672,7 @@ func (s *Server) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 	} else {
 		s.regs[lineID] = filtered
 	}
+	onReg := s.onRegister
 	s.mu.Unlock()
 
 	res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
@@ -638,6 +681,10 @@ func (s *Server) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	res.AppendHeader(sip.NewHeader("Expires", strconv.Itoa(expires)))
 	_ = tx.Respond(res)
+
+	if expires > 0 && contactURI != "" && onReg != nil {
+		go onReg(lineID, username)
+	}
 }
 
 func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {

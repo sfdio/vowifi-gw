@@ -284,8 +284,8 @@ func TestFullV1ToV2MigrationPreflightDedupConflictAndRollbackDrill(t *testing.T)
 	if res.IntegrityCheck != "ok" || res.ForeignKeyViolations != 0 {
 		t.Fatalf("unexpected integrity=%s fk=%d", res.IntegrityCheck, res.ForeignKeyViolations)
 	}
-	if len(res.V2IndexesVerified) != 9 {
-		t.Fatalf("expected 9 idx_v2_* indexes verified, got %v", res.V2IndexesVerified)
+	if len(res.V2IndexesVerified) != 10 {
+		t.Fatalf("expected 10 idx_v2_* indexes verified (incl. idx_v2_sip_sms_del_state_next), got %v", res.V2IndexesVerified)
 	}
 	// Verify reconciliation numbers: calls old=4, migrated=1, dedup=2, conflict=1
 	var foundCall, foundPart bool

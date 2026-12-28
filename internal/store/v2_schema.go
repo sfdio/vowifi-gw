@@ -28,7 +28,8 @@ var (
 
 const CurrentV2SchemaVersion = "2"
 
-// V2SchemaStatements creates the revised Reader-Centric v2 schema (13 tables)
+// V2SchemaStatements creates the revised Reader-Centric v2 schema (15 tables,
+// including Stage 3C sip_sms_deliveries and sip_sms_outbound_tx)
 // with strict CHECK constraints, provenance uniqueness, and independent idx_v2_*
 // index names so retained legacy_*_v1 tables can never hijack v2 indexes.
 var V2SchemaStatements = []string{
@@ -114,19 +115,22 @@ var V2SchemaStatements = []string{
 		PRIMARY KEY (eid, iccid)
 	)`,
 	`CREATE TABLE IF NOT EXISTS sip_extensions (
-		id                  TEXT PRIMARY KEY,
-		username            TEXT NOT NULL UNIQUE,
-		password            TEXT NOT NULL,
-		bind_type           TEXT NOT NULL CHECK (bind_type IN ('reader', 'card')),
-		reader_id           TEXT NOT NULL DEFAULT '',
-		card_iccid          TEXT NOT NULL DEFAULT '',
-		priority            INTEGER NOT NULL DEFAULT 100,
-		enabled             INTEGER NOT NULL DEFAULT 1,
-		sms_send_enabled    INTEGER NOT NULL DEFAULT 0,
-		sms_receive_enabled INTEGER NOT NULL DEFAULT 0,
-		legacy_line_id      TEXT NOT NULL DEFAULT '',
-		created_at          INTEGER NOT NULL,
-		updated_at          INTEGER NOT NULL,
+		id                      TEXT PRIMARY KEY,
+		username                TEXT NOT NULL UNIQUE,
+		password                TEXT NOT NULL,
+		bind_type               TEXT NOT NULL CHECK (bind_type IN ('reader', 'card')),
+		reader_id               TEXT NOT NULL DEFAULT '',
+		card_iccid              TEXT NOT NULL DEFAULT '',
+		priority                INTEGER NOT NULL DEFAULT 100,
+		enabled                 INTEGER NOT NULL DEFAULT 1,
+		sms_send_enabled        INTEGER NOT NULL DEFAULT 0,
+		sms_receive_enabled     INTEGER NOT NULL DEFAULT 0,
+		sms_grant_epoch         INTEGER NOT NULL DEFAULT 0,
+		sms_receive_since_ms    INTEGER NOT NULL DEFAULT 0,
+		sms_receive_exclude_ids TEXT NOT NULL DEFAULT '',
+		legacy_line_id          TEXT NOT NULL DEFAULT '',
+		created_at              INTEGER NOT NULL,
+		updated_at              INTEGER NOT NULL,
 		CHECK (
 			(bind_type = 'reader' AND reader_id <> '' AND card_iccid = '') OR
 			(bind_type = 'card'   AND card_iccid <> '' AND reader_id = '')
@@ -137,6 +141,45 @@ var V2SchemaStatements = []string{
 		ON sip_extensions(reader_id) WHERE bind_type = 'reader' AND reader_id <> ''`,
 	`CREATE INDEX IF NOT EXISTS idx_v2_sip_ext_card
 		ON sip_extensions(card_iccid, priority ASC) WHERE bind_type = 'card' AND card_iccid <> ''`,
+	`CREATE TABLE IF NOT EXISTS sip_sms_deliveries (
+		message_id         TEXT NOT NULL,
+		extension_id       TEXT NOT NULL,
+		extension_username TEXT NOT NULL,
+		card_iccid         TEXT NOT NULL,
+		grant_epoch        INTEGER NOT NULL DEFAULT 1,
+		sensitive_otp      INTEGER NOT NULL DEFAULT 0,
+		state              TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'failed', 'expired', 'revoked')),
+		attempts           INTEGER NOT NULL DEFAULT 0,
+		max_attempts       INTEGER NOT NULL DEFAULT 5,
+		next_attempt_at    INTEGER NOT NULL,
+		expires_at         INTEGER NOT NULL,
+		last_sip_status    INTEGER NOT NULL DEFAULT 0,
+		last_error         TEXT NOT NULL DEFAULT '',
+		created_at         INTEGER NOT NULL,
+		updated_at         INTEGER NOT NULL,
+		delivered_at       INTEGER,
+		PRIMARY KEY (message_id, extension_id)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_v2_sip_sms_del_state_next
+		ON sip_sms_deliveries(state, next_attempt_at)`,
+	`CREATE TABLE IF NOT EXISTS sip_sms_outbound_tx (
+		tx_key            TEXT PRIMARY KEY,
+		extension_id      TEXT NOT NULL,
+		card_iccid        TEXT NOT NULL,
+		reader_id         TEXT NOT NULL DEFAULT '',
+		slot_version      TEXT NOT NULL DEFAULT '',
+		client_msg_id     TEXT NOT NULL,
+		recipient         TEXT NOT NULL,
+		body_sha256       TEXT NOT NULL,
+		sip_status        INTEGER NOT NULL,
+		delivery_state    TEXT NOT NULL DEFAULT '',
+		message_id        TEXT NOT NULL DEFAULT '',
+		engine_executed   INTEGER NOT NULL DEFAULT 0,
+		history_persisted INTEGER NOT NULL DEFAULT 0,
+		error_code        TEXT NOT NULL DEFAULT '',
+		created_at        INTEGER NOT NULL,
+		updated_at        INTEGER NOT NULL
+	)`,
 	`CREATE TABLE IF NOT EXISTS messages (
 		id             TEXT PRIMARY KEY,
 		card_iccid     TEXT NOT NULL,
@@ -405,19 +448,22 @@ type ESIMProfile struct {
 }
 
 type SIPExtension struct {
-	ID                string    `json:"id"`
-	Username          string    `json:"username"`
-	Password          string    `json:"password,omitempty"`
-	BindType          string    `json:"bind_type"` // reader | card
-	ReaderID          string    `json:"reader_id"`
-	CardICCID         string    `json:"card_iccid"`
-	Priority          int       `json:"priority"`
-	Enabled           bool      `json:"enabled"`
-	SMSSendEnabled    bool      `json:"sms_send_enabled"`
-	SMSReceiveEnabled bool      `json:"sms_receive_enabled"`
-	LegacyLineID      string    `json:"legacy_line_id"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                   string    `json:"id"`
+	Username             string    `json:"username"`
+	Password             string    `json:"password,omitempty"`
+	BindType             string    `json:"bind_type"` // reader | card
+	ReaderID             string    `json:"reader_id"`
+	CardICCID            string    `json:"card_iccid"`
+	Priority             int       `json:"priority"`
+	Enabled              bool      `json:"enabled"`
+	SMSSendEnabled       bool      `json:"sms_send_enabled"`
+	SMSReceiveEnabled    bool      `json:"sms_receive_enabled"`
+	SMSGrantEpoch        int64     `json:"-"`
+	SMSReceiveSinceMs    int64     `json:"-"`
+	SMSReceiveExcludeIDs string    `json:"-"`
+	LegacyLineID         string    `json:"legacy_line_id"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 type MigrationConflict struct {
@@ -526,11 +572,44 @@ func ensureSIPExtensionSMSColumns(db *sql.DB) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, col := range []string{"sms_send_enabled", "sms_receive_enabled"} {
-		if cols[col] {
+	for _, spec := range []struct {
+		col string
+		def string
+	}{
+		{"sms_send_enabled", "INTEGER NOT NULL DEFAULT 0"},
+		{"sms_receive_enabled", "INTEGER NOT NULL DEFAULT 0"},
+		{"sms_grant_epoch", "INTEGER NOT NULL DEFAULT 0"},
+		{"sms_receive_since_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"sms_receive_exclude_ids", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if cols[spec.col] {
 			continue
 		}
-		if _, err := db.Exec(`ALTER TABLE sip_extensions ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if _, err := db.Exec(`ALTER TABLE sip_extensions ADD COLUMN ` + spec.col + ` ` + spec.def); err != nil {
+			return err
+		}
+	}
+	var needBackfill int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sip_extensions WHERE bind_type='card' AND sms_receive_enabled=1 AND sms_grant_epoch=0`).Scan(&needBackfill); err != nil {
+		return err
+	}
+	if needBackfill > 0 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		sinceMs, excludeCSV, err := captureInboundWatermarkTx(tx, "", time.Now().UTC().UnixMilli())
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE sip_extensions
+			SET sms_grant_epoch=1, sms_receive_since_ms=?, sms_receive_exclude_ids=?
+			WHERE bind_type='card' AND sms_receive_enabled=1 AND sms_grant_epoch=0`,
+			sinceMs, excludeCSV); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
@@ -1034,6 +1113,7 @@ func (s *V2Store) CreateSIPExtension(ext SIPExtension) (SIPExtension, error) {
 		ext.Priority = 100
 	}
 	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
 	ext.CreatedAt = now
 	ext.UpdatedAt = now
 	tx, err := s.db.Begin()
@@ -1044,11 +1124,26 @@ func (s *V2Store) CreateSIPExtension(ext SIPExtension) (SIPExtension, error) {
 	if err := validateExtensionTargetTx(tx, ext); err != nil {
 		return SIPExtension{}, err
 	}
+	if ext.BindType == "card" && ext.SMSReceiveEnabled {
+		sinceMs, excludeCSV, err := captureInboundWatermarkTx(tx, ext.CardICCID, nowMs)
+		if err != nil {
+			return SIPExtension{}, err
+		}
+		ext.SMSGrantEpoch = 1
+		ext.SMSReceiveSinceMs = sinceMs
+		ext.SMSReceiveExcludeIDs = excludeCSV
+	} else {
+		ext.SMSGrantEpoch = 0
+		ext.SMSReceiveSinceMs = 0
+		ext.SMSReceiveExcludeIDs = ""
+	}
 	if _, err := tx.Exec(`INSERT INTO sip_extensions
-		(id, username, password, bind_type, reader_id, card_iccid, priority, enabled, sms_send_enabled, sms_receive_enabled, legacy_line_id, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		(id, username, password, bind_type, reader_id, card_iccid, priority, enabled, sms_send_enabled, sms_receive_enabled, sms_grant_epoch, sms_receive_since_ms, sms_receive_exclude_ids, legacy_line_id, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		ext.ID, ext.Username, ext.Password, ext.BindType, ext.ReaderID, ext.CardICCID,
-		ext.Priority, boolInt(ext.Enabled), boolInt(ext.SMSSendEnabled), boolInt(ext.SMSReceiveEnabled), ext.LegacyLineID, ext.CreatedAt.UnixMilli(), ext.UpdatedAt.UnixMilli(),
+		ext.Priority, boolInt(ext.Enabled), boolInt(ext.SMSSendEnabled), boolInt(ext.SMSReceiveEnabled),
+		ext.SMSGrantEpoch, ext.SMSReceiveSinceMs, ext.SMSReceiveExcludeIDs,
+		ext.LegacyLineID, ext.CreatedAt.UnixMilli(), ext.UpdatedAt.UnixMilli(),
 	); err != nil {
 		return SIPExtension{}, err
 	}
@@ -1063,22 +1158,70 @@ func (s *V2Store) UpdateSIPExtension(ext SIPExtension) (SIPExtension, error) {
 		ext.Priority = 100
 	}
 	ext.UpdatedAt = time.Now().UTC()
+	nowMs := ext.UpdatedAt.UnixMilli()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return SIPExtension{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	cur, err := scanSIPExtension(tx.QueryRow(`SELECT `+sipExtSelectCols+` FROM sip_extensions WHERE id=?`, strings.TrimSpace(ext.ID)))
+	if err != nil {
+		return SIPExtension{}, err
+	}
 	if err := validateExtensionTargetTx(tx, ext); err != nil {
 		return SIPExtension{}, err
 	}
-	res, err := tx.Exec(`UPDATE sip_extensions SET username=?, password=?, bind_type=?, reader_id=?, card_iccid=?, priority=?, enabled=?, sms_send_enabled=?, sms_receive_enabled=?, updated_at=? WHERE id=?`,
-		ext.Username, ext.Password, ext.BindType, ext.ReaderID, ext.CardICCID, ext.Priority, boolInt(ext.Enabled), boolInt(ext.SMSSendEnabled), boolInt(ext.SMSReceiveEnabled), ext.UpdatedAt.UnixMilli(), ext.ID,
+	epoch := cur.SMSGrantEpoch
+	sinceMs := cur.SMSReceiveSinceMs
+	excludeCSV := cur.SMSReceiveExcludeIDs
+	revokePending := false
+
+	cardChanged := cur.CardICCID != ext.CardICCID || cur.BindType != ext.BindType
+	userChanged := cur.Username != ext.Username
+	disabledNow := cur.Enabled && !ext.Enabled
+	recvRevoked := cur.SMSReceiveEnabled && !ext.SMSReceiveEnabled
+	recvGranted := (!cur.SMSReceiveEnabled && ext.SMSReceiveEnabled) || (ext.SMSReceiveEnabled && cardChanged) || (ext.SMSReceiveEnabled && !cur.Enabled && ext.Enabled)
+
+	if recvRevoked || disabledNow || cardChanged || userChanged {
+		revokePending = true
+		epoch++
+	}
+	if recvGranted && ext.BindType == "card" && ext.SMSReceiveEnabled {
+		var wErr error
+		sinceMs, excludeCSV, wErr = captureInboundWatermarkTx(tx, ext.CardICCID, nowMs)
+		if wErr != nil {
+			return SIPExtension{}, wErr
+		}
+		if !revokePending {
+			epoch++
+		}
+	}
+	if !ext.SMSReceiveEnabled {
+		sinceMs = 0
+		excludeCSV = ""
+	}
+	ext.SMSGrantEpoch = epoch
+	ext.SMSReceiveSinceMs = sinceMs
+	ext.SMSReceiveExcludeIDs = excludeCSV
+
+	res, err := tx.Exec(`UPDATE sip_extensions
+		SET username=?, password=?, bind_type=?, reader_id=?, card_iccid=?, priority=?, enabled=?, sms_send_enabled=?, sms_receive_enabled=?, sms_grant_epoch=?, sms_receive_since_ms=?, sms_receive_exclude_ids=?, updated_at=?
+		WHERE id=?`,
+		ext.Username, ext.Password, ext.BindType, ext.ReaderID, ext.CardICCID, ext.Priority,
+		boolInt(ext.Enabled), boolInt(ext.SMSSendEnabled), boolInt(ext.SMSReceiveEnabled),
+		ext.SMSGrantEpoch, ext.SMSReceiveSinceMs, ext.SMSReceiveExcludeIDs,
+		nowMs, ext.ID,
 	)
 	if err != nil {
 		return SIPExtension{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return SIPExtension{}, ErrNotFound
+	}
+	if revokePending {
+		if _, err := tx.Exec(`UPDATE sip_sms_deliveries SET state='revoked', last_error='authorization_changed', updated_at=? WHERE extension_id=? AND state='pending'`, nowMs, ext.ID); err != nil {
+			return SIPExtension{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return SIPExtension{}, err
@@ -1106,7 +1249,10 @@ func (s *V2Store) DeleteOfflineCard(iccid string, purgeHistory bool) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	if _, err := tx.Exec(`UPDATE sip_extensions SET enabled=0, updated_at=? WHERE bind_type='card' AND card_iccid=?`, nowMs, iccid); err != nil {
+	if _, err := tx.Exec(`UPDATE sip_extensions SET enabled=0, sms_grant_epoch=sms_grant_epoch+1, updated_at=? WHERE bind_type='card' AND card_iccid=?`, nowMs, iccid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE sip_sms_deliveries SET state='revoked', last_error='card_deleted', updated_at=? WHERE card_iccid=? AND state='pending'`, nowMs, iccid); err != nil {
 		return err
 	}
 	if purgeHistory {
@@ -1488,7 +1634,8 @@ func scanSIPExtension(sc interface{ Scan(...any) error }) (SIPExtension, error) 
 	var en, smsSend, smsRecv int
 	var cMs, uMs int64
 	err := sc.Scan(&e.ID, &e.Username, &e.Password, &e.BindType, &e.ReaderID, &e.CardICCID,
-		&e.Priority, &en, &smsSend, &smsRecv, &e.LegacyLineID, &cMs, &uMs)
+		&e.Priority, &en, &smsSend, &smsRecv, &e.SMSGrantEpoch, &e.SMSReceiveSinceMs, &e.SMSReceiveExcludeIDs,
+		&e.LegacyLineID, &cMs, &uMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SIPExtension{}, ErrNotFound
 	}
@@ -1503,7 +1650,7 @@ func scanSIPExtension(sc interface{ Scan(...any) error }) (SIPExtension, error) 
 	return e, nil
 }
 
-const sipExtSelectCols = `id, username, password, bind_type, reader_id, card_iccid, priority, enabled, sms_send_enabled, sms_receive_enabled, legacy_line_id, created_at, updated_at`
+const sipExtSelectCols = `id, username, password, bind_type, reader_id, card_iccid, priority, enabled, sms_send_enabled, sms_receive_enabled, sms_grant_epoch, sms_receive_since_ms, sms_receive_exclude_ids, legacy_line_id, created_at, updated_at`
 
 func (s *V2Store) GetSIPExtension(id string) (SIPExtension, error) {
 	row := s.db.QueryRow(`SELECT `+sipExtSelectCols+` FROM sip_extensions WHERE id=?`, strings.TrimSpace(id))
@@ -1555,14 +1702,24 @@ func (s *V2Store) GetReaderDefaultSIPExtension(readerID string) (SIPExtension, e
 }
 
 func (s *V2Store) DeleteSIPExtension(id string) error {
-	res, err := s.db.Exec(`DELETE FROM sip_extensions WHERE id=?`, strings.TrimSpace(id))
+	id = strings.TrimSpace(id)
+	nowMs := time.Now().UTC().UnixMilli()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`DELETE FROM sip_extensions WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.Exec(`UPDATE sip_sms_deliveries SET state='revoked', last_error='extension_deleted', updated_at=? WHERE extension_id=? AND state='pending'`, nowMs, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func generateSIPSecret() string {

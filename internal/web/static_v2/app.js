@@ -41,6 +41,7 @@
     calls: [],
     callFilter: 'all', // 'all' | 'unassigned'
     sipExtensions: [],
+    sipSMS: null,
     scenarios: [],
     currentScenario: 0,
     lastSyncLabel: '—',
@@ -372,6 +373,7 @@
       const cq = reqCallFilter === 'unassigned' ? '?scope=unassigned' : '';
       jobs.push(apiJSON('/api/v2/calls' + cq));
       jobs.push(apiJSON('/api/v2/sip/extensions'));
+      jobs.push(apiJSON('/api/v2/sip/sms/status'));
     }
     Promise.all(jobs).then((results) => {
       if (seq < state.appliedSeq) return;
@@ -391,6 +393,7 @@
       } else if (reqPage === 3 && state.page === 3 && reqCallFilter === state.callFilter && results[4] && results[5]) {
         state.calls = Array.isArray(results[4].items) ? results[4].items : [];
         state.sipExtensions = Array.isArray(results[5].items) ? results[5].items : [];
+        state.sipSMS = results[6] || null;
       }
       state.lastSyncLabel = fmtTime(readersRes.generated_at || health.generated_at);
       state.loadError = '';
@@ -1096,6 +1099,72 @@
     else callPanel.appendChild(el('p', { class: 'inline-note', text: '当前无活跃通话。接听、拒接、挂断和 DTMF 均严格绑定不可变 session_id。' }));
     wrap.appendChild(callPanel);
 
+    // RFC 3428 SIP MESSAGE status & switch (default OFF, zero historical replay)
+    const smsSt = state.sipSMS || { enabled: false, sip_listening: false, registered_extensions: [], counts: {}, recent_deliveries: [] };
+    const counts = smsSt.counts || {};
+    const regSet = new Set(Array.isArray(smsSt.registered_extensions) ? smsSt.registered_extensions : []);
+    const toggleBtn = el('button', {
+      type: 'button',
+      class: 'btn ' + (smsSt.enabled ? 'sm' : 'primary sm'),
+      text: smsSt.enabled ? '停用 SIP 双向短信' : '启用 SIP 双向短信',
+      onClick: async () => {
+        try {
+          const next = await apiJSON('/api/v2/sip/sms/config', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: !smsSt.enabled })
+          });
+          state.sipSMS = next;
+          snack(next.enabled ? '已启用 SIP 双向短信（不回放历史短信）' : '已停用 SIP 双向短信');
+          render();
+        } catch (err) {
+          snack('更新配置失败：' + err.message);
+        }
+      }
+    });
+    const smsPanel = el('section', { class: 'card-panel', id: 'sip-sms-panel' }, [
+      el('div', { class: 'card-panel-head' }, [
+        el('div', { class: 'flex sec-title-row' }, [
+          toneIcon('msg', smsSt.enabled ? 'green' : 'gray'),
+          el('h2', { text: 'Linphone / SIP 双向短信（RFC 3428）' }),
+          statusPill(smsSt.enabled ? '已启用' : '默认关闭', smsSt.enabled ? 'green' : 'gray')
+        ]),
+        toggleBtn
+      ]),
+      el('p', {
+        class: 'help',
+        text: '仅支持已授权卡片分机的一对一 UTF-8 text/plain。首次启用不会回放历史短信；验证码默认不做离线补发；字母发送方仅只读展示，禁止回复。'
+      }),
+      el('section', { class: 'group' }, el('dl', null, [
+        kvRow('SIP 监听', smsSt.sip_listening ? (smsSt.listen_addr || '已监听') : '未启动（启用本地 SIP 监听后可用）'),
+        kvRow('已注册分机', regSet.size ? Array.from(regSet).join('、') : '暂无客户端注册'),
+        kvRow('投递统计', '待投递 ' + (counts.pending || 0) + ' · 已投递 ' + (counts.delivered || 0) + ' · 已过期 ' + (counts.expired || 0) + ' · 已撤销 ' + (counts.revoked || 0) + ' · 失败 ' + (counts.failed || 0)),
+        kvRow('隐私策略', '默认不离线补发验证码 · 日志与状态接口不输出正文')
+      ]))
+    ]);
+    if (Array.isArray(smsSt.recent_deliveries) && smsSt.recent_deliveries.length) {
+      const dList = el('div', { class: 'msg-list' });
+      smsSt.recent_deliveries.slice(0, 6).forEach((d) => {
+        const tone = d.state === 'delivered' ? 'green' : (d.state === 'pending' ? 'amber' : 'gray');
+        dList.appendChild(el('div', { class: 'msg-item' }, [
+          el('div', { class: 'msg-head' }, [
+            el('div', { class: 'msg-peer' }, [
+              el('span', { text: '分机 ' + d.extension + ' · 卡 ' + d.card_tail }),
+              statusPill(d.state, tone),
+              d.sensitive_otp ? el('span', { class: 'badge-xs gray', text: '验证码' }) : null
+            ]),
+            el('span', { class: 'inline-note', text: '尝试 ' + d.attempts + '/' + d.max_attempts })
+          ]),
+          el('div', {
+            class: 'msg-meta',
+            text: ['ID ' + d.message_id_tail, d.last_sip_status ? ('SIP ' + d.last_sip_status) : '无 SIP 响应', d.last_error || '正常'].join(' · ')
+          })
+        ]));
+      });
+      smsPanel.appendChild(dList);
+    }
+    wrap.appendChild(smsPanel);
+
     // Dual-mode SIP Extensions
     const extPanel = el('section', { class: 'card-panel' }, [
       el('div', { class: 'card-panel-head' }, [
@@ -1113,6 +1182,7 @@
           : ('绑定读卡器：' + (ext.reader_name || ext.reader_id));
         const badges = el('div', { class: 'ext-badges' }, [
           el('span', { class: 'badge-xs ' + (ext.bind_type === 'card' ? 'blue' : 'gray'), text: ext.bind_type === 'card' ? '卡片绑定' : '读卡器语音' }),
+          regSet.has(ext.username) ? el('span', { class: 'badge-xs green', text: 'SIP 已注册' }) : null,
           ext.bind_type === 'card' && ext.sms_send_enabled ? el('span', { class: 'badge-xs green', text: '允许发短信' }) : null,
           ext.bind_type === 'card' && ext.sms_receive_enabled ? el('span', { class: 'badge-xs green', text: '允许收短信' }) : null,
           ext.bind_type === 'reader' ? el('span', { class: 'badge-xs gray', text: '仅语音（禁短信）' }) : null,

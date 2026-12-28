@@ -36,6 +36,7 @@ type V2Config struct {
 	SimMode            bool
 	Sim                *simdev.Harness
 	Observer           *v2runtime.Observer
+	SIPSMS             *v2runtime.SIPSMSEngine
 }
 
 // ValidateV2AuthConfig enforces V2 authentication safety: empty password is
@@ -178,6 +179,7 @@ func (s *V2Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/v2/events", s.handleV2Events)
 
 	s.registerStage3BRoutes(api)
+	s.registerStage3CSIPSMSRoutes(api)
 
 	if s.cfg.SimMode && s.cfg.Sim != nil {
 		api.HandleFunc("GET /api/v2/sim/scenarios", s.handleV2ListScenarios)

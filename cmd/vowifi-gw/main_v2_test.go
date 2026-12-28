@@ -404,3 +404,57 @@ func TestStage3ASimulationRejectsOrdinaryDBAndAllowsMarkedRestart(t *testing.T) 
 		t.Fatal("normal non-sim mode must reject marked simulation DB")
 	}
 }
+
+func TestStage3CStartV2LoopbackSIPDefaultOffAndGracefulClose(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Simulation mode must reject non-loopback VOWIFI_SIP_LISTEN_IP.
+	if _, err := parseStartupConfig(mapEnv(map[string]string{
+		"VOWIFI_ARCH":               "v2",
+		"VOWIFI_V2_SIM_SCENARIO":    "default",
+		"VOWIFI_V2_SIM_SIP_ENABLED": "true",
+		"VOWIFI_SIP_LISTEN_IP":      "0.0.0.0",
+		"VOWIFI_LISTEN_ADDR":        "127.0.0.1:0",
+		"VOWIFI_ADMIN_PASSWORD":     "test-3c-pwd",
+	})); err == nil {
+		t.Fatal("sim mode must refuse non-loopback VOWIFI_SIP_LISTEN_IP")
+	}
+
+	cfg, err := parseStartupConfig(mapEnv(map[string]string{
+		"VOWIFI_ARCH":               "v2",
+		"VOWIFI_V2_SIM_SCENARIO":    "default",
+		"VOWIFI_V2_SIM_SIP_ENABLED": "true",
+		"VOWIFI_LISTEN_ADDR":        "127.0.0.1:0",
+		"VOWIFI_ADMIN_PASSWORD":     "test-3c-pwd",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := startV2Runtime(cfg, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.sipSrv == nil || rt.sipSMS == nil {
+		rt.Close()
+		t.Fatal("expected sipSrv and sipSMS initialized")
+	}
+	if addr := rt.sipSrv.ListenAddr(); addr == "" || addr[:10] != "127.0.0.1:" {
+		rt.Close()
+		t.Fatalf("expected loopback SIP listen addr, got %q", addr)
+	}
+	if rt.sipSMS.Enabled() {
+		rt.Close()
+		t.Fatal("SIP SMS must default OFF unless explicitly enabled")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		rt.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(6 * time.Second):
+		t.Fatal("v2Runtime.Close with SIP SMS engine did not finish within 6s")
+	}
+}

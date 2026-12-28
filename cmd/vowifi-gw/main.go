@@ -64,7 +64,12 @@ type startupConfig struct {
 	AllowInsecureLocal bool
 	SimSet             bool
 	SimScenario        string
+	SimSIPEnabled      bool
+	SIPListenIP        string
 	SIPPort            int
+	SIPPortExplicit    bool
+	SIPSMSEnabledEnv   bool
+	SIPSMSEnabledSet   bool
 	SIPAdvertiseEnv    string
 	RTPStart           int
 	RTPEnd             int
@@ -123,6 +128,30 @@ func parseStartupConfig(lookup func(string) (string, bool)) (startupConfig, erro
 		simScenario = validated
 	}
 
+	rawSimSIP, _ := lookup("VOWIFI_V2_SIM_SIP_ENABLED")
+	rawSIPSMSEn, sipSMSSet := lookup("VOWIFI_V2_SIP_SMS_ENABLED")
+	rawSIPSMSEn = strings.TrimSpace(rawSIPSMSEn)
+	sipSMSEnabledSet := sipSMSSet && rawSIPSMSEn != ""
+	sipSMSEnabled := parseBoolEnv(rawSIPSMSEn)
+	simSIPEnabled := parseBoolEnv(rawSimSIP) || (simSet && sipSMSEnabled)
+	rawSIPListenIP, _ := lookup("VOWIFI_SIP_LISTEN_IP")
+	sipListenIP := strings.TrimSpace(rawSIPListenIP)
+	if simSet {
+		if sipListenIP == "" {
+			sipListenIP = "127.0.0.1"
+		}
+		ip := net.ParseIP(sipListenIP)
+		if ip == nil || !ip.IsLoopback() {
+			return startupConfig{}, fmt.Errorf("VOWIFI_SIP_LISTEN_IP must be a loopback address in simulation mode (got %q)", sipListenIP)
+		}
+	}
+	rawSIPPort, sipPortSet := lookup("VOWIFI_SIP_PORT")
+	sipPortExplicit := sipPortSet && strings.TrimSpace(rawSIPPort) != ""
+	sipPort := getInt("VOWIFI_SIP_PORT", 5068)
+	if simSet && simSIPEnabled && !sipPortExplicit {
+		sipPort = 0
+	}
+
 	rawAllowInit, _ := lookup("VOWIFI_V2_ALLOW_INIT_DB")
 	rawAllowInsecure, _ := lookup("VOWIFI_V2_ALLOW_INSECURE_LOCAL")
 	adminPass, _ := lookup("VOWIFI_ADMIN_PASSWORD")
@@ -145,7 +174,12 @@ func parseStartupConfig(lookup func(string) (string, bool)) (startupConfig, erro
 		AllowInsecureLocal: parseBoolEnv(rawAllowInsecure),
 		SimSet:             simSet,
 		SimScenario:        simScenario,
-		SIPPort:            getInt("VOWIFI_SIP_PORT", 5068),
+		SimSIPEnabled:      simSIPEnabled,
+		SIPListenIP:        sipListenIP,
+		SIPPort:            sipPort,
+		SIPPortExplicit:    sipPortExplicit,
+		SIPSMSEnabledEnv:   sipSMSEnabled,
+		SIPSMSEnabledSet:   sipSMSEnabledSet,
 		SIPAdvertiseEnv:    strings.TrimSpace(sipAdv),
 		RTPStart:           getInt("VOWIFI_RTP_START", 20000),
 		RTPEnd:             getInt("VOWIFI_RTP_END", 20099),
@@ -202,12 +236,14 @@ type v2Runtime struct {
 	obs             *v2runtime.Observer
 	pxMgr           *proxy.Manager
 	sipSrv          *sipbridge.Server
+	sipSMS          *v2runtime.SIPSMSEngine
 	webSrv          *web.V2Server
 	sim             *simdev.Harness
 	tempDir         string
 	listenAddr      string
 	watchCancel     context.CancelFunc
 	observerDone    chan struct{}
+	sipSMSDone      chan struct{}
 	proxyWorkerDone chan struct{}
 	unsubProxy      func()
 	closeOnce       sync.Once
@@ -311,18 +347,23 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 		Logger:        logger,
 	})
 
-	if !cfg.SimSet {
+	if !cfg.SimSet || cfg.SimSIPEnabled {
 		sipAdvIP := cfg.SIPAdvertiseEnv
+		if cfg.SimSet && sipAdvIP == "" {
+			sipAdvIP = cfg.SIPListenIP
+		}
 		if savedAdv, _ := st.GetSetting("sip_advertise_ip"); savedAdv != "" && sipAdvIP == "" {
 			sipAdvIP = savedAdv
 		}
 		var sErr error
 		sipSrv, sErr = sipbridge.NewServer(sipbridge.Config{
-			ListenPort:  cfg.SIPPort,
-			AdvertiseIP: sipAdvIP,
-			RTPStart:    cfg.RTPStart,
-			RTPEnd:      cfg.RTPEnd,
-			UserAgent:   "vowifi-gw/" + cfg.Version,
+			ListenIP:           cfg.SIPListenIP,
+			ListenPort:         cfg.SIPPort,
+			AllowEphemeralPort: cfg.SimSet && !cfg.SIPPortExplicit,
+			AdvertiseIP:        sipAdvIP,
+			RTPStart:           cfg.RTPStart,
+			RTPEnd:             cfg.RTPEnd,
+			UserAgent:          "vowifi-gw/" + cfg.Version,
 		}, rm, logger)
 		if sErr != nil {
 			_ = rm.Close()
@@ -330,6 +371,7 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 				_ = pxMgr.Close()
 			}
 			_ = st.Close()
+			cleanupTemp()
 			return nil, fmt.Errorf("create SIP server: %w", sErr)
 		}
 		if sErr = sipSrv.Start(); sErr != nil {
@@ -339,12 +381,46 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 				_ = pxMgr.Close()
 			}
 			_ = st.Close()
+			cleanupTemp()
 			return nil, fmt.Errorf("start SIP server: %w", sErr)
 		}
 		rm.SetIncomingSessionNotifier(sipSrv)
 	}
 
+	if cfg.SIPSMSEnabledSet {
+		if _, err := st.SetSIPSMSConfig(&cfg.SIPSMSEnabledEnv, nil, nil, time.Now().UTC()); err != nil {
+			if sipSrv != nil {
+				_ = sipSrv.Close()
+			}
+			_ = rm.Close()
+			if pxMgr != nil {
+				_ = pxMgr.Close()
+			}
+			_ = st.Close()
+			cleanupTemp()
+			return nil, fmt.Errorf("apply VOWIFI_V2_SIP_SMS_ENABLED: %w", err)
+		}
+	}
+
 	var webSrv *web.V2Server
+	var sipTransport v2runtime.SIPMessageTransport
+	if sipSrv != nil {
+		sipTransport = sipSrv
+	}
+	smsBridge := v2runtime.NewSMSBridge(st, rm, nil, v2runtime.SMSBridgeOptions{Logger: logger})
+	sipSMS := v2runtime.NewSIPSMSEngine(st, rm, smsBridge, sipTransport, v2runtime.SIPSMSEngineOptions{
+		Logger: logger,
+		OnStateChange: func(kind string) {
+			if webSrv != nil {
+				webSrv.BroadcastRefresh(kind, "", "")
+			}
+		},
+	})
+	if sipSrv != nil {
+		sipSrv.SetMessageHandler(sipSMS)
+		sipSrv.SetRegisterHook(sipSMS.OnExtensionRegistered)
+	}
+
 	obs := v2runtime.NewObserver(pcscSvc, rm, v2runtime.ObserverOptions{
 		Logger: logger,
 		OnStatusChange: func() {
@@ -362,6 +438,7 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 		SimMode:            cfg.SimSet,
 		Sim:                simH,
 		Observer:           obs,
+		SIPSMS:             sipSMS,
 	}, st, rm, logger)
 	if err != nil {
 		if sipSrv != nil {
@@ -418,6 +495,14 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 		}
 	}()
 
+	sipSMSDone := make(chan struct{})
+	go func() {
+		defer close(sipSMSDone)
+		if rErr := sipSMS.Run(watchCtx); rErr != nil && watchCtx.Err() == nil {
+			logger.Error("v2 sip sms engine stopped unexpectedly", "error", rErr)
+		}
+	}()
+
 	proxyWorkerDone := make(chan struct{})
 	unsubProxy := func() {}
 	if pxMgr != nil {
@@ -456,12 +541,14 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 		obs:             obs,
 		pxMgr:           pxMgr,
 		sipSrv:          sipSrv,
+		sipSMS:          sipSMS,
 		webSrv:          webSrv,
 		sim:             simH,
 		tempDir:         tempDir,
 		listenAddr:      ln.Addr().String(),
 		watchCancel:     watchCancel,
 		observerDone:    observerDone,
+		sipSMSDone:      sipSMSDone,
 		proxyWorkerDone: proxyWorkerDone,
 		unsubProxy:      unsubProxy,
 	}, nil
@@ -484,6 +571,9 @@ func (r *v2Runtime) Close() {
 		}
 		if r.observerDone != nil {
 			<-r.observerDone
+		}
+		if r.sipSMSDone != nil {
+			<-r.sipSMSDone
 		}
 		if r.proxyWorkerDone != nil {
 			<-r.proxyWorkerDone
