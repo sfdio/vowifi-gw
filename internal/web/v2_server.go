@@ -93,7 +93,7 @@ func NewV2Server(cfg V2Config, st *store.V2Store, rm *gateway.ReaderManager, log
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = "0.2.0-stage3a"
 	}
-	if err := ValidateV2AuthConfig(cfg.ListenAddr, cfg.AdminPassword, cfg.AllowInsecureLocal); err != nil {
+	if err := ValidateV2AuthConfig(cfg.ListenAddr, cfg.AdminPassword, cfg.SimMode && cfg.AllowInsecureLocal); err != nil {
 		return nil, err
 	}
 	s := &V2Server{
@@ -343,22 +343,15 @@ func (s *V2Server) handleV2Health(w http.ResponseWriter, _ *http.Request) {
 	unassignedMsgs := 0
 	unassignedCalls := 0
 	if s.store != nil {
-		if n, uErr := s.store.CountUnreadMessages(); uErr == nil {
-			unread = n
+		unread, err = s.store.CountUnreadMessages()
+		if err == nil {
+			unassignedMsgs, unassignedCalls, err = s.store.CountUnassignedHistory()
 		}
-		if msgs, mErr := s.store.ListMessages("", 500); mErr == nil {
-			for _, m := range msgs {
-				if strings.HasPrefix(m.CardICCID, "unassigned:") {
-					unassignedMsgs++
-				}
-			}
-		}
-		if calls, cErr := s.store.ListCalls("", 500); cErr == nil {
-			for _, c := range calls {
-				if strings.HasPrefix(c.CardICCID, "unassigned:") {
-					unassignedCalls++
-				}
-			}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": map[string]any{"code": "storage_error", "message": "无法读取历史记录统计"},
+			})
+			return
 		}
 	}
 	dto := V2HealthDTO{

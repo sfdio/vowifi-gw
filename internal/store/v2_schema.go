@@ -1712,6 +1712,14 @@ func (s *V2Store) CountUnreadMessages() (int, error) {
 	return n, err
 }
 
+// CountUnassignedHistory counts the whole history without loading message bodies.
+func (s *V2Store) CountUnassignedHistory() (messages, calls int, err error) {
+	err = s.db.QueryRow(`SELECT
+  (SELECT COUNT(*) FROM messages WHERE card_iccid GLOB 'unassigned:*'),
+  (SELECT COUNT(*) FROM calls WHERE card_iccid GLOB 'unassigned:*')`).Scan(&messages, &calls)
+	return
+}
+
 type V2CallRecord struct {
 	ID           string     `json:"id"`
 	CardICCID    string     `json:"card_iccid"`
@@ -2094,6 +2102,38 @@ func (s *V2Store) SetCountryExits(mapping map[string]string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// CheckV2Purpose treats unmarked V2 files as ordinary stores. Never infer
+// purpose from file names, sample ICCIDs or the allow-init flag.
+func CheckV2Purpose(ctx context.Context, path string, simulation bool) error {
+	db, err := openReadOnlySQLite(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var purpose string
+	err = db.QueryRowContext(ctx, `SELECT value FROM schema_meta WHERE key='runtime_purpose'`).Scan(&purpose)
+	if errors.Is(err, sql.ErrNoRows) {
+		if simulation {
+			return errors.New("store: simulation requires a new or marked demo database")
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if purpose != "simulation" || !simulation {
+		return errors.New("store: incompatible V2 database purpose")
+	}
+	return nil
+}
+
+// MarkSimulationOnly is called once on a newly initialized demo file,
+// before any simulated data is written.
+func (s *V2Store) MarkSimulationOnly() error {
+	_, err := s.db.Exec(`INSERT INTO schema_meta(key,value,updated_at) VALUES ('runtime_purpose','simulation',?)`, time.Now().UTC().UnixMilli())
+	return err
 }
 
 func (s *V2Store) GetSetting(key string) (string, error) {

@@ -270,3 +270,137 @@ func TestStage3AControlledRestartReprobe(t *testing.T) {
 		t.Fatalf("expected exactly 1 Card A across restart, got %d", countA)
 	}
 }
+
+func TestStage3ADatabasePurpose(t *testing.T) {
+	for _, sim := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "purpose.db")
+		st, err := store.OpenV2(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sim {
+			if err := st.MarkSimulationOnly(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CheckV2Purpose(context.Background(), path, sim); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CheckV2Purpose(context.Background(), path, !sim); err == nil {
+			t.Fatalf("wrong mode opened DB (simulation=%v)", sim)
+		}
+	}
+}
+
+func TestStage3ASimulationRejectsOrdinaryDBAndAllowsMarkedRestart(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// A04 startup guard: non-sim V2 must refuse empty password even with
+	// VOWIFI_V2_ALLOW_INSECURE_LOCAL=true on explicit loopback.
+	cfgNonSimNoPwd, err := parseStartupConfig(mapEnv(map[string]string{
+		"VOWIFI_ARCH":                    "v2",
+		"VOWIFI_LISTEN_ADDR":             "127.0.0.1:0",
+		"VOWIFI_V2_ALLOW_INSECURE_LOCAL": "true",
+		"VOWIFI_DB_PATH":                 filepath.Join(t.TempDir(), "unused.db"),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := startV2Runtime(cfgNonSimNoPwd, logger); err == nil {
+		t.Fatal("non-sim V2 must reject empty password even with VOWIFI_V2_ALLOW_INSECURE_LOCAL=true")
+	}
+
+	// A01: existing ordinary V2 DB must be rejected by simulation mode BOTH
+	// when AllowInitDB=false and when AllowInitDB=true, without altering rows.
+	ordPath := filepath.Join(t.TempDir(), "ordinary-v2.db")
+	st, err := store.OpenV2(ordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting("test.fixture", "ordinary"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, allowInit := range []string{"false", "true"} {
+		cfgSim, err := parseStartupConfig(mapEnv(map[string]string{
+			"VOWIFI_ARCH":             "v2",
+			"VOWIFI_DB_PATH":          ordPath,
+			"VOWIFI_V2_ALLOW_INIT_DB": allowInit,
+			"VOWIFI_V2_SIM_SCENARIO":  "default",
+			"VOWIFI_LISTEN_ADDR":      "127.0.0.1:0",
+			"VOWIFI_ADMIN_PASSWORD":   "test-only-pwd",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rt, err := startV2Runtime(cfgSim, logger); err == nil {
+			rt.Close()
+			t.Fatalf("simulation mode accepted ordinary V2 DB with allowInit=%s", allowInit)
+		}
+	}
+	checkSt, err := store.OpenV2(ordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := checkSt.GetSetting("test.fixture"); err != nil || v != "ordinary" {
+		_ = checkSt.Close()
+		t.Fatalf("ordinary DB setting altered: v=%q err=%v", v, err)
+	}
+	rs, err1 := checkSt.ListReaders()
+	cs, err2 := checkSt.ListSimCards()
+	es, err3 := checkSt.ListEUICCs()
+	_ = checkSt.Close()
+	if err1 != nil || err2 != nil || err3 != nil {
+		t.Fatalf("read ordinary DB failed: %v %v %v", err1, err2, err3)
+	}
+	if len(rs) != 0 || len(cs) != 0 || len(es) != 0 {
+		t.Fatalf("ordinary DB polluted by simulation: readers=%d cards=%d euiccs=%d", len(rs), len(cs), len(es))
+	}
+
+	// New simulation DB gets marked, allows controlled sim restart with AllowInitDB=false,
+	// and is rejected by normal non-sim V2 mode before touching real PC/SC.
+	simPath := filepath.Join(t.TempDir(), "marked-sim.db")
+	cfgNewSim, err := parseStartupConfig(mapEnv(map[string]string{
+		"VOWIFI_ARCH":             "v2",
+		"VOWIFI_DB_PATH":          simPath,
+		"VOWIFI_V2_ALLOW_INIT_DB": "true",
+		"VOWIFI_V2_SIM_SCENARIO":  "default",
+		"VOWIFI_LISTEN_ADDR":      "127.0.0.1:0",
+		"VOWIFI_ADMIN_PASSWORD":   "test-only-pwd",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt1, err := startV2Runtime(cfgNewSim, logger)
+	if err != nil {
+		t.Fatalf("new simulation DB failed to start: %v", err)
+	}
+	rt1.Close()
+
+	cfgRestartSim := cfgNewSim
+	cfgRestartSim.AllowInitDB = false
+	rt2, err := startV2Runtime(cfgRestartSim, logger)
+	if err != nil {
+		t.Fatalf("marked simulation DB restart failed: %v", err)
+	}
+	rt2.Close()
+
+	cfgNormalOnSimDB, err := parseStartupConfig(mapEnv(map[string]string{
+		"VOWIFI_ARCH":           "v2",
+		"VOWIFI_DB_PATH":        simPath,
+		"VOWIFI_LISTEN_ADDR":    "127.0.0.1:0",
+		"VOWIFI_ADMIN_PASSWORD": "test-only-pwd",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt3, err := startV2Runtime(cfgNormalOnSimDB, logger); err == nil {
+		rt3.Close()
+		t.Fatal("normal non-sim mode must reject marked simulation DB")
+	}
+}

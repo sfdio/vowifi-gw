@@ -14,6 +14,7 @@ import (
 	mobilecore "github.com/sfdio/vowifi-gw/core"
 	"github.com/sfdio/vowifi-gw/internal/gateway"
 	"github.com/sfdio/vowifi-gw/internal/pcsc"
+	"github.com/sfdio/vowifi-gw/internal/simdev"
 	"github.com/sfdio/vowifi-gw/internal/store"
 )
 
@@ -642,4 +643,104 @@ func TestStage3AObserverRealReaderManagerBRemovedRecovery(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+func TestStage3AObserverBatchRevocationOnHeadWriteFault(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		scene     int
+		fault     bool
+		wantState gateway.ReaderState
+	}{
+		{"control", 3, false, gateway.StateDisconnected},
+		{"reader_detached", 3, true, gateway.StateDisconnected},
+		{"card_removed", 2, true, gateway.StateEmpty},
+		{"card_changed", 1, true, gateway.StateStandby},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			path := filepath.Join(t.TempDir(), "batch.db")
+			st, err := store.OpenV2(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			h := simdev.NewHarness(st)
+			if err := h.SeedDemoStore(); err != nil {
+				t.Fatal(err)
+			}
+			m := gateway.NewReaderManager(st, h.PCSC, gateway.ReaderManagerOptions{
+				EngineFactory: h.EngineFactory(),
+				ESIM:          h.ESIM,
+				Proxies:       h.Proxies,
+			})
+			defer m.Close()
+			obs := NewObserver(h.PCSC, m, ObserverOptions{})
+			prev, err := h.Backend.ListReaders(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if obs.handleBatch(ctx, nil, prev) != 0 {
+				t.Fatal("initial sync failed")
+			}
+			a, err := m.Snapshot("rdr-demo-01")
+			if err != nil || a.State != gateway.StateReady || a.ICCID != simdev.CardAICCID || !a.Registered {
+				t.Fatalf("fixture state=%s registered=%v: %v", a.State, a.Registered, err)
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if tc.fault {
+				if _, err := db.Exec(`CREATE TRIGGER stage3a_meta BEFORE INSERT ON readers WHEN NEW.usb_path='1-12' BEGIN SELECT RAISE(ABORT,'test metadata write fault'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := h.ApplyScenario(ctx, tc.scene); err != nil {
+				t.Fatal(err)
+			}
+			cur, err := h.Backend.ListReaders(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur = append([]pcsc.RawReader{{Name: "TEST 04 00", USBPath: "1-12", SerialNo: "TEST04", SlotKnown: true}}, cur...)
+			events := pcsc.DiffReaderSnapshots(prev, cur)
+			if len(events) < 2 || events[0].Type != pcsc.WatchReaderAdded {
+				t.Fatal("missing head event")
+			}
+			delay := obs.handleBatch(ctx, prev, cur)
+			if (delay > 0) != tc.fault || obs.Status().NeedsFullSync != tc.fault {
+				t.Fatalf("invalid recovery status: delay=%v status=%+v", delay, obs.Status())
+			}
+			if tc.fault && obs.Status().ConsecutiveFailures != 1 {
+				t.Fatalf("expected exactly 1 failure counted per batch, got %d", obs.Status().ConsecutiveFailures)
+			}
+			b, err := m.Snapshot(a.ReaderID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.OpGen <= a.OpGen || b.ICCID == a.ICCID || b.Registered || b.State != tc.wantState {
+				t.Fatalf("batch did not revoke A immediately: wantState=%s got state=%s registered=%v iccid=%q gen=%d->%d",
+					tc.wantState, b.State, b.Registered, b.ICCID, a.OpGen, b.OpGen)
+			}
+			if tc.fault {
+				if _, err := db.Exec(`DROP TRIGGER stage3a_meta`); err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := h.Backend.ListReaders(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if obs.handleBatch(ctx, cur, fresh) != 0 || obs.Status().FullRecoveryCount != 1 {
+					t.Fatalf("expected single fresh recovery, status=%+v", obs.Status())
+				}
+				after, err := m.Snapshot(a.ReaderID)
+				if err != nil || after.ICCID == a.ICCID || after.Registered || after.State != tc.wantState {
+					t.Fatalf("unexpected post-recovery state=%+v err=%v", after, err)
+				}
+			}
+		})
+	}
 }

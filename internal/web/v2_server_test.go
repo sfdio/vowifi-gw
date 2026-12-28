@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -141,6 +142,28 @@ func TestStage3AValidateV2AuthConfig(t *testing.T) {
 	}
 }
 
+// Pause only the watcher's next observation, never the hardware counters
+// or the manager's synchronous read methods. The initial mock change can
+// otherwise be consumed during the HTTP measurement.
+type measurementWatch struct {
+	*simdev.Backend
+	settled chan struct{}
+	resume  chan struct{}
+}
+
+func (b *measurementWatch) WatchOnce(ctx context.Context, prev []pcsc.RawReader) ([]pcsc.RawReader, error) {
+	if prev != nil && b.settled != nil {
+		close(b.settled)
+		b.settled = nil
+		select {
+		case <-b.resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return b.Backend.WatchOnce(ctx, prev)
+}
+
 func TestStage3AZeroHardwareReadsAndRedaction(t *testing.T) {
 	st, err := store.OpenV2(filepath.Join(t.TempDir(), "v2.db"))
 	if err != nil {
@@ -165,29 +188,30 @@ func TestStage3AZeroHardwareReadsAndRedaction(t *testing.T) {
 	})
 	defer rm.Close()
 	h.BindManager(rm, nil)
-	obs := v2runtime.NewObserver(h.PCSC, rm, v2runtime.ObserverOptions{})
+	settled, resume := make(chan struct{}), make(chan struct{})
+	watch := &measurementWatch{Backend: h.Backend, settled: settled, resume: resume}
+	obs := v2runtime.NewObserver(pcsc.NewWithBackend(watch), rm, v2runtime.ObserverOptions{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	obsDone := make(chan error, 1)
 	go func() { obsDone <- obs.Run(ctx) }()
 
-	// Wait until initial scenario 0 settles.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		snaps := rm.Snapshots()
-		var ready, chip bool
-		for _, s := range snaps {
-			if s.State == gateway.StateReady && s.ICCID == simdev.CardAICCID {
-				ready = true
-			}
-			if s.State == gateway.StateEUICCNoProfile && s.EID == simdev.ChipEID {
-				chip = true
-			}
+	select {
+	case <-settled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("initial observation did not finish")
+	}
+	var ready, chip bool
+	for _, s := range rm.Snapshots() {
+		if s.State == gateway.StateReady && s.ICCID == simdev.CardAICCID {
+			ready = true
 		}
-		if ready && chip {
-			break
+		if s.State == gateway.StateEUICCNoProfile && s.EID == simdev.ChipEID {
+			chip = true
 		}
-		time.Sleep(20 * time.Millisecond)
+	}
+	if !ready || !chip {
+		t.Fatal("initial simulation not ready")
 	}
 
 	srv, err := NewV2Server(V2Config{
@@ -205,7 +229,7 @@ func TestStage3AZeroHardwareReadsAndRedaction(t *testing.T) {
 	client := ts.Client()
 	ck := loginCookie(t, client, ts.URL, "pw")
 
-	// Snapshot hardware counters BEFORE repeated GETs and SSE subscribe.
+	// Measure only the repeated GETs with the watcher paused.
 	before := h.Counters()
 	for i := 0; i < 5; i++ {
 		for _, p := range []string{"/api/v2/health", "/api/v2/readers", "/api/v2/cards", "/api/v2/euiccs"} {
@@ -222,6 +246,8 @@ func TestStage3AZeroHardwareReadsAndRedaction(t *testing.T) {
 	if before != after {
 		t.Fatalf("GET reads must cause zero hardware activity: before=%+v after=%+v", before, after)
 	}
+
+	close(resume)
 
 	// Verify Card A moving to Reader 02 keeps strictly 1 card record and turns eUICC cached.
 	body, _ := json.Marshal(map[string]int{"id": 4})
@@ -571,4 +597,85 @@ func TestStage3AHTTPProvenanceCachedEIDAndNaturalOffline(t *testing.T) {
 			t.Fatalf("natural offline reader must not expose current_card or reverse-inferred last_known: %+v", r)
 		}
 	})
+}
+
+func TestStage3AHealthUnassignedHistoryTotalsAndErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	st, err := store.OpenV2(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv, err := NewV2Server(V2Config{ListenAddr: "127.0.0.1:0", AdminPassword: "test-only"}, st, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{500, 501} {
+		if _, err := db.Exec(`DELETE FROM calls; DELETE FROM messages;`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+INSERT INTO messages(id,card_iccid,direction,peer,body,status,created_at)
+SELECT 'm'||i,CASE WHEN i=1 THEN 'unassigned:legacy' ELSE '8901234567890123456' END,'in','test','x','ok',i FROM n`, n); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO calls(id,card_iccid,call_id,direction,peer,state,started_at)
+SELECT id,card_iccid,id,'in',peer,'ended',created_at FROM messages`); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		srv.handleV2Health(w, httptest.NewRequest(http.MethodGet, "/api/v2/health", nil))
+		var h V2HealthDTO
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &h) != nil {
+			t.Fatalf("rows=%d health status=%d body=%s", n, w.Code, w.Body.String())
+		}
+		if h.UnassignedMessages != 1 || h.UnassignedCalls != 1 {
+			t.Fatalf("rows=%d expected unassigned=1/1, got %d/%d", n, h.UnassignedMessages, h.UnassignedCalls)
+		}
+	}
+
+	// Query error must return explicit HTTP 500 storage_error instead of silently reporting 0.
+	if _, err := db.Exec(`DROP TABLE messages`); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	srv.handleV2Health(w, httptest.NewRequest(http.MethodGet, "/api/v2/health", nil))
+	var errResp struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if w.Code != http.StatusInternalServerError || json.Unmarshal(w.Body.Bytes(), &errResp) != nil || errResp.Error.Code != "storage_error" {
+		t.Fatalf("expected 500 storage_error on broken history table, got status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestStage3ALocalInsecureModeRequiresSimMode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		addr    string
+		simMode bool
+		wantOK  bool
+	}{
+		{"sim_loopback_allowed", "127.0.0.1:0", true, true},
+		{"nonsim_loopback_rejected", "127.0.0.1:0", false, false},
+		{"sim_wildcard_rejected", ":0", true, false},
+		{"sim_non_loopback_rejected", "0.0.0.0:0", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewV2Server(V2Config{
+				ListenAddr:         tc.addr,
+				SimMode:            tc.simMode,
+				AllowInsecureLocal: true,
+			}, nil, nil, nil)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("wantOK=%v got err=%v", tc.wantOK, err)
+			}
+		})
+	}
 }

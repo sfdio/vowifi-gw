@@ -207,6 +207,9 @@ func (o *Observer) handleBatch(ctx context.Context, prev, cur []pcsc.RawReader) 
 		return 0
 	}
 
+	// A storage failure on one reader must not suppress later removal or
+	// swap events for another reader in the same successful sample.
+	var recoveryDelay time.Duration
 	evs := pcsc.DiffReaderSnapshots(prev, cur)
 	for _, ev := range evs {
 		if ctx.Err() != nil {
@@ -214,6 +217,11 @@ func (o *Observer) handleBatch(ctx context.Context, prev, cur []pcsc.RawReader) 
 		}
 		if err := o.mgr.HandleWatchEvent(ctx, ev); err != nil {
 			if IsRecoverableObservationError(err) {
+				// Count one failure per batch.
+				if recoveryDelay > 0 {
+					o.logger.Warn("observer watch commit failed in degraded batch", "event", ev.Type, "error", err)
+					continue
+				}
 				o.mu.Lock()
 				o.needsFullSync = true
 				o.degraded = true
@@ -221,15 +229,18 @@ func (o *Observer) handleBatch(ctx context.Context, prev, cur []pcsc.RawReader) 
 				o.consecutiveFails++
 				attempt := o.consecutiveFails
 				o.mu.Unlock()
-				delay := o.backoff(attempt)
-				o.logger.Warn("observer watch commit failed; scheduling full snapshot recovery", "event", ev.Type, "attempt", attempt, "delay", delay, "error", err)
+				recoveryDelay = o.backoff(attempt)
+				o.logger.Warn("observer watch commit failed; scheduling full snapshot recovery", "event", ev.Type, "attempt", attempt, "delay", recoveryDelay, "error", err)
 				o.notifyStatus()
-				return delay
+				continue
 			}
 			o.logger.Warn("observer watch event returned non-recoverable error; not scheduling recovery", "event", ev.Type, "error", err)
 		}
 	}
 
+	if recoveryDelay > 0 {
+		return recoveryDelay
+	}
 	var clearedDegraded bool
 	o.mu.Lock()
 	if o.degraded && !o.needsFullSync {

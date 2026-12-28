@@ -217,7 +217,7 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if err := web.ValidateV2AuthConfig(cfg.ListenAddr, cfg.AdminPassword, cfg.AllowInsecureLocal); err != nil {
+	if err := web.ValidateV2AuthConfig(cfg.ListenAddr, cfg.AdminPassword, cfg.SimSet && cfg.AllowInsecureLocal); err != nil {
 		return nil, err
 	}
 
@@ -243,6 +243,13 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 		cleanupTemp()
 		return nil, err
 	}
+	// Inspect purpose before OpenV2 can write any schema or start a worker.
+	if !isNew {
+		if err := store.CheckV2Purpose(context.Background(), dbPath, cfg.SimSet); err != nil {
+			cleanupTemp()
+			return nil, err
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
 		cleanupTemp()
 		return nil, fmt.Errorf("create v2 db dir: %w", err)
@@ -267,6 +274,11 @@ func startV2Runtime(cfg startupConfig, logger *slog.Logger) (*v2Runtime, error) 
 	if cfg.SimSet {
 		simH = simdev.NewHarness(st)
 		if isNew {
+			if err := st.MarkSimulationOnly(); err != nil {
+				_ = st.Close()
+				cleanupTemp()
+				return nil, fmt.Errorf("mark simulation database: %w", err)
+			}
 			if err := simH.SeedDemoStore(); err != nil {
 				_ = st.Close()
 				cleanupTemp()
