@@ -817,6 +817,21 @@ func (e *SIPSMSEngine) SyncAndDispatch(ctx context.Context) (int, error) {
 		if firstErr == nil {
 			firstErr = sErr
 		}
+		if sendRes.Unconfirmed {
+			// Keep the pre-send reservation non-replayable. Missing final
+			// response is not evidence of rejection, even on the last attempt or OTP.
+			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "failed", attempts, nowMs, 0, "outcome_unknown", nil, cfg.EnabledAtMs, nowMs); err != nil {
+				return delivered, err
+			}
+			changed = true
+			e.logger.Warn("SIP MESSAGE final response unavailable; automatic replay paused",
+				"extension", d.ExtensionUsername,
+				"card_tail", maskTail(d.CardICCID),
+				"message_id_tail", maskTail(d.MessageID),
+				"attempt", attempts,
+			)
+			continue
+		}
 		if d.SensitiveOTP {
 			if err := e.store.UpdateSIPDeliveryOutcomeChecked(d.MessageID, d.ExtensionID, "expired", attempts, nowMs, sendRes.StatusCode, "otp_delivery_failed_no_retry", nil, cfg.EnabledAtMs, nowMs); err != nil {
 				return delivered, err

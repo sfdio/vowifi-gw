@@ -185,7 +185,7 @@
       return {
         label: '结果未知 · 待核对',
         tone: 'amber',
-        detail: '写回异常，已暂停自动补发（请先核对分机端是否已收到）'
+        detail: '未收到分机确认或结果写回失败，已暂停自动补发。请先核对分机是否收到。'
       };
     }
     switch (String(d.display_state || d.state || '').toLowerCase()) {
@@ -1163,7 +1163,7 @@
     if ((counts.outcome_unknown || 0) > 0) {
       smsPanel.appendChild(el('div', { class: 'alert-box warn', id: 'sip-sms-reconcile-banner' }, [
         el('strong', { text: '存在 ' + counts.outcome_unknown + ' 条结果未知（待核对）投递记录' }),
-        el('span', { text: '外部 SIP 投递与本地 SQLite 写入不构成单一原子事务。为避免重复推送，系统已暂停自动补发，请先在对应分机核对是否已收到，切勿据此盲目重发。' })
+        el('span', { text: '分机可能已收到短信，但网关未收到最终确认或未能保存投递结果。为避免重复推送，系统已暂停自动补发，请先在对应分机核对。' })
       ]));
     }
     if (Array.isArray(smsSt.recent_deliveries) && smsSt.recent_deliveries.length) {

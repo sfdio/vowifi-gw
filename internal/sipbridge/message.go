@@ -57,10 +57,13 @@ type SIPMessageHandler interface {
 // SIPMessageSendResult records the SIP protocol response for an inbound carrier
 // SMS pushed from the gateway to a registered softphone extension.
 type SIPMessageSendResult struct {
-	StatusCode int
-	Reason     string
-	TargetAddr string
-	Replyable  bool
+	// Unconfirmed means a SIP transaction started on the wire but ended
+	// without a final response. The recipient may already have consumed it.
+	Unconfirmed bool
+	StatusCode  int
+	Reason      string
+	TargetAddr  string
+	Replyable   bool
 }
 
 func (s *Server) SetMessageHandler(h SIPMessageHandler) {
@@ -460,14 +463,15 @@ func (s *Server) sendForRegistration(ctx context.Context, extID, expectedUsernam
 		return SIPMessageSendResult{Replyable: replyable, TargetAddr: target.SourceAddr}, err
 	}
 	defer tx.Terminate()
+	unconfirmed := SIPMessageSendResult{Unconfirmed: true, Replyable: replyable, TargetAddr: target.SourceAddr}
 
 	for {
 		select {
 		case <-sendCtx.Done():
-			return SIPMessageSendResult{Replyable: replyable, TargetAddr: target.SourceAddr}, sendCtx.Err()
+			return unconfirmed, sendCtx.Err()
 		case res, ok := <-tx.Responses():
 			if !ok {
-				return SIPMessageSendResult{Replyable: replyable, TargetAddr: target.SourceAddr}, fmt.Errorf("sip: MESSAGE transaction closed without final response")
+				return unconfirmed, fmt.Errorf("sip: MESSAGE transaction closed without final response")
 			}
 			if res == nil || res.StatusCode < 200 {
 				continue
