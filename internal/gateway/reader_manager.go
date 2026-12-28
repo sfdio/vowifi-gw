@@ -171,6 +171,7 @@ type EffectiveConfig struct {
 type StopResult struct {
 	SlotVersion   string `json:"slot_version"`
 	TargetICCID   string `json:"target_iccid,omitempty"`
+	Stopped       bool   `json:"stopped"`
 	Persisted     bool   `json:"persisted"`
 	PolicyVersion int64  `json:"policy_version,omitempty"`
 }
@@ -208,6 +209,7 @@ type ReaderSnapshot struct {
 	MCC               string        `json:"mcc,omitempty"`
 	MNC               string        `json:"mnc,omitempty"`
 	Call              CallStatus    `json:"call"`
+	ActiveSessionID   string        `json:"active_session_id,omitempty"`
 	UpdatedAt         time.Time     `json:"updated_at"`
 }
 
@@ -265,6 +267,13 @@ type ReaderManager struct {
 	closeOnce       sync.Once
 	bgWG            sync.WaitGroup
 	failedObsHook   func(r pcsc.RawReader, ev pcsc.WatchEventType)
+
+	// Independent lock for outgoing SMS client_msg_id deduplication; never
+	// held across obsMu/mu/stateMu/rt.mu or I/O calls.
+	smsMu       sync.Mutex
+	smsInflight map[string]*smsInflightCall
+	smsRecent   map[string]smsCachedOutcome
+	smsOrder    []string
 }
 
 type readerSlot struct {
@@ -399,6 +408,8 @@ func NewReaderManager(st *store.V2Store, pcscSvc *pcsc.Service, opts ReaderManag
 		subs:            make(map[chan ReaderEvent]struct{}),
 		stopSweep:       make(chan struct{}),
 		closeCh:         make(chan struct{}),
+		smsInflight:     make(map[string]*smsInflightCall),
+		smsRecent:       make(map[string]smsCachedOutcome),
 	}
 	if st != nil {
 		m.bgWG.Add(1)
@@ -651,7 +662,11 @@ func (s *readerSlot) snapshotLocked() ReaderSnapshot {
 			snap.LastError = rt.lastError
 		}
 		snap.Call = rt.call
+		snap.ActiveSessionID = rt.activeSessionID
 		rt.mu.RUnlock()
+	}
+	if snap.ActiveSessionID == "" && s.lease == LeaseCall {
+		snap.ActiveSessionID = s.leaseSessionID
 	}
 	return snap
 }
@@ -753,6 +768,31 @@ func (m *ReaderManager) Snapshot(readerID string) (ReaderSnapshot, error) {
 		return ReaderSnapshot{}, err
 	}
 	return s.snapshot(), nil
+}
+
+// ResolveActiveSlotForCard returns the currently verified, ready, non-ambiguous
+// slot hosting iccid and freezes its current slot_version for a single operation.
+func (m *ReaderManager) ResolveActiveSlotForCard(iccid string) (readerID, slotVersion string, ok bool) {
+	target := strings.TrimSpace(iccid)
+	if target == "" || strings.HasPrefix(target, "unassigned:") {
+		return "", "", false
+	}
+	m.mu.RLock()
+	ownerID := m.activeCardOwner[target]
+	s := m.slots[ownerID]
+	m.mu.RUnlock()
+	if s == nil {
+		return "", "", false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if !s.present || s.reader.IdentityAmbiguous || s.state != StateReady || s.runtime == nil {
+		return "", "", false
+	}
+	if !strings.EqualFold(strings.TrimSpace(s.verifiedICCID), target) {
+		return "", "", false
+	}
+	return s.id, s.slotVersionLocked(), true
 }
 
 func selectorForRaw(r pcsc.RawReader) pcsc.Selector {
@@ -2784,6 +2824,7 @@ func (m *ReaderManager) ManualStop(ctx context.Context, readerID string, guard R
 	res := StopResult{
 		SlotVersion:   ver,
 		TargetICCID:   targetICCID,
+		Stopped:       stopErr == nil,
 		Persisted:     persisted,
 		PolicyVersion: newPolicyVer,
 	}
@@ -3509,6 +3550,7 @@ func (rt *readerRuntime) StoreSMS(eventJSON string) error {
 		}
 		part := store.SMSPart{
 			CardICCID:    rt.cardICCID,
+			ReaderID:     rt.readerID,
 			SIM:          strings.TrimSpace(ev.SIMID),
 			MessageID:    ev.MessageID,
 			Sender:       ev.Sender,

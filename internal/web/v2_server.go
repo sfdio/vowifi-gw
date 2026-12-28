@@ -175,9 +175,11 @@ func (s *V2Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/v2/euiccs/{eid}", s.handleV2GetEUICC)
 	api.HandleFunc("GET /api/v2/events", s.handleV2Events)
 
+	s.registerStage3BRoutes(api)
+
 	if s.cfg.SimMode && s.cfg.Sim != nil {
 		api.HandleFunc("GET /api/v2/sim/scenarios", s.handleV2ListScenarios)
-		api.HandleFunc("POST /api/v2/sim/scenario", s.handleV2ApplyScenario)
+		api.Handle("POST /api/v2/sim/scenario", s.requireSameOrigin(http.HandlerFunc(s.handleV2ApplyScenario)))
 	}
 
 	mux.Handle("/api/v2/", s.requireAuth(api))
@@ -185,7 +187,7 @@ func (s *V2Server) Handler() http.Handler {
 	// Any unmounted /api/* route (including V1 /api/lines*, /api/esim/*) returns 404.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{
-			"error": map[string]any{"code": "not_found", "message": "endpoint not available in v2 stage 3A"},
+			"error": map[string]any{"code": "not_found", "message": "endpoint not available in v2"},
 		})
 	})
 

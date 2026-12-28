@@ -114,17 +114,19 @@ var V2SchemaStatements = []string{
 		PRIMARY KEY (eid, iccid)
 	)`,
 	`CREATE TABLE IF NOT EXISTS sip_extensions (
-		id             TEXT PRIMARY KEY,
-		username       TEXT NOT NULL UNIQUE,
-		password       TEXT NOT NULL,
-		bind_type      TEXT NOT NULL CHECK (bind_type IN ('reader', 'card')),
-		reader_id      TEXT NOT NULL DEFAULT '',
-		card_iccid     TEXT NOT NULL DEFAULT '',
-		priority       INTEGER NOT NULL DEFAULT 100,
-		enabled        INTEGER NOT NULL DEFAULT 1,
-		legacy_line_id TEXT NOT NULL DEFAULT '',
-		created_at     INTEGER NOT NULL,
-		updated_at     INTEGER NOT NULL,
+		id                  TEXT PRIMARY KEY,
+		username            TEXT NOT NULL UNIQUE,
+		password            TEXT NOT NULL,
+		bind_type           TEXT NOT NULL CHECK (bind_type IN ('reader', 'card')),
+		reader_id           TEXT NOT NULL DEFAULT '',
+		card_iccid          TEXT NOT NULL DEFAULT '',
+		priority            INTEGER NOT NULL DEFAULT 100,
+		enabled             INTEGER NOT NULL DEFAULT 1,
+		sms_send_enabled    INTEGER NOT NULL DEFAULT 0,
+		sms_receive_enabled INTEGER NOT NULL DEFAULT 0,
+		legacy_line_id      TEXT NOT NULL DEFAULT '',
+		created_at          INTEGER NOT NULL,
+		updated_at          INTEGER NOT NULL,
 		CHECK (
 			(bind_type = 'reader' AND reader_id <> '' AND card_iccid = '') OR
 			(bind_type = 'card'   AND card_iccid <> '' AND reader_id = '')
@@ -403,17 +405,19 @@ type ESIMProfile struct {
 }
 
 type SIPExtension struct {
-	ID           string    `json:"id"`
-	Username     string    `json:"username"`
-	Password     string    `json:"password,omitempty"`
-	BindType     string    `json:"bind_type"` // reader | card
-	ReaderID     string    `json:"reader_id"`
-	CardICCID    string    `json:"card_iccid"`
-	Priority     int       `json:"priority"`
-	Enabled      bool      `json:"enabled"`
-	LegacyLineID string    `json:"legacy_line_id"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID                string    `json:"id"`
+	Username          string    `json:"username"`
+	Password          string    `json:"password,omitempty"`
+	BindType          string    `json:"bind_type"` // reader | card
+	ReaderID          string    `json:"reader_id"`
+	CardICCID         string    `json:"card_iccid"`
+	Priority          int       `json:"priority"`
+	Enabled           bool      `json:"enabled"`
+	SMSSendEnabled    bool      `json:"sms_send_enabled"`
+	SMSReceiveEnabled bool      `json:"sms_receive_enabled"`
+	LegacyLineID      string    `json:"legacy_line_id"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 type MigrationConflict struct {
@@ -489,10 +493,48 @@ func OpenV2(path string) (*V2Store, error) {
 			return nil, fmt.Errorf("store: v2 schema: %w", err)
 		}
 	}
+	if err := ensureSIPExtensionSMSColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: v2 sip_extensions sms columns: %w", err)
+	}
 	now := time.Now().UTC().UnixMilli()
 	_, _ = db.Exec(`INSERT INTO schema_meta (key, value, updated_at) VALUES ('version', ?, ?)
 		ON CONFLICT(key) DO NOTHING`, CurrentV2SchemaVersion, now)
 	return &V2Store{db: db}, nil
+}
+
+func ensureSIPExtensionSMSColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(sip_extensions)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, col := range []string{"sms_send_enabled", "sms_receive_enabled"} {
+		if cols[col] {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE sip_extensions ADD COLUMN ` + col + ` INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *V2Store) Close() error {
@@ -960,6 +1002,9 @@ func validateExtensionTargetTx(tx *sql.Tx, ext SIPExtension) error {
 		if strings.TrimSpace(ext.ReaderID) == "" || strings.TrimSpace(ext.CardICCID) != "" {
 			return ErrInvalidTarget
 		}
+		if ext.SMSSendEnabled || ext.SMSReceiveEnabled {
+			return fmt.Errorf("%w: reader-bound voice extension cannot enable SMS permissions", ErrInvalidTarget)
+		}
 		var one int
 		if err := tx.QueryRow(`SELECT 1 FROM readers WHERE id=?`, ext.ReaderID).Scan(&one); err != nil {
 			return fmt.Errorf("%w: reader %s does not exist", ErrInvalidTarget, ext.ReaderID)
@@ -968,7 +1013,7 @@ func validateExtensionTargetTx(tx *sql.Tx, ext SIPExtension) error {
 		if strings.TrimSpace(ext.CardICCID) == "" || strings.TrimSpace(ext.ReaderID) != "" {
 			return ErrInvalidTarget
 		}
-		if strings.HasPrefix(ext.CardICCID, "unassigned:") && ext.Enabled {
+		if strings.HasPrefix(ext.CardICCID, "unassigned:") && (ext.Enabled || ext.SMSSendEnabled || ext.SMSReceiveEnabled) {
 			return fmt.Errorf("%w: unassigned archive extension must remain disabled", ErrInvalidTarget)
 		}
 		var one int
@@ -1000,10 +1045,10 @@ func (s *V2Store) CreateSIPExtension(ext SIPExtension) (SIPExtension, error) {
 		return SIPExtension{}, err
 	}
 	if _, err := tx.Exec(`INSERT INTO sip_extensions
-		(id, username, password, bind_type, reader_id, card_iccid, priority, enabled, legacy_line_id, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		(id, username, password, bind_type, reader_id, card_iccid, priority, enabled, sms_send_enabled, sms_receive_enabled, legacy_line_id, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		ext.ID, ext.Username, ext.Password, ext.BindType, ext.ReaderID, ext.CardICCID,
-		ext.Priority, boolInt(ext.Enabled), ext.LegacyLineID, ext.CreatedAt.UnixMilli(), ext.UpdatedAt.UnixMilli(),
+		ext.Priority, boolInt(ext.Enabled), boolInt(ext.SMSSendEnabled), boolInt(ext.SMSReceiveEnabled), ext.LegacyLineID, ext.CreatedAt.UnixMilli(), ext.UpdatedAt.UnixMilli(),
 	); err != nil {
 		return SIPExtension{}, err
 	}
@@ -1026,8 +1071,8 @@ func (s *V2Store) UpdateSIPExtension(ext SIPExtension) (SIPExtension, error) {
 	if err := validateExtensionTargetTx(tx, ext); err != nil {
 		return SIPExtension{}, err
 	}
-	res, err := tx.Exec(`UPDATE sip_extensions SET username=?, password=?, bind_type=?, reader_id=?, card_iccid=?, priority=?, enabled=?, updated_at=? WHERE id=?`,
-		ext.Username, ext.Password, ext.BindType, ext.ReaderID, ext.CardICCID, ext.Priority, boolInt(ext.Enabled), ext.UpdatedAt.UnixMilli(), ext.ID,
+	res, err := tx.Exec(`UPDATE sip_extensions SET username=?, password=?, bind_type=?, reader_id=?, card_iccid=?, priority=?, enabled=?, sms_send_enabled=?, sms_receive_enabled=?, updated_at=? WHERE id=?`,
+		ext.Username, ext.Password, ext.BindType, ext.ReaderID, ext.CardICCID, ext.Priority, boolInt(ext.Enabled), boolInt(ext.SMSSendEnabled), boolInt(ext.SMSReceiveEnabled), ext.UpdatedAt.UnixMilli(), ext.ID,
 	)
 	if err != nil {
 		return SIPExtension{}, err
@@ -1440,10 +1485,10 @@ func (s *V2Store) ListESIMProfiles(eid string) ([]ESIMProfile, error) {
 
 func scanSIPExtension(sc interface{ Scan(...any) error }) (SIPExtension, error) {
 	var e SIPExtension
-	var en int
+	var en, smsSend, smsRecv int
 	var cMs, uMs int64
 	err := sc.Scan(&e.ID, &e.Username, &e.Password, &e.BindType, &e.ReaderID, &e.CardICCID,
-		&e.Priority, &en, &e.LegacyLineID, &cMs, &uMs)
+		&e.Priority, &en, &smsSend, &smsRecv, &e.LegacyLineID, &cMs, &uMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SIPExtension{}, ErrNotFound
 	}
@@ -1451,12 +1496,14 @@ func scanSIPExtension(sc interface{ Scan(...any) error }) (SIPExtension, error) 
 		return SIPExtension{}, err
 	}
 	e.Enabled = en != 0
+	e.SMSSendEnabled = smsSend != 0
+	e.SMSReceiveEnabled = smsRecv != 0
 	e.CreatedAt = time.UnixMilli(cMs).UTC()
 	e.UpdatedAt = time.UnixMilli(uMs).UTC()
 	return e, nil
 }
 
-const sipExtSelectCols = `id, username, password, bind_type, reader_id, card_iccid, priority, enabled, legacy_line_id, created_at, updated_at`
+const sipExtSelectCols = `id, username, password, bind_type, reader_id, card_iccid, priority, enabled, sms_send_enabled, sms_receive_enabled, legacy_line_id, created_at, updated_at`
 
 func (s *V2Store) GetSIPExtension(id string) (SIPExtension, error) {
 	row := s.db.QueryRow(`SELECT `+sipExtSelectCols+` FROM sip_extensions WHERE id=?`, strings.TrimSpace(id))
@@ -1697,6 +1744,85 @@ func (s *V2Store) ListMessages(cardICCID string, limit int) ([]V2Message, error)
 	return out, rows.Err()
 }
 
+func (s *V2Store) GetMessageByDedupKey(dedupKey string) (V2Message, error) {
+	dk := strings.TrimSpace(dedupKey)
+	if dk == "" {
+		return V2Message{}, ErrNotFound
+	}
+	m, err := scanV2Message(s.db.QueryRow(`SELECT id, card_iccid, reader_id, legacy_line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at, persisted_at
+		FROM messages WHERE dedup_key=?`, dk))
+	if errors.Is(err, sql.ErrNoRows) {
+		return V2Message{}, ErrNotFound
+	}
+	return m, err
+}
+
+func (s *V2Store) ListMessagesFiltered(cardICCID, scope string, limit int) ([]V2Message, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	const cols = `id, card_iccid, reader_id, legacy_line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at, persisted_at`
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "unassigned":
+		rows, err = s.db.Query(`SELECT `+cols+` FROM messages WHERE card_iccid GLOB 'unassigned:*' ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+	default:
+		if card := strings.TrimSpace(cardICCID); card != "" {
+			if strings.HasPrefix(card, "unassigned:") {
+				return []V2Message{}, nil
+			}
+			rows, err = s.db.Query(`SELECT `+cols+` FROM messages WHERE card_iccid=? ORDER BY created_at DESC, id DESC LIMIT ?`, card, limit)
+		} else {
+			rows, err = s.db.Query(`SELECT `+cols+` FROM messages WHERE card_iccid NOT GLOB 'unassigned:*' ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]V2Message, 0)
+	for rows.Next() {
+		m, err := scanV2Message(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ListInboundMessagesAfter reads persisted, assigned inbound SMS in durable
+// insertion order so downstream adapters never depend solely on lossy events.
+func (s *V2Store) ListInboundMessagesAfter(afterPersistedMs int64, afterID string, limit int) ([]V2Message, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	const cols = `id, card_iccid, reader_id, legacy_line_id, direction, peer, body, status, COALESCE(dedup_key,''), read, incomplete, created_at, persisted_at`
+	rows, err := s.db.Query(`SELECT `+cols+` FROM messages
+		WHERE direction='in'
+		  AND card_iccid NOT GLOB 'unassigned:*'
+		  AND (persisted_at > ? OR (persisted_at = ? AND id > ?))
+		ORDER BY persisted_at ASC, id ASC LIMIT ?`,
+		afterPersistedMs, afterPersistedMs, strings.TrimSpace(afterID), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]V2Message, 0)
+	for rows.Next() {
+		m, err := scanV2Message(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func (s *V2Store) MarkMessagesRead(cardICCID string) error {
 	if card := strings.TrimSpace(cardICCID); card != "" {
 		_, err := s.db.Exec(`UPDATE messages SET read=1 WHERE card_iccid=? AND read=0`, card)
@@ -1783,6 +1909,54 @@ func (s *V2Store) UpsertCall(c V2CallRecord) (V2CallRecord, error) {
 		c.StartedAt.UnixMilli(), ansMs, endMs, c.DurationSec,
 	)
 	return c, err
+}
+
+func (s *V2Store) ListCallsFiltered(cardICCID, scope string, limit int) ([]V2CallRecord, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	const cols = `id, card_iccid, reader_id, legacy_line_id, call_id, direction, peer, state, codec, reason, started_at, answered_at, ended_at, duration_sec`
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "unassigned":
+		rows, err = s.db.Query(`SELECT `+cols+` FROM calls WHERE card_iccid GLOB 'unassigned:*' ORDER BY started_at DESC, id DESC LIMIT ?`, limit)
+	default:
+		if card := strings.TrimSpace(cardICCID); card != "" {
+			if strings.HasPrefix(card, "unassigned:") {
+				return []V2CallRecord{}, nil
+			}
+			rows, err = s.db.Query(`SELECT `+cols+` FROM calls WHERE card_iccid=? ORDER BY started_at DESC, id DESC LIMIT ?`, card, limit)
+		} else {
+			rows, err = s.db.Query(`SELECT `+cols+` FROM calls WHERE card_iccid NOT GLOB 'unassigned:*' ORDER BY started_at DESC, id DESC LIMIT ?`, limit)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]V2CallRecord, 0)
+	for rows.Next() {
+		var c V2CallRecord
+		var startMs int64
+		var ansMs, endMs sql.NullInt64
+		if err := rows.Scan(&c.ID, &c.CardICCID, &c.ReaderID, &c.LegacyLineID, &c.CallID, &c.Direction, &c.Peer, &c.State, &c.Codec, &c.Reason, &startMs, &ansMs, &endMs, &c.DurationSec); err != nil {
+			return nil, err
+		}
+		c.StartedAt = time.UnixMilli(startMs).UTC()
+		if ansMs.Valid {
+			t := time.UnixMilli(ansMs.Int64).UTC()
+			c.AnsweredAt = &t
+		}
+		if endMs.Valid {
+			t := time.UnixMilli(endMs.Int64).UTC()
+			c.EndedAt = &t
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 func (s *V2Store) ListCalls(cardICCID string, limit int) ([]V2CallRecord, error) {

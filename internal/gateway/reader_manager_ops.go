@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/google/uuid"
@@ -490,78 +491,322 @@ func (m *ReaderManager) SendDTMFSession(sessionID, digit string) error {
 	return err
 }
 
-// ErrSMSHistory is a local storage error. A returned status of "sent"
-// means the command already succeeded and must not be retried.
+// ErrSMSHistory is a local storage error. A returned status of "sent" or
+// "accepted"/"delivered" means the command already succeeded and must not be retried.
 var ErrSMSHistory = errors.New("gateway: outgoing SMS history write failed")
+
+// ErrSMSOutcomeUnknown indicates the engine call timed out, disconnected, or
+// reported an uncertain outcome; callers must NOT auto-retry.
+var ErrSMSOutcomeUnknown = errors.New("gateway: outgoing SMS outcome unknown (do not replay)")
+
+type SMSRequest struct {
+	Recipient   string
+	Text        string
+	ClientMsgID string
+}
+
+type SMSSendResult struct {
+	Message          store.V2Message `json:"message"`
+	DeliveryState    string          `json:"delivery_state"` // accepted | delivered | failed | unknown | history_save_failed
+	EngineExecuted   bool            `json:"engine_executed"`
+	HistoryPersisted bool            `json:"history_persisted"`
+	Duplicate        bool            `json:"duplicate,omitempty"`
+}
+
+type smsInflightCall struct {
+	done chan struct{}
+	res  SMSSendResult
+	err  error
+}
+
+type smsCachedOutcome struct {
+	res SMSSendResult
+	err error
+}
+
+const maxSMSRecentEntries = 512
+
+func isUncertainSMSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, ErrSMSOutcomeUnknown) ||
+		errors.Is(err, esim.ErrUncertainOutcome) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "deadline") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "broken pipe") ||
+		strings.Contains(lower, "unknown") ||
+		strings.Contains(lower, "eof")
+}
+
+func deliveryStateForStoredStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "delivered":
+		return "delivered"
+	case "unknown":
+		return "unknown"
+	case "failed":
+		return "failed"
+	default:
+		return "accepted"
+	}
+}
+
+func (m *ReaderManager) beginSMSDedup(ctx context.Context, dedupKey string) (cached *smsCachedOutcome, finish func(SMSSendResult, error), err error) {
+	if dedupKey == "" {
+		return nil, func(SMSSendResult, error) {}, nil
+	}
+	m.smsMu.Lock()
+	if m.smsInflight == nil {
+		m.smsInflight = make(map[string]*smsInflightCall)
+	}
+	if m.smsRecent == nil {
+		m.smsRecent = make(map[string]smsCachedOutcome)
+	}
+	if inf, ok := m.smsInflight[dedupKey]; ok {
+		m.smsMu.Unlock()
+		select {
+		case <-inf.done:
+			res := inf.res
+			res.Duplicate = true
+			res.EngineExecuted = false
+			return &smsCachedOutcome{res: res, err: inf.err}, nil, nil
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	if rec, ok := m.smsRecent[dedupKey]; ok {
+		res := rec.res
+		res.Duplicate = true
+		res.EngineExecuted = false
+		m.smsMu.Unlock()
+		return &smsCachedOutcome{res: res, err: rec.err}, nil, nil
+	}
+	entry := &smsInflightCall{done: make(chan struct{})}
+	m.smsInflight[dedupKey] = entry
+	m.smsMu.Unlock()
+
+	return nil, func(res SMSSendResult, callErr error) {
+		m.smsMu.Lock()
+		entry.res = res
+		entry.err = callErr
+		delete(m.smsInflight, dedupKey)
+		if res.EngineExecuted || res.Duplicate {
+			if _, exists := m.smsRecent[dedupKey]; !exists {
+				m.smsOrder = append(m.smsOrder, dedupKey)
+			}
+			m.smsRecent[dedupKey] = smsCachedOutcome{res: res, err: callErr}
+			for len(m.smsOrder) > maxSMSRecentEntries {
+				oldest := m.smsOrder[0]
+				m.smsOrder = m.smsOrder[1:]
+				delete(m.smsRecent, oldest)
+			}
+		}
+		close(entry.done)
+		m.smsMu.Unlock()
+	}, nil
+}
 
 // SendSMS checks expected ICCID and slot_version both on entry and right before
 // invoking engine.Command("sms") so stale pages never send from a new card.
 func (m *ReaderManager) SendSMS(ctx context.Context, readerID string, guard ReaderTargetGuard, recipient, text string) (store.V2Message, error) {
+	res, err := m.sendSMSCore(ctx, readerID, guard, SMSRequest{
+		Recipient: recipient,
+		Text:      text,
+	}, true)
+	return res.Message, err
+}
+
+// SendSMSEx is the shared Stage 3B SMS entry point for both WebUI and future
+// SIP MESSAGE adapters. It enforces slot_version/ICCID guards, optional
+// client_msg_id idempotency, honest status separation, and history persistence.
+func (m *ReaderManager) SendSMSEx(ctx context.Context, readerID string, guard ReaderTargetGuard, req SMSRequest) (SMSSendResult, error) {
+	return m.sendSMSCore(ctx, readerID, guard, req, false)
+}
+
+func (m *ReaderManager) sendSMSCore(ctx context.Context, readerID string, guard ReaderTargetGuard, req SMSRequest, legacySentStatus bool) (SMSSendResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return store.V2Message{}, err
+		return SMSSendResult{}, err
+	}
+	recipient := strings.TrimSpace(req.Recipient)
+	if recipient == "" {
+		return SMSSendResult{}, errors.New("gateway: SMS recipient is required")
+	}
+	if req.Text == "" {
+		return SMSSendResult{}, errors.New("gateway: SMS text is required")
 	}
 	s, err := m.getSlot(readerID)
 	if err != nil {
-		return store.V2Message{}, err
+		return SMSSendResult{}, err
 	}
 	s.stateMu.Lock()
 	if s.state == StateTeardownPending && s.hwDone != nil {
 		s.stateMu.Unlock()
-		return store.V2Message{}, ErrTeardownPending
+		return SMSSendResult{}, ErrTeardownPending
 	}
 	if err := s.checkGuardLocked(guard); err != nil {
 		s.stateMu.Unlock()
-		return store.V2Message{}, err
+		return SMSSendResult{}, err
 	}
 	if s.lease == LeaseESIM {
 		s.stateMu.Unlock()
-		return store.V2Message{}, ErrSlotBusyESIM
+		return SMSSendResult{}, ErrSlotBusyESIM
 	}
 	rt := s.runtime
 	if !s.present || s.state != StateReady || rt == nil {
 		s.stateMu.Unlock()
-		return store.V2Message{}, ErrNoActiveCard
+		return SMSSendResult{}, ErrNoActiveCard
+	}
+	if rt.cardICCID != s.verifiedICCID {
+		s.stateMu.Unlock()
+		return SMSSendResult{}, ErrTargetConflict
 	}
 	cardICCID := rt.cardICCID
 	eng := rt.engine
 	s.stateMu.Unlock()
 
 	if !rt.isCurrentOwner() {
-		return store.V2Message{}, ErrTargetConflict
+		return SMSSendResult{}, ErrTargetConflict
 	}
-	req, _ := json.Marshal(map[string]any{
-		"action":    "sms",
-		"recipient": strings.TrimSpace(recipient),
-		"text":      text,
-	})
+
+	var dedupKey string
+	if clientID := strings.TrimSpace(req.ClientMsgID); clientID != "" {
+		dedupKey = "out:" + cardICCID + ":" + clientID
+	}
+	cached, finish, dErr := m.beginSMSDedup(ctx, dedupKey)
+	if dErr != nil {
+		return SMSSendResult{}, dErr
+	}
+	if cached != nil {
+		return cached.res, cached.err
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			finish(SMSSendResult{}, errors.New("gateway: SMS submission aborted"))
+		}
+	}()
+
+	if dedupKey != "" && m.store != nil {
+		existing, gErr := m.store.GetMessageByDedupKey(dedupKey)
+		if gErr == nil {
+			res := SMSSendResult{
+				Message:          existing,
+				DeliveryState:    deliveryStateForStoredStatus(existing.Status),
+				EngineExecuted:   false,
+				HistoryPersisted: true,
+				Duplicate:        true,
+			}
+			finished = true
+			finish(res, nil)
+			return res, nil
+		}
+		if !errors.Is(gErr, store.ErrNotFound) {
+			finished = true
+			finish(SMSSendResult{}, gErr)
+			return SMSSendResult{}, gErr
+		}
+	}
+
 	if err := ctx.Err(); err != nil {
-		return store.V2Message{}, err
+		finished = true
+		finish(SMSSendResult{}, err)
+		return SMSSendResult{}, err
 	}
-	_, sendErr := eng.Command(string(req))
-	status := "sent"
+	if !rt.isCurrentOwner() {
+		finished = true
+		finish(SMSSendResult{}, ErrTargetConflict)
+		return SMSSendResult{}, ErrTargetConflict
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"action":    "sms",
+		"recipient": recipient,
+		"text":      req.Text,
+	})
+	respJSON, sendErr := eng.Command(string(payload))
+
+	var parsed struct {
+		Status         string `json:"status"`
+		DeliveryState  string `json:"delivery_state"`
+		Delivered      bool   `json:"delivered"`
+		DeliveryReport bool   `json:"delivery_report"`
+	}
+	if strings.TrimSpace(respJSON) != "" {
+		_ = json.Unmarshal([]byte(respJSON), &parsed)
+	}
+
+	var status, deliveryState string
 	if sendErr != nil {
-		status = "failed"
+		if isUncertainSMSError(sendErr) {
+			status = "unknown"
+			deliveryState = "unknown"
+			sendErr = fmt.Errorf("%w: %v", ErrSMSOutcomeUnknown, sendErr)
+		} else {
+			status = "failed"
+			deliveryState = "failed"
+		}
+	} else if strings.EqualFold(parsed.Status, "unknown") || strings.EqualFold(parsed.DeliveryState, "unknown") {
+		status = "unknown"
+		deliveryState = "unknown"
+		sendErr = ErrSMSOutcomeUnknown
+	} else if parsed.Delivered || parsed.DeliveryReport || strings.EqualFold(parsed.Status, "delivered") || strings.EqualFold(parsed.DeliveryState, "delivered") {
+		status = "delivered"
+		deliveryState = "delivered"
+	} else {
+		deliveryState = "accepted"
+		if legacySentStatus {
+			status = "sent"
+		} else {
+			status = "accepted"
+		}
 	}
+
 	out := store.V2Message{
 		CardICCID: cardICCID,
 		ReaderID:  readerID,
 		Direction: "out",
-		Peer:      strings.TrimSpace(recipient),
-		Body:      text,
+		Peer:      recipient,
+		Body:      req.Text,
 		Status:    status,
+		DedupKey:  dedupKey,
 		Read:      true,
 		CreatedAt: m.now(),
 	}
 	msg, _, saveErr := m.store.SaveMessage(out)
 	if saveErr != nil {
 		historyErr := fmt.Errorf("%w (send status=%s, do not replay): %w", ErrSMSHistory, status, saveErr)
-		return out, errors.Join(sendErr, historyErr)
+		res := SMSSendResult{
+			Message:          out,
+			DeliveryState:    "history_save_failed",
+			EngineExecuted:   true,
+			HistoryPersisted: false,
+		}
+		finalErr := errors.Join(sendErr, historyErr)
+		finished = true
+		finish(res, finalErr)
+		return res, finalErr
 	}
+	res := SMSSendResult{
+		Message:          msg,
+		DeliveryState:    deliveryState,
+		EngineExecuted:   true,
+		HistoryPersisted: true,
+	}
+	finished = true
+	finish(res, sendErr)
 	m.publish(ReaderEvent{Type: "sms", ReaderID: readerID, CardICCID: cardICCID, Payload: msg})
-	return msg, sendErr
+	return res, sendErr
 }
 
 // Exclusive verified eSIM orchestration (atomic LeaseESIM + hwDone + re-probe).

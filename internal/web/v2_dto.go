@@ -19,6 +19,7 @@ type V2CapabilitiesDTO struct {
 
 type V2CallDTO struct {
 	State      string `json:"state"`
+	SessionID  string `json:"session_id,omitempty"`
 	Direction  string `json:"direction,omitempty"`
 	Peer       string `json:"peer,omitempty"`
 	Codec      string `json:"codec,omitempty"`
@@ -76,6 +77,8 @@ type V2ReaderDTO struct {
 	USBPath           string                  `json:"usb_path,omitempty"`
 	SerialNo          string                  `json:"serial_no,omitempty"`
 	SlotNo            int                     `json:"slot_no"`
+	DefaultIMEI       string                  `json:"default_imei,omitempty"`
+	DefaultUserAgent  string                  `json:"default_user_agent,omitempty"`
 	IdentityAmbiguous bool                    `json:"identity_ambiguous,omitempty"`
 	Online            bool                    `json:"online"`
 	State             string                  `json:"state"`
@@ -114,28 +117,34 @@ type V2CardConflictDTO struct {
 }
 
 type V2CardDTO struct {
-	ICCID               string              `json:"iccid"`
-	Name                string              `json:"name,omitempty"`
-	MCC                 string              `json:"mcc,omitempty"`
-	MNC                 string              `json:"mnc,omitempty"`
-	MSISDN              string              `json:"msisdn,omitempty"`
-	SPN                 string              `json:"spn,omitempty"`
-	ProxyMode           string              `json:"proxy_mode"`
-	ProxyID             string              `json:"proxy_id,omitempty"`
-	AutoStart           bool                `json:"auto_start"`
-	HasPIN              bool                `json:"has_pin"`
-	PolicyVersion       int64               `json:"policy_version"`
-	NeedsReview         bool                `json:"needs_review"`
-	FallbackToReaderExt bool                `json:"fallback_to_reader_ext"`
-	ICCIDStatus         string              `json:"iccid_status"` // verified | cached
-	EIDStatus           string              `json:"eid_status"`   // cached | unknown
-	CachedEID           string              `json:"cached_eid,omitempty"`
-	ActiveReaderID      string              `json:"active_reader_id,omitempty"`
-	ActiveReaderName    string              `json:"active_reader_name,omitempty"`
-	ActiveState         string              `json:"active_state,omitempty"`
-	LastReaderID        string              `json:"last_reader_id,omitempty"`
-	LastSeenAt          *time.Time          `json:"last_seen_at,omitempty"`
-	Conflicts           []V2CardConflictDTO `json:"conflicts,omitempty"`
+	ICCID                string              `json:"iccid"`
+	Name                 string              `json:"name,omitempty"`
+	MCC                  string              `json:"mcc,omitempty"`
+	MNC                  string              `json:"mnc,omitempty"`
+	MSISDN               string              `json:"msisdn,omitempty"`
+	SPN                  string              `json:"spn,omitempty"`
+	ProxyMode            string              `json:"proxy_mode"`
+	ProxyID              string              `json:"proxy_id,omitempty"`
+	IMEI                 string              `json:"imei,omitempty"`
+	UserAgent            string              `json:"user_agent,omitempty"`
+	EPDGOverride         string              `json:"epdg_override,omitempty"`
+	APNOverride          string              `json:"apn_override,omitempty"`
+	EPDGSkipCertVerify   bool                `json:"epdg_skip_cert_verify"`
+	CarrierOverridesYAML string              `json:"carrier_overrides_yaml,omitempty"`
+	AutoStart            bool                `json:"auto_start"`
+	HasPIN               bool                `json:"has_pin"`
+	PolicyVersion        int64               `json:"policy_version"`
+	NeedsReview          bool                `json:"needs_review"`
+	FallbackToReaderExt  bool                `json:"fallback_to_reader_ext"`
+	ICCIDStatus          string              `json:"iccid_status"` // verified | cached
+	EIDStatus            string              `json:"eid_status"`   // cached | unknown
+	CachedEID            string              `json:"cached_eid,omitempty"`
+	ActiveReaderID       string              `json:"active_reader_id,omitempty"`
+	ActiveReaderName     string              `json:"active_reader_name,omitempty"`
+	ActiveState          string              `json:"active_state,omitempty"`
+	LastReaderID         string              `json:"last_reader_id,omitempty"`
+	LastSeenAt           *time.Time          `json:"last_seen_at,omitempty"`
+	Conflicts            []V2CardConflictDTO `json:"conflicts,omitempty"`
 }
 
 type V2ESIMProfileDTO struct {
@@ -184,6 +193,57 @@ type V2HealthDTO struct {
 	UnassignedMessages int                       `json:"unassigned_messages"`
 	UnassignedCalls    int                       `json:"unassigned_calls"`
 	GeneratedAt        time.Time                 `json:"generated_at"`
+}
+
+type V2MessageDTO struct {
+	ID          string    `json:"id"`
+	CardICCID   string    `json:"card_iccid"`
+	CardName    string    `json:"card_name,omitempty"`
+	ReaderID    string    `json:"reader_id,omitempty"`
+	ReaderName  string    `json:"reader_name,omitempty"`
+	Direction   string    `json:"direction"`
+	Peer        string    `json:"peer"`
+	Body        string    `json:"body"`
+	Status      string    `json:"status"`
+	DedupKey    string    `json:"dedup_key,omitempty"`
+	Read        bool      `json:"read"`
+	Incomplete  bool      `json:"incomplete,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	PersistedAt time.Time `json:"persisted_at"`
+}
+
+type V2CallRecordDTO struct {
+	ID          string     `json:"id"`
+	CardICCID   string     `json:"card_iccid"`
+	CardName    string     `json:"card_name,omitempty"`
+	ReaderID    string     `json:"reader_id,omitempty"`
+	ReaderName  string     `json:"reader_name,omitempty"`
+	CallID      string     `json:"call_id"`
+	Direction   string     `json:"direction"`
+	Peer        string     `json:"peer"`
+	State       string     `json:"state"`
+	Codec       string     `json:"codec,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+	StartedAt   time.Time  `json:"started_at"`
+	AnsweredAt  *time.Time `json:"answered_at,omitempty"`
+	EndedAt     *time.Time `json:"ended_at,omitempty"`
+	DurationSec int        `json:"duration_sec"`
+}
+
+type V2SIPExtensionDTO struct {
+	ID                string    `json:"id"`
+	Username          string    `json:"username"`
+	HasPassword       bool      `json:"has_password"`
+	BindType          string    `json:"bind_type"`
+	ReaderID          string    `json:"reader_id,omitempty"`
+	ReaderName        string    `json:"reader_name,omitempty"`
+	CardICCID         string    `json:"card_iccid,omitempty"`
+	CardName          string    `json:"card_name,omitempty"`
+	Priority          int       `json:"priority"`
+	Enabled           bool      `json:"enabled"`
+	SMSSendEnabled    bool      `json:"sms_send_enabled"`
+	SMSReceiveEnabled bool      `json:"sms_receive_enabled"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 type v2RefreshHint struct {
@@ -306,6 +366,8 @@ func buildReaderDTOs(
 			dto.USBPath = dbR.USBPath
 			dto.SerialNo = dbR.SerialNo
 			dto.SlotNo = dbR.SlotNo
+			dto.DefaultIMEI = dbR.DefaultIMEI
+			dto.DefaultUserAgent = dbR.DefaultUserAgent
 			dto.IdentityAmbiguous = dbR.IdentityAmbiguous
 			dto.DisplayName = readerDisplayName(dbR.DisplayName, dbR.ReaderName, dbR.USBPath, id)
 			if dbR.LastSeenAt != nil {
@@ -473,6 +535,7 @@ func buildReaderDTOs(
 			ProxyName:      snap.ProxyName,
 			Call: V2CallDTO{
 				State:      callState,
+				SessionID:  snap.ActiveSessionID,
 				Direction:  snap.Call.Direction,
 				Peer:       snap.Call.Peer,
 				Codec:      snap.Call.Codec,
@@ -546,24 +609,30 @@ func buildCardDTOs(
 			continue
 		}
 		dto := V2CardDTO{
-			ICCID:               c.ICCID,
-			Name:                c.Name,
-			MCC:                 c.MCC,
-			MNC:                 c.MNC,
-			MSISDN:              c.MSISDN,
-			SPN:                 c.SPN,
-			ProxyMode:           c.ProxyMode,
-			ProxyID:             c.ProxyID,
-			AutoStart:           c.AutoStart,
-			HasPIN:              strings.TrimSpace(c.PIN) != "",
-			PolicyVersion:       c.PolicyVersion,
-			NeedsReview:         c.NeedsReview,
-			FallbackToReaderExt: c.FallbackToReaderExt,
-			ICCIDStatus:         "cached",
-			EIDStatus:           "unknown",
-			CachedEID:           strings.TrimSpace(c.EID),
-			LastReaderID:        c.LastReaderID,
-			LastSeenAt:          c.LastSeenAt,
+			ICCID:                c.ICCID,
+			Name:                 c.Name,
+			MCC:                  c.MCC,
+			MNC:                  c.MNC,
+			MSISDN:               c.MSISDN,
+			SPN:                  c.SPN,
+			ProxyMode:            c.ProxyMode,
+			ProxyID:              c.ProxyID,
+			IMEI:                 c.IMEI,
+			UserAgent:            c.UserAgent,
+			EPDGOverride:         c.EPDGOverride,
+			APNOverride:          c.APNOverride,
+			EPDGSkipCertVerify:   c.EPDGSkipCertVerify,
+			CarrierOverridesYAML: c.CarrierOverridesYAML,
+			AutoStart:            c.AutoStart,
+			HasPIN:               strings.TrimSpace(c.PIN) != "",
+			PolicyVersion:        c.PolicyVersion,
+			NeedsReview:          c.NeedsReview,
+			FallbackToReaderExt:  c.FallbackToReaderExt,
+			ICCIDStatus:          "cached",
+			EIDStatus:            "unknown",
+			CachedEID:            strings.TrimSpace(c.EID),
+			LastReaderID:         c.LastReaderID,
+			LastSeenAt:           c.LastSeenAt,
 		}
 		if dto.CachedEID != "" {
 			dto.EIDStatus = "cached"

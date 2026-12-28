@@ -392,15 +392,67 @@ func (ProxyResolver) ResolveForCard(card store.SimCard) (string, string, string,
 }
 
 type fakeEngine struct {
+	mu         sync.Mutex
 	host       mobilecore.Host
+	harness    *Harness
 	startCount *atomic.Int64
 	stopCount  *atomic.Int64
 	closed     atomic.Bool
+
+	iccid     string
+	carrier   string
+	epdg      string
+	msisdn    string
+	mcc       string
+	mnc       string
+	callState string
+	callID    string
+	callDir   string
+	callPeer  string
+}
+
+func (e *fakeEngine) emitStatusLocked() {
+	if e.host == nil || e.closed.Load() {
+		return
+	}
+	callObj := map[string]any{
+		"state": e.callState,
+	}
+	if e.callState != "" && e.callState != "idle" {
+		if e.callDir != "" {
+			callObj["direction"] = e.callDir
+		}
+		if e.callPeer != "" {
+			callObj["peer"] = e.callPeer
+		}
+		if e.callID != "" {
+			callObj["call_id"] = e.callID
+		}
+		if e.callState == "active" {
+			callObj["codec"] = "AMR-WB"
+			callObj["media_ready"] = true
+		}
+	}
+	ev, _ := json.Marshal(map[string]any{
+		"type":            "status",
+		"phase":           "ready",
+		"registered":      true,
+		"messaging_ready": true,
+		"call_ready":      true,
+		"carrier":         e.carrier,
+		"epdg":            e.epdg,
+		"msisdn":          e.msisdn,
+		"mcc":             e.mcc,
+		"mnc":             e.mnc,
+		"call":            callObj,
+	})
+	e.host.OnEvent(string(ev))
 }
 
 func (e *fakeEngine) Start(cfgJSON string) error {
 	e.startCount.Add(1)
 	var cfg struct {
+		ICCID  string `json:"iccid"`
 		MCC    string `json:"mcc"`
 		MNC    string `json:"mnc"`
 		MSISDN string `json:"msisdn"`
@@ -416,37 +468,135 @@ func (e *fakeEngine) Start(cfgJSON string) error {
 	if msisdn == "" && cfg.MCC == "310" {
 		msisdn = "+14155550102"
 	}
-	ev, _ := json.Marshal(map[string]any{
-		"type":            "status",
-		"phase":           "ready",
-		"registered":      true,
-		"messaging_ready": true,
-		"call_ready":      true,
-		"carrier":         carrier,
-		"epdg":            epdg,
-		"msisdn":          msisdn,
-		"mcc":             cfg.MCC,
-		"mnc":             cfg.MNC,
-	})
-	if e.host != nil && !e.closed.Load() {
-		e.host.OnEvent(string(ev))
+	e.mu.Lock()
+	e.iccid = strings.TrimSpace(cfg.ICCID)
+	e.carrier = carrier
+	e.epdg = epdg
+	e.msisdn = msisdn
+	e.mcc = cfg.MCC
+	e.mnc = cfg.MNC
+	e.callState = "idle"
+	iccid := e.iccid
+	e.mu.Unlock()
+	if e.harness != nil && iccid != "" {
+		e.harness.registerEngine(iccid, e)
 	}
+	e.mu.Lock()
+	e.emitStatusLocked()
+	e.mu.Unlock()
 	return nil
 }
 
 func (e *fakeEngine) Stop() error {
 	if e.closed.CompareAndSwap(false, true) {
 		e.stopCount.Add(1)
+		e.mu.Lock()
+		iccid := e.iccid
+		e.mu.Unlock()
+		if e.harness != nil && iccid != "" {
+			e.harness.unregisterEngine(iccid, e)
+		}
 	}
 	return nil
 }
 
-func (e *fakeEngine) Command(string) (string, error) { return `{"ok":true}`, nil }
-func (e *fakeEngine) ReadPCM() []byte                { return nil }
-func (e *fakeEngine) WritePCM([]byte) error          { return nil }
-func (e *fakeEngine) Close() error                   { return e.Stop() }
+func (e *fakeEngine) Command(raw string) (string, error) {
+	var req struct {
+		Action    string `json:"action"`
+		Peer      string `json:"peer"`
+		CallID    string `json:"call_id"`
+		Digit     string `json:"digit"`
+		Recipient string `json:"recipient"`
+		Text      string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		return `{"ok":false}`, err
+	}
+	switch req.Action {
+	case "sms":
+		e.mu.Lock()
+		iccid := e.iccid
+		e.mu.Unlock()
+		outcome := "accepted"
+		if e.harness != nil {
+			outcome = e.harness.recordSMSSend(iccid, req.Recipient, req.Text)
+		}
+		switch outcome {
+		case "delivered":
+			return `{"ok":true,"status":"delivered","delivered":true}`, nil
+		case "failed":
+			return "", errors.New("ims 500 rejected")
+		case "unknown":
+			return "", context.DeadlineExceeded
+		default:
+			return `{"ok":true,"status":"accepted"}`, nil
+		}
+	case "dial":
+		if e.harness != nil {
+			e.harness.mu.Lock()
+			e.harness.callSeq++
+			cid := fmt.Sprintf("sim-call-%d", e.harness.callSeq)
+			e.harness.mu.Unlock()
+			e.mu.Lock()
+			e.callState = "active"
+			e.callID = cid
+			e.callDir = "out"
+			e.callPeer = strings.TrimSpace(req.Peer)
+			e.emitStatusLocked()
+			e.mu.Unlock()
+			out, _ := json.Marshal(map[string]any{"ok": true, "call": map[string]any{"state": "active", "call_id": cid}})
+			return string(out), nil
+		}
+		return `{"ok":true}`, nil
+	case "answer":
+		e.mu.Lock()
+		if req.CallID != "" && e.callID != "" && req.CallID != e.callID {
+			e.mu.Unlock()
+			return "", errors.New("simdev: call_id mismatch")
+		}
+		e.callState = "active"
+		cid := e.callID
+		e.emitStatusLocked()
+		e.mu.Unlock()
+		out, _ := json.Marshal(map[string]any{"ok": true, "call": map[string]any{"state": "active", "call_id": cid}})
+		return string(out), nil
+	case "reject", "hangup":
+		e.mu.Lock()
+		if req.CallID != "" && e.callID != "" && req.CallID != e.callID {
+			e.mu.Unlock()
+			return "", errors.New("simdev: call_id mismatch")
+		}
+		e.callState = "ended"
+		e.callID = ""
+		e.emitStatusLocked()
+		e.callState = "idle"
+		e.callDir = ""
+		e.callPeer = ""
+		e.mu.Unlock()
+		return `{"ok":true,"call":{"state":"ended"}}`, nil
+	case "dtmf":
+		e.mu.Lock()
+		if req.CallID != "" && e.callID != "" && req.CallID != e.callID {
+			e.mu.Unlock()
+			return "", errors.New("simdev: call_id mismatch")
+		}
+		e.mu.Unlock()
+		if e.harness != nil {
+			e.harness.mu.Lock()
+			e.harness.dtmfLog = append(e.harness.dtmfLog, req.Digit)
+			e.harness.mu.Unlock()
+		}
+		return `{"ok":true}`, nil
+	default:
+		return `{"ok":true}`, nil
+	}
+}
 
-// Harness bundles the isolated Stage 3A simulation stack.
+func (e *fakeEngine) ReadPCM() []byte       { return nil }
+func (e *fakeEngine) WritePCM([]byte) error { return nil }
+func (e *fakeEngine) Close() error          { return e.Stop() }
+
+// Harness bundles the isolated Stage 3A/3B simulation stack.
 type Harness struct {
 	Backend *Backend
 	PCSC    *pcsc.Service
@@ -457,26 +607,125 @@ type Harness struct {
 	engineStarts atomic.Int64
 	engineStops  atomic.Int64
 
-	mu       sync.Mutex
-	sceneID  int
-	rdr1Cnt  uint16
-	rdr2Cnt  uint16
-	mgr      *gateway.ReaderManager
-	onChange func()
+	mu             sync.Mutex
+	sceneID        int
+	rdr1Cnt        uint16
+	rdr2Cnt        uint16
+	callSeq        int
+	mgr            *gateway.ReaderManager
+	onChange       func()
+	enginesByICCID map[string]*fakeEngine
+	smsSendCount   map[string]int64
+	smsOutcome     string
+	dtmfLog        []string
 }
 
 func NewHarness(st *store.V2Store) *Harness {
 	b := newBackend()
 	h := &Harness{
-		Backend: b,
-		PCSC:    pcsc.NewWithBackend(b),
-		ESIM:    &ESIMExecutor{},
-		Store:   st,
-		rdr1Cnt: 1,
-		rdr2Cnt: 1,
+		Backend:        b,
+		PCSC:           pcsc.NewWithBackend(b),
+		ESIM:           &ESIMExecutor{},
+		Store:          st,
+		rdr1Cnt:        1,
+		rdr2Cnt:        1,
+		enginesByICCID: make(map[string]*fakeEngine),
+		smsSendCount:   make(map[string]int64),
 	}
 	h.applyRaw(0)
 	return h
+}
+
+func (h *Harness) registerEngine(iccid string, e *fakeEngine) {
+	h.mu.Lock()
+	h.enginesByICCID[iccid] = e
+	h.mu.Unlock()
+}
+
+func (h *Harness) unregisterEngine(iccid string, e *fakeEngine) {
+	h.mu.Lock()
+	if h.enginesByICCID[iccid] == e {
+		delete(h.enginesByICCID, iccid)
+	}
+	h.mu.Unlock()
+}
+
+func (h *Harness) recordSMSSend(iccid, _, _ string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.smsSendCount[iccid]++
+	if h.smsOutcome != "" {
+		return h.smsOutcome
+	}
+	return "accepted"
+}
+
+func (h *Harness) SetNextSMSOutcome(mode string) {
+	h.mu.Lock()
+	h.smsOutcome = strings.ToLower(strings.TrimSpace(mode))
+	h.mu.Unlock()
+}
+
+func (h *Harness) SMSSendCount(iccid string) int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.smsSendCount[strings.TrimSpace(iccid)]
+}
+
+func (h *Harness) DTMFLog() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, len(h.dtmfLog))
+	copy(out, h.dtmfLog)
+	return out
+}
+
+func (h *Harness) InjectIncomingSMS(iccid, sender, text, msgID string) error {
+	h.mu.Lock()
+	eng := h.enginesByICCID[strings.TrimSpace(iccid)]
+	h.mu.Unlock()
+	if eng == nil || eng.host == nil {
+		return errors.New("simdev: no active engine for card")
+	}
+	ev, _ := json.Marshal(map[string]any{
+		"type":       "sms",
+		"message_id": msgID,
+		"sender":     sender,
+		"content":    text,
+		"at":         time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	return eng.host.StoreSMS(string(ev))
+}
+
+func (h *Harness) InjectIncomingSMSPart(iccid string, part map[string]any) error {
+	h.mu.Lock()
+	eng := h.enginesByICCID[strings.TrimSpace(iccid)]
+	h.mu.Unlock()
+	if eng == nil || eng.host == nil {
+		return errors.New("simdev: no active engine for card")
+	}
+	raw, err := json.Marshal(part)
+	if err != nil {
+		return err
+	}
+	return eng.host.StoreSMS(string(raw))
+}
+
+func (h *Harness) InjectIncomingCall(iccid, callID, peer string) error {
+	h.mu.Lock()
+	eng := h.enginesByICCID[strings.TrimSpace(iccid)]
+	h.mu.Unlock()
+	if eng == nil {
+		return errors.New("simdev: no active engine for card")
+	}
+	eng.mu.Lock()
+	eng.callState = "incoming"
+	eng.callID = callID
+	eng.callDir = "in"
+	eng.callPeer = peer
+	eng.emitStatusLocked()
+	eng.mu.Unlock()
+	return nil
 }
 
 func (h *Harness) BindManager(mgr *gateway.ReaderManager, onChange func()) {
@@ -490,6 +739,7 @@ func (h *Harness) EngineFactory() gateway.EngineFactory {
 	return func(host mobilecore.Host) gateway.VoWiFiEngine {
 		return &fakeEngine{
 			host:       host,
+			harness:    h,
 			startCount: &h.engineStarts,
 			stopCount:  &h.engineStops,
 		}
@@ -584,6 +834,79 @@ func (h *Harness) SeedDemoStore() error {
 	}); err != nil {
 		return err
 	}
+	// Seed dual-mode demo SIP extensions (card-bound SMS enabled; reader-bound voice-only).
+	exts := []store.SIPExtension{
+		{
+			ID:                "ext-demo-1001",
+			Username:          "1001",
+			Password:          "demo-sip-1001",
+			BindType:          "card",
+			CardICCID:         CardAICCID,
+			Priority:          10,
+			Enabled:           true,
+			SMSSendEnabled:    true,
+			SMSReceiveEnabled: true,
+		},
+		{
+			ID:                "ext-demo-1002",
+			Username:          "1002",
+			Password:          "demo-sip-1002",
+			BindType:          "card",
+			CardICCID:         CardBICCID,
+			Priority:          10,
+			Enabled:           true,
+			SMSSendEnabled:    true,
+			SMSReceiveEnabled: true,
+		},
+		{
+			ID:                "ext-demo-2001",
+			Username:          "2001",
+			Password:          "demo-sip-2001",
+			BindType:          "reader",
+			ReaderID:          "rdr-demo-01",
+			Priority:          100,
+			Enabled:           true,
+			SMSSendEnabled:    false,
+			SMSReceiveEnabled: false,
+		},
+	}
+	for _, ext := range exts {
+		if _, err := h.Store.CreateSIPExtension(ext); err != nil {
+			return err
+		}
+	}
+	// Seed 2 synthetic demo inbound SMS records so SMS Center is immediately verifiable.
+	msgs := []store.V2Message{
+		{
+			ID:        "msg-demo-a1",
+			CardICCID: CardAICCID,
+			ReaderID:  "rdr-demo-01",
+			Direction: "in",
+			Peer:      "+18005550199",
+			Body:      "Welcome to AT&T Wi-Fi Calling demo.",
+			Status:    "received",
+			DedupKey:  "demo:a1",
+			Read:      false,
+			CreatedAt: now.Add(-12 * time.Minute),
+		},
+		{
+			ID:        "msg-demo-b1",
+			CardICCID: CardBICCID,
+			ReaderID:  "rdr-demo-03",
+			Direction: "in",
+			Peer:      "Three",
+			Body:      "Three UK demo message (alphanumeric sender).",
+			Status:    "received",
+			DedupKey:  "demo:b1",
+			Read:      true,
+			CreatedAt: old.Add(-5 * time.Minute),
+		},
+	}
+	for _, m := range msgs {
+		if _, _, err := h.Store.SaveMessage(m); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -676,6 +999,77 @@ func (h *Harness) ApplyScenario(ctx context.Context, sceneID int) error {
 		cb()
 	}
 	return nil
+}
+
+// SetDualCardsBIn01AIn02 mounts Card B in Reader 01 and Card A in Reader 02
+// simultaneously for multi-card isolation and SMS routing tests.
+func (h *Harness) SetDualCardsBIn01AIn02(ctx context.Context) error {
+	h.mu.Lock()
+	mgr := h.mgr
+	h.mu.Unlock()
+	var oldVer2 string
+	if mgr != nil {
+		for _, s := range mgr.Snapshots() {
+			if s.ReaderKey == "usb:1-10#0" {
+				oldVer2 = s.SlotVersion
+			}
+		}
+	}
+	h.mu.Lock()
+	h.rdr1Cnt += 2
+	h.rdr2Cnt += 2
+	rows := []pcsc.RawReader{
+		{
+			Name:         Reader1Name,
+			Index:        0,
+			USBPath:      Reader1USB,
+			SerialNo:     Reader1SN,
+			SlotNo:       0,
+			SlotKnown:    true,
+			CardPresent:  true,
+			EventCounter: h.rdr1Cnt,
+			ATR:          []byte{0x3B, 0xB1},
+		},
+		{
+			Name:         Reader2Name,
+			Index:        1,
+			USBPath:      Reader2USB,
+			SerialNo:     Reader2SN,
+			SlotNo:       0,
+			SlotKnown:    true,
+			CardPresent:  true,
+			EventCounter: h.rdr2Cnt,
+			ATR:          []byte{0x3B, 0xA1},
+		},
+	}
+	cards := map[string]mockCardSpec{
+		Reader1Name: specB,
+		Reader2Name: specA,
+	}
+	h.mu.Unlock()
+
+	h.Backend.set(rows, cards)
+	if mgr == nil {
+		return nil
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		byKey := make(map[string]gateway.ReaderSnapshot)
+		for _, s := range mgr.Snapshots() {
+			byKey[s.ReaderKey] = s
+		}
+		r1 := byKey["usb:1-9#0"]
+		r2 := byKey["usb:1-10#0"]
+		ver2Settled := oldVer2 == "" || r2.SlotVersion != oldVer2
+		if r1.ICCID == CardBICCID && r1.State == gateway.StateReady && r2.ICCID == CardAICCID && r2.State == gateway.StateReady && ver2Settled {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return errors.New("simdev: timed out waiting for dual cards B in 01 and A in 02")
 }
 
 func (h *Harness) waitSettled(ctx context.Context, sceneID int) {

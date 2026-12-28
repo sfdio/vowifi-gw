@@ -95,6 +95,7 @@ func SenderKey(sender, kind string) string {
 type SMSPart struct {
 	LineID       string
 	CardICCID    string
+	ReaderID     string
 	SIM          string
 	MessageID    string
 	Sender       string
@@ -318,7 +319,7 @@ func saveSMSPartWithCol(ctx context.Context, db *sql.DB, ownerCol string, p SMSP
 	}
 	res.Inserted = true
 	if parts := completeSet(append(open, me), me, k.n); parts != nil {
-		m, err := assembleWithCol(ctx, tx, ownerCol, k, parts, now)
+		m, err := assembleWithCol(ctx, tx, ownerCol, k, parts, now, p.ReaderID)
 		if err != nil {
 			return res, err
 		}
@@ -681,7 +682,11 @@ func joinText(run []storedPart) string {
 	return b.String()
 }
 
-func assembleWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey, parts []storedPart, persistedAt time.Time) (*Message, error) {
+func assembleWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey, parts []storedPart, persistedAt time.Time, readerIDs ...string) (*Message, error) {
+	readerID := ""
+	if len(readerIDs) > 0 {
+		readerID = strings.TrimSpace(readerIDs[0])
+	}
 	incomplete := len(parts) < k.n
 	var body strings.Builder
 	if incomplete {
@@ -747,8 +752,8 @@ func assembleWithCol(ctx context.Context, tx *sql.Tx, ownerCol string, k partKey
 			if persistedAt.IsZero() {
 				pMs = time.Now().UTC().UnixMilli()
 			}
-			r, err = tx.ExecContext(ctx, `INSERT INTO messages (id, card_iccid, direction, peer, body, status, dedup_key, read, incomplete, created_at, persisted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (dedup_key) DO NOTHING`,
-				m.ID, m.LineID, m.Direction, m.Peer, m.Body, m.Status, m.DedupKey, boolInt(m.Read), boolInt(m.Incomplete), m.CreatedAt.UnixMilli(), pMs)
+			r, err = tx.ExecContext(ctx, `INSERT INTO messages (id, card_iccid, reader_id, direction, peer, body, status, dedup_key, read, incomplete, created_at, persisted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (dedup_key) DO NOTHING`,
+				m.ID, m.LineID, readerID, m.Direction, m.Peer, m.Body, m.Status, m.DedupKey, boolInt(m.Read), boolInt(m.Incomplete), m.CreatedAt.UnixMilli(), pMs)
 		} else {
 			r, err = tx.ExecContext(ctx, `INSERT INTO messages (id, `+ownerCol+`, direction, peer, body, status, dedup_key, read, incomplete, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (dedup_key) DO NOTHING`,
 				m.ID, m.LineID, m.Direction, m.Peer, m.Body, m.Status, m.DedupKey, boolInt(m.Read), boolInt(m.Incomplete), m.CreatedAt.UnixMilli())

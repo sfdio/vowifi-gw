@@ -36,6 +36,11 @@
     cards: [],
     unassignedCards: 0,
     euiccs: [],
+    messages: [],
+    msgFilter: 'all', // 'all' | 'unassigned' | <iccid>
+    calls: [],
+    callFilter: 'all', // 'all' | 'unassigned'
+    sipExtensions: [],
     scenarios: [],
     currentScenario: 0,
     lastSyncLabel: '—',
@@ -51,7 +56,10 @@
     sseDebounce: null,
     pollTimer: null,
     snackTimer: null,
-    drawerOpenRef: null
+    drawerOpenRef: null,
+    composer: null,
+    policyDraft: null,
+    lastStopNotice: null
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -66,6 +74,10 @@
         else if (k === 'text') node.textContent = String(v);
         else if (k === 'onClick') node.addEventListener('click', v);
         else if (k === 'onInput') node.addEventListener('input', v);
+        else if (k === 'onChange') node.addEventListener('change', v);
+        else if (k === 'onSubmit') node.addEventListener('submit', v);
+        else if (k === 'value') node.value = String(v);
+        else if (k === 'checked') node.checked = Boolean(v);
         else if (v === true) node.setAttribute(k, '');
         else node.setAttribute(k, String(v));
       });
@@ -145,8 +157,26 @@
     return el('div', { class: 'row' }, [dt, dd]);
   }
 
-  function linkButton(label, onClick) {
-    return el('button', { type: 'button', class: 'textbtn', onClick }, [label, I.icon('right')]);
+  function linkButton(label, onClick, extraClass) {
+    return el('button', { type: 'button', class: 'textbtn' + (extraClass ? ' ' + extraClass : ''), onClick }, [label, I.icon('right')]);
+  }
+
+  function genClientMsgID() {
+    if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID();
+    return 'cm-' + Date.now() + '-' + Math.random().toString(16).slice(2, 10);
+  }
+
+  function msgStatusMeta(status) {
+    switch (String(status || '').toLowerCase()) {
+      case 'received': return { label: '已收到', tone: 'blue' };
+      case 'delivered': return { label: '对端已送达', tone: 'green' };
+      case 'accepted': return { label: '已受理（待送达回执）', tone: 'green' };
+      case 'sent': return { label: '已受理', tone: 'green' };
+      case 'unknown': return { label: '结果未知 · 勿重发', tone: 'amber' };
+      case 'failed': return { label: '发送失败', tone: 'red' };
+      case 'history_save_failed': return { label: '历史保存失败 · 勿重发', tone: 'red' };
+      default: return { label: status || '未知', tone: 'gray' };
+    }
   }
 
   function applyTheme(dark) {
@@ -172,7 +202,7 @@
     applyTheme(dark);
   }
 
-  async function apiJSON(url, opts) {
+  async function apiFetch(url, opts) {
     const res = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts));
     if (res.status === 401 && !url.startsWith('/api/auth/')) {
       stopRealtime();
@@ -181,11 +211,19 @@
       throw new Error('auth_required');
     }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const msg = (data && data.error && (data.error.message || data.error)) || ('HTTP ' + res.status);
-      throw new Error(msg);
+    return { status: res.status, ok: res.ok, data };
+  }
+
+  async function apiJSON(url, opts) {
+    const r = await apiFetch(url, opts);
+    if (!r.ok) {
+      const msg = (r.data && r.data.error && (r.data.error.message || r.data.error)) || ('HTTP ' + r.status);
+      const err = new Error(msg);
+      err.status = r.status;
+      err.data = r.data;
+      throw err;
     }
-    return data;
+    return r.data;
   }
 
   function showLogin() {
@@ -318,20 +356,42 @@
     }
     state.inFlight = true;
     const seq = ++state.reqSeq;
-    Promise.all([
+    const reqPage = state.page;
+    const reqMsgFilter = state.msgFilter;
+    const reqCallFilter = state.callFilter;
+    const jobs = [
       apiJSON('/api/v2/health'),
       apiJSON('/api/v2/readers'),
       apiJSON('/api/v2/cards'),
       apiJSON('/api/v2/euiccs')
-    ]).then(([health, readersRes, cardsRes, euiccsRes]) => {
+    ];
+    if (reqPage === 2) {
+      const q = reqMsgFilter === 'unassigned' ? '?scope=unassigned' : (reqMsgFilter !== 'all' ? '?iccid=' + encodeURIComponent(reqMsgFilter) : '');
+      jobs.push(apiJSON('/api/v2/messages' + q));
+    } else if (reqPage === 3) {
+      const cq = reqCallFilter === 'unassigned' ? '?scope=unassigned' : '';
+      jobs.push(apiJSON('/api/v2/calls' + cq));
+      jobs.push(apiJSON('/api/v2/sip/extensions'));
+    }
+    Promise.all(jobs).then((results) => {
       if (seq < state.appliedSeq) return;
       state.appliedSeq = seq;
+      const health = results[0];
+      const readersRes = results[1];
+      const cardsRes = results[2];
+      const euiccsRes = results[3];
       state.health = health;
       state.readers = Array.isArray(readersRes.items) ? readersRes.items : [];
       state.summary = readersRes.summary || state.summary;
       state.cards = Array.isArray(cardsRes.items) ? cardsRes.items : [];
       state.unassignedCards = cardsRes.unassigned_count || 0;
       state.euiccs = Array.isArray(euiccsRes.items) ? euiccsRes.items : [];
+      if (reqPage === 2 && state.page === 2 && reqMsgFilter === state.msgFilter && results[4]) {
+        state.messages = Array.isArray(results[4].items) ? results[4].items : [];
+      } else if (reqPage === 3 && state.page === 3 && reqCallFilter === state.callFilter && results[4] && results[5]) {
+        state.calls = Array.isArray(results[4].items) ? results[4].items : [];
+        state.sipExtensions = Array.isArray(results[5].items) ? results[5].items : [];
+      }
       state.lastSyncLabel = fmtTime(readersRes.generated_at || health.generated_at);
       state.loadError = '';
       recordSessionDiffs(state.readers);
@@ -527,11 +587,20 @@
         linkButton('查看详情', (e) => { e.stopPropagation(); open(); })
       ]);
     }
+    const canSMS = r.online && r.state === 'ready' && r.iccid_status === 'verified' && r.current_card;
+    const rightLinks = el('div', { class: 'link-group' }, [
+      canSMS ? el('button', {
+        type: 'button',
+        class: 'textbtn sms-link',
+        onClick: (e) => { e.stopPropagation(); openSMSComposer(r.reader_id); }
+      }, [I.icon('msg'), '发短信']) : null,
+      linkButton('查看详情', (e) => { e.stopPropagation(); open(); }, 'detail-link')
+    ]);
     return el('article', { class: 'unit ' + r.state, 'data-reader-id': r.reader_id, onClick: open }, [
       readerHeader(r, true),
       renderSlabReader(r),
       readerMetaRows(r),
-      el('div', { class: 'subline' }, [readerFacts(r), linkButton('查看详情', (e) => { e.stopPropagation(); open(); })])
+      el('div', { class: 'subline' }, [readerFacts(r), rightLinks])
     ]);
   }
 
@@ -637,10 +706,20 @@
         el('div', { class: 'banner-body', text: state.health.needs_review_count + ' 张 SIM 卡存在迁移冲突待确认，自动启动已禁用（冲突解决将在 3C 开放）。' })
       ]));
     }
+    if (state.lastStopNotice) {
+      any = true;
+      const n = state.lastStopNotice;
+      wrap.appendChild(el('div', { class: 'banner ' + (n.persisted ? 'warn' : 'err') }, [
+        I.icon('warn'),
+        el('div', { class: 'banner-body', text: n.text }),
+        el('button', { type: 'button', class: 'textbtn', text: '关闭', onClick: () => { state.lastStopNotice = null; render(); } })
+      ]));
+    }
     return any ? wrap : null;
   }
 
   function renderHead() {
+    const h = state.health || {};
     const kicker = el('div', { class: 'kicker' });
     if (state.page === 0) {
       kicker.appendChild(el('span', null, [el('i', { class: 'dot' }), el('b', { text: state.summary.online }), '台在线']));
@@ -650,8 +729,13 @@
       const onlineChips = state.euiccs.filter((x) => x.online).length;
       kicker.appendChild(el('span', null, [el('i', { class: 'dot purple' }), el('b', { text: onlineChips }), '枚芯片在线']));
       kicker.appendChild(el('span', null, [el('i', { class: 'dot gray' }), el('b', { text: state.euiccs.length }), '份芯片档案']));
+    } else if (state.page === 2) {
+      kicker.textContent = '未读短信 ' + (h.unread_sms || 0) + ' 条 · 未归属历史 ' + (h.unassigned_messages || 0) + ' 条';
+    } else if (state.page === 3) {
+      const actCnt = state.readers.filter((r) => r.runtime && r.runtime.call && r.runtime.call.state && r.runtime.call.state !== 'idle').length;
+      kicker.textContent = '活跃通话 ' + actCnt + ' 通 · 未归属话单 ' + (h.unassigned_calls || 0) + ' 条';
     } else {
-      kicker.textContent = '3A 只读预览 · 后续批次接入完整操作';
+      kicker.textContent = '读卡器中心架构 V2 · 代理配置将在 3C 接入';
     }
 
     const actions = el('div', { class: 'right' }, [
@@ -805,45 +889,290 @@
     }
 
     if (state.page === 2) {
-      const readyCards = state.cards.filter((c) => c.active_state === 'ready');
-      return el('div', { class: 'preview' }, [
-        titleRow('msg', '短信中心（3A 只读预览）'),
-        el('section', { class: 'group' }, el('dl', null, [
-          kvRow('当前可用卡片', readyCards.length ? readyCards.map((c) => (c.name || 'SIM 卡') + ' · ' + c.active_reader_name).join('、') : '暂无'),
-          kvRow('未读短信数', String(h.unread_sms || 0)),
-          kvRow('未归属历史（独立只读）', String(h.unassigned_messages || 0) + ' 条')
-        ])),
-        el('p', { class: 'help', text: '阶段 3B 将开放受槽位版本和目标 ICCID 保护的短信发送。迁移未归属历史将在此处独立只读展示，不会推定给当前插入的卡片。' }),
-        readyCards.length ? linkButton('查看 ' + (readyCards[0].name || 'SIM 卡') + ' 档案', () => openCardDrawer(readyCards[0].iccid)) : null
-      ]);
+      return renderSMSCenter();
     }
 
     if (state.page === 3) {
-      const group = el('section', { class: 'group' }, [el('h3', { text: '读卡器状态' })]);
-      const dl = el('dl');
-      state.readers.forEach((r) => {
-        dl.appendChild(kvRow(r.display_name, metaForState(r.state).label + (r.capabilities && r.capabilities.call ? ' · 通话可用' : ' · 不可用')));
-      });
-      group.appendChild(dl);
-      return el('div', { class: 'preview' }, [
-        titleRow('phone', 'SIP 与通话（3A 只读预览）'),
-        el('section', { class: 'group' }, el('dl', null, [
-          kvRow('当前活跃通话', state.readers.filter((r) => r.runtime && r.runtime.call && r.runtime.call.state && r.runtime.call.state !== 'idle').length + ' 通'),
-          kvRow('未归属话单（独立只读）', String(h.unassigned_calls || 0) + ' 条')
-        ])),
-        group,
-        el('p', { class: 'help', text: '阶段 3B/3C 将接入按 session_id 精确控制的会话操作及双模式（读卡器绑定 / 卡片绑定）SIP 分机管理。' })
-      ]);
+      return renderSIPAndCallsPage();
     }
 
     return el('div', { class: 'preview' }, [
-      titleRow('globe', '代理与出口（3A 只读预览）'),
+      titleRow('globe', '代理与出口（只读预览）'),
       el('section', { class: 'group' }, el('dl', null, [
         kvRow('运行环境', h.sim_mode ? '模拟代理出口（不启动真实 sing-box）' : '策略 A（缺出口进入 waiting_proxy）'),
         kvRow('已配置且在线出口', state.readers.filter((r) => r.runtime && r.runtime.proxy_name).map((r) => r.display_name + ' → ' + r.runtime.proxy_name).join('、') || '暂无')
       ])),
       el('p', { class: 'help', text: '阶段 3C 将开放代理节点导入、探活及按国家自动出口映射管理。auto 模式下绝不静默回退直连。' })
     ]);
+  }
+
+  function readyReaders() {
+    return state.readers.filter((r) => r.online && r.state === 'ready' && r.iccid_status === 'verified' && r.current_card);
+  }
+
+  function renderSMSCenter() {
+    const h = state.health || {};
+    const wrap = el('div', { class: 'page-stack' });
+    const ready = readyReaders();
+
+    const pills = el('div', { class: 'filter-pills' });
+    const addPill = (label, val) => {
+      pills.appendChild(el('button', {
+        type: 'button',
+        class: 'filter-pill' + (state.msgFilter === val ? ' on' : ''),
+        text: label,
+        onClick: () => { state.msgFilter = val; scheduleRefresh(); }
+      }));
+    };
+    addPill('全部卡片', 'all');
+    state.cards.forEach((c) => addPill((c.name || 'SIM 卡') + ' · ' + maskTail(c.iccid).replace('•••• ', ''), c.iccid));
+    addPill('未归属历史 (' + (h.unassigned_messages || 0) + ')', 'unassigned');
+
+    const headActions = el('div', { class: 'btn-row' }, [
+      el('button', {
+        type: 'button',
+        class: 'btn sm',
+        disabled: !(h.unread_sms > 0),
+        onClick: async () => {
+          try {
+            const payload = state.msgFilter !== 'all' && state.msgFilter !== 'unassigned' ? { iccid: state.msgFilter } : {};
+            await apiJSON('/api/v2/messages/read', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            snack('已标为已读');
+            scheduleRefresh();
+          } catch (err) {
+            snack('标记失败：' + err.message);
+          }
+        }
+      }, '全部标为已读'),
+      el('button', {
+        type: 'button',
+        class: 'btn primary sm',
+        disabled: ready.length === 0,
+        onClick: () => {
+          if (ready.length === 1) {
+            openSMSComposer(ready[0].reader_id);
+          } else if (ready.length > 1) {
+            openDrawer('选择发信读卡器', ready.map((r) => popRow(
+              r.display_name + ' · ' + (r.current_card.name || 'SIM 卡'),
+              'ICCID ' + maskTail(r.current_card.iccid) + ' · 版本 ' + maskTail(r.slot_version),
+              'msg', false, 'blue',
+              () => openSMSComposer(r.reader_id)
+            )), 'scenes', null);
+          }
+        }
+      }, [I.icon('msg'), '写短信'])
+    ]);
+
+    const panel = el('section', { class: 'card-panel' }, [
+      el('div', { class: 'card-panel-head' }, [
+        el('div', { class: 'flex sec-title-row' }, [toneIcon('msg', 'blue'), el('h2', { text: '短信中心' })]),
+        headActions
+      ]),
+      pills
+    ]);
+
+    if (state.msgFilter === 'unassigned') {
+      panel.appendChild(el('div', { class: 'alert-box warn' }, [
+        el('strong', { text: '未归属历史（只读隔离）' }),
+        el('span', { text: '以下记录无法归属到明确 ICCID，仅供迁移核验，不会投递给任何 Linphone / SIP 分机，也不允许直接回复。' })
+      ]));
+    }
+
+    const list = el('div', { class: 'msg-list' });
+    if (!state.messages.length) {
+      list.appendChild(el('div', { class: 'nodata' }, [
+        I.icon('msg'),
+        el('span', { text: state.msgFilter === 'unassigned' ? '暂无未归属历史短信' : '当前筛选下暂无短信记录' })
+      ]));
+    } else {
+      state.messages.forEach((m) => {
+        const st = msgStatusMeta(m.status);
+        const dirLabel = m.direction === 'out' ? '发给 ' : '来自 ';
+        const peerRow = el('div', { class: 'msg-peer' }, [
+          !m.read && m.direction === 'in' ? el('span', { class: 'msg-unread-dot', 'aria-label': '未读' }) : null,
+          el('span', { text: dirLabel + (m.peer || '未知') }),
+          statusPill(st.label, st.tone),
+          m.incomplete ? statusPill('分片不完整', 'amber') : null
+        ]);
+        const metaParts = [
+          (m.card_name || 'SIM 卡') + (m.card_iccid && !m.card_iccid.startsWith('unassigned:') ? ' (' + maskTail(m.card_iccid) + ')' : ''),
+          m.reader_name ? '槽位 ' + m.reader_name : '槽位未记录',
+          fmtTime(m.created_at)
+        ];
+        list.appendChild(el('article', { class: 'msg-item' }, [
+          el('div', { class: 'msg-head' }, [peerRow]),
+          el('div', { class: 'msg-body', text: m.body }),
+          el('div', { class: 'msg-meta', text: metaParts.join(' · ') })
+        ]));
+      });
+    }
+    panel.appendChild(list);
+    wrap.appendChild(panel);
+    return wrap;
+  }
+
+  function renderCallBox(r) {
+    const call = r.runtime && r.runtime.call;
+    if (!call || !call.state || call.state === 'idle' || call.state === 'ended') return null;
+    const sid = call.session_id || '';
+    const isIncoming = call.state === 'incoming' || call.state === 'ringing';
+    const actCall = async (action, body) => {
+      if (!sid) {
+        snack('当前通话缺少不可变 session_id');
+        return;
+      }
+      try {
+        await apiJSON('/api/v2/calls/' + encodeURIComponent(sid) + '/' + action, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body || {})
+        });
+        snack(action === 'answer' ? '已接听' : (action === 'reject' ? '已拒接' : (action === 'hangup' ? '已挂断' : '已发送 DTMF')));
+        scheduleRefresh();
+      } catch (err) {
+        snack('通话操作失败：' + err.message);
+        scheduleRefresh();
+      }
+    };
+    const btns = el('div', { class: 'btn-row' }, [
+      isIncoming ? el('button', { type: 'button', class: 'btn primary sm', onClick: () => actCall('answer') }, '接听') : null,
+      isIncoming ? el('button', { type: 'button', class: 'btn danger sm', onClick: () => actCall('reject') }, '拒接') : null,
+      el('button', { type: 'button', class: 'btn danger sm', onClick: () => actCall('hangup') }, '挂断')
+    ]);
+    const pad = el('div', { class: 'dtmf-pad' });
+    ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'].forEach((d) => {
+      pad.appendChild(el('button', { type: 'button', class: 'dtmf-btn', text: d, onClick: () => actCall('dtmf', { digit: d }) }));
+    });
+    return el('div', { class: 'call-box' }, [
+      el('div', { class: 'call-box-head' }, [
+        el('strong', { text: (call.direction === 'in' ? '来电 · ' : '去电 · ') + (call.peer || '未知号码') }),
+        statusPill(call.state, call.state === 'active' ? 'green' : 'amber')
+      ]),
+      el('div', { class: 'inline-note', text: '绑定会话 ' + maskTail(sid) + (call.codec ? ' · ' + call.codec : '') }),
+      btns,
+      !isIncoming ? pad : null
+    ]);
+  }
+
+  function renderSIPAndCallsPage() {
+    const h = state.health || {};
+    const wrap = el('div', { class: 'page-stack' });
+    const ready = readyReaders();
+
+    // Active calls + Quick dial
+    const activeBoxes = state.readers.map((r) => {
+      const box = renderCallBox(r);
+      if (!box) return null;
+      return el('div', null, [
+        el('div', { class: 'inline-note', text: r.display_name + (r.current_card ? ' · ' + (r.current_card.name || 'SIM 卡') : '') }),
+        box
+      ]);
+    }).filter(Boolean);
+
+    const callPanel = el('section', { class: 'card-panel' }, [
+      el('div', { class: 'card-panel-head' }, [
+        el('div', { class: 'flex sec-title-row' }, [toneIcon('phone', 'blue'), el('h2', { text: '活跃通话与快捷拨号' })]),
+        el('button', {
+          type: 'button',
+          class: 'btn primary sm',
+          disabled: ready.length === 0,
+          onClick: () => {
+            if (ready.length === 1) openDialDrawer(ready[0].reader_id);
+            else openDrawer('选择拨号读卡器', ready.map((r) => popRow(
+              r.display_name + ' · ' + (r.current_card.name || 'SIM 卡'),
+              'ICCID ' + maskTail(r.current_card.iccid),
+              'phone', false, 'blue', () => openDialDrawer(r.reader_id)
+            )), 'scenes', null);
+          }
+        }, [I.icon('phone'), '发起拨号'])
+      ])
+    ]);
+    if (activeBoxes.length) activeBoxes.forEach((b) => callPanel.appendChild(b));
+    else callPanel.appendChild(el('p', { class: 'inline-note', text: '当前无活跃通话。接听、拒接、挂断和 DTMF 均严格绑定不可变 session_id。' }));
+    wrap.appendChild(callPanel);
+
+    // Dual-mode SIP Extensions
+    const extPanel = el('section', { class: 'card-panel' }, [
+      el('div', { class: 'card-panel-head' }, [
+        el('div', { class: 'flex sec-title-row' }, [toneIcon('chip', 'purple'), el('h2', { text: 'SIP 分机管理（双模式）' })]),
+        el('button', { type: 'button', class: 'btn primary sm', onClick: () => openSIPExtDrawer(null) }, '新增分机')
+      ]),
+      el('p', { class: 'help', text: '按卡片（ICCID）绑定的分机支持随卡换槽并独立开启短信发/收权限；按读卡器绑定的语音分机默认禁用短信权限，避免换卡串号。' })
+    ]);
+    if (!state.sipExtensions.length) {
+      extPanel.appendChild(el('p', { class: 'inline-note', text: '暂无 SIP 分机配置。' }));
+    } else {
+      state.sipExtensions.forEach((ext) => {
+        const targetText = ext.bind_type === 'card'
+          ? ('绑定卡片：' + (ext.card_name || 'SIM 卡') + ' (' + maskTail(ext.card_iccid) + ')')
+          : ('绑定读卡器：' + (ext.reader_name || ext.reader_id));
+        const badges = el('div', { class: 'ext-badges' }, [
+          el('span', { class: 'badge-xs ' + (ext.bind_type === 'card' ? 'blue' : 'gray'), text: ext.bind_type === 'card' ? '卡片绑定' : '读卡器语音' }),
+          ext.bind_type === 'card' && ext.sms_send_enabled ? el('span', { class: 'badge-xs green', text: '允许发短信' }) : null,
+          ext.bind_type === 'card' && ext.sms_receive_enabled ? el('span', { class: 'badge-xs green', text: '允许收短信' }) : null,
+          ext.bind_type === 'reader' ? el('span', { class: 'badge-xs gray', text: '仅语音（禁短信）' }) : null,
+          !ext.enabled ? el('span', { class: 'badge-xs gray', text: '已停用' }) : null
+        ]);
+        extPanel.appendChild(el('div', { class: 'ext-card' }, [
+          el('div', { class: 'ext-info' }, [
+            el('div', { class: 'ext-head' }, [el('strong', { text: '分机 ' + ext.username }), badges]),
+            el('div', { class: 'inline-note', text: targetText + ' · 优先级 ' + ext.priority })
+          ]),
+          el('div', { class: 'btn-row' }, [
+            el('button', { type: 'button', class: 'btn sm', onClick: () => openSIPExtDrawer(ext) }, '编辑'),
+            el('button', {
+              type: 'button',
+              class: 'btn danger sm',
+              onClick: async () => {
+                if (!window.confirm('确定删除分机 ' + ext.username + '？')) return;
+                try {
+                  await apiJSON('/api/v2/sip/extensions/' + encodeURIComponent(ext.id), { method: 'DELETE' });
+                  snack('已删除分机 ' + ext.username);
+                  scheduleRefresh();
+                } catch (err) {
+                  snack('删除失败：' + err.message);
+                }
+              }
+            }, '删除')
+          ])
+        ]));
+      });
+    }
+    wrap.appendChild(extPanel);
+
+    // Call history
+    const pills = el('div', { class: 'filter-pills' }, [
+      el('button', { type: 'button', class: 'filter-pill' + (state.callFilter === 'all' ? ' on' : ''), text: '全部通话', onClick: () => { state.callFilter = 'all'; scheduleRefresh(); } }),
+      el('button', { type: 'button', class: 'filter-pill' + (state.callFilter === 'unassigned' ? ' on' : ''), text: '未归属话单 (' + (h.unassigned_calls || 0) + ')', onClick: () => { state.callFilter = 'unassigned'; scheduleRefresh(); } })
+    ]);
+    const histPanel = el('section', { class: 'card-panel' }, [
+      el('div', { class: 'card-panel-head' }, [el('h2', { text: '通话历史' })]),
+      pills
+    ]);
+    if (!state.calls.length) {
+      histPanel.appendChild(el('p', { class: 'inline-note', text: state.callFilter === 'unassigned' ? '暂无未归属话单。' : '暂无通话记录。' }));
+    } else {
+      const list = el('div', { class: 'msg-list' });
+      state.calls.forEach((c) => {
+        list.appendChild(el('div', { class: 'msg-item' }, [
+          el('div', { class: 'msg-head' }, [
+            el('div', { class: 'msg-peer' }, [
+              el('span', { text: (c.direction === 'in' ? '呼入 ' : '呼出 ') + (c.peer || '未知') }),
+              statusPill(c.state, c.state === 'ended' ? 'gray' : 'green')
+            ]),
+            el('span', { class: 'inline-note', text: c.duration_sec ? (c.duration_sec + 's') : '0s' })
+          ]),
+          el('div', { class: 'msg-meta', text: [c.card_name || 'SIM 卡', c.reader_name || '槽位未记录', fmtTime(c.started_at)].join(' · ') })
+        ]));
+      });
+      histPanel.appendChild(list);
+    }
+    wrap.appendChild(histPanel);
+    return wrap;
   }
 
   function render() {
@@ -862,6 +1191,7 @@
           state.query = '';
           window.scrollTo(0, 0);
           render();
+          if (idx === 2 || idx === 3) scheduleRefresh();
         }
       }));
     });
@@ -908,8 +1238,9 @@
     const ref = state.drawerOpenRef;
     if (!ref) return;
     if (ref.kind === 'reader') openReaderDrawer(ref.id);
-    else if (ref.kind === 'card') openCardDrawer(ref.id);
     else if (ref.kind === 'euicc') openEUICCDrawer(ref.id);
+    else if (ref.kind === 'sms_compose') updateSMSComposerDriftBanner();
+    else if (ref.kind === 'card_edit') updatePolicyConflictHint();
   }
 
   function sectionGroup(title, rows) {
@@ -966,6 +1297,45 @@
       kvRow('设备标识', r.reader_id)
     ]));
 
+    const callBox = renderCallBox(r);
+    if (callBox) nodes.push(callBox);
+
+    if (r.online) {
+      const canCardAction = r.iccid_status === 'verified' && r.current_card && r.slot_version;
+      const isRunning = r.state === 'ready' || r.state === 'starting' || r.state === 'registering' || r.state === 'waiting_proxy';
+      const actionBar = el('div', { class: 'btn-row drawer-actions' }, [
+        canCardAction && r.state === 'ready' ? el('button', {
+          type: 'button', class: 'btn primary sm',
+          onClick: () => openSMSComposer(r.reader_id)
+        }, [I.icon('msg'), '发短信']) : null,
+        canCardAction && r.state === 'ready' ? el('button', {
+          type: 'button', class: 'btn sm',
+          onClick: () => openDialDrawer(r.reader_id)
+        }, [I.icon('phone'), '拨号']) : null,
+        canCardAction && !isRunning ? el('button', {
+          type: 'button', class: 'btn sm',
+          onClick: () => startReaderAction(r)
+        }, '启动') : null,
+        canCardAction && isRunning ? el('button', {
+          type: 'button', class: 'btn danger sm',
+          onClick: () => stopReaderAction(r)
+        }, '停止') : null,
+        el('button', {
+          type: 'button', class: 'btn sm',
+          onClick: async () => {
+            try {
+              await apiJSON('/api/v2/readers/' + encodeURIComponent(r.reader_id) + '/rescan', { method: 'POST' });
+              snack('已触发显式重新识别');
+              scheduleRefresh();
+            } catch (err) {
+              snack('重扫失败：' + err.message);
+            }
+          }
+        }, [I.icon('refresh'), '重新识别'])
+      ]);
+      nodes.push(actionBar);
+    }
+
     if (!r.online) {
       nodes.push(el('p', { class: 'help', text: '离线设备仅展示历史记录，重新连接后会重新识别当前身份。' }));
     } else if (r.eid_status === 'cached') {
@@ -974,27 +1344,564 @@
     openDrawer(r.display_name, nodes, '', { kind: 'reader', id: r.reader_id });
   }
 
+  async function startReaderAction(r) {
+    try {
+      await apiJSON('/api/v2/readers/' + encodeURIComponent(r.reader_id) + '/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'If-Match': r.slot_version },
+        body: JSON.stringify({ slot_version: r.slot_version, expected_iccid: r.current_card.iccid })
+      });
+      snack('已发起启动');
+      scheduleRefresh();
+    } catch (err) {
+      snack('启动失败：' + err.message);
+      scheduleRefresh();
+    }
+  }
+
+  async function stopReaderAction(r) {
+    try {
+      const res = await apiFetch('/api/v2/readers/' + encodeURIComponent(r.reader_id) + '/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'If-Match': r.slot_version },
+        body: JSON.stringify({ slot_version: r.slot_version, expected_iccid: r.current_card.iccid })
+      });
+      if (res.ok) {
+        const stopped = Boolean(res.data.stopped);
+        const persisted = Boolean(res.data.persisted);
+        if (stopped && persisted) {
+          state.lastStopNotice = null;
+          snack('已停止运行，并已保存自动启动=关');
+        } else {
+          state.lastStopNotice = {
+            persisted: false,
+            text: r.display_name + '：运行已停止=' + (stopped ? '是' : '否') + '，策略持久化=' + (persisted ? '成功' : '未保存')
+          };
+          snack('停止完成，但策略保存异常，请查看顶部提醒');
+        }
+      } else if (res.status === 500 && res.data && Object.prototype.hasOwnProperty.call(res.data, 'stopped')) {
+        const stopped = Boolean(res.data.stopped);
+        const persisted = Boolean(res.data.persisted);
+        state.lastStopNotice = {
+          persisted: false,
+          text: r.display_name + '：运行' + (stopped ? '已停止' : '未完全停止') + '，但 auto_start=false 保存失败（' + ((res.data.error && res.data.error.message) || '存储错误') + '）'
+        };
+        snack('运行已停止，但策略未保存');
+      } else {
+        snack('停止失败：' + ((res.data && res.data.error && res.data.error.message) || ('HTTP ' + res.status)));
+      }
+      scheduleRefresh();
+    } catch (err) {
+      snack('停止请求异常：' + err.message);
+    }
+  }
+
+  function composerDriftState(comp) {
+    const cur = state.readers.find((x) => x.reader_id === comp.readerID);
+    if (!cur || !cur.online) return { drifted: true, reason: '原读卡器已断开连接，草稿已保留。禁止自动改用其他设备。', cur: cur || null };
+    if (cur.current_card && cur.iccid_status === 'verified' && cur.current_card.iccid !== comp.expectedICCID) {
+      return {
+        drifted: true,
+        reason: '检测到换卡！原目标 ' + (comp.cardName || 'SIM 卡') + ' (' + maskTail(comp.expectedICCID) + ') 已变为 ' + (cur.current_card.name || '新卡') + ' (' + maskTail(cur.current_card.iccid) + '，当前状态：' + metaForState(cur.state).label + ')。草稿已保留，禁止自动改用新卡发信。',
+        cur
+      };
+    }
+    if (cur.state !== 'ready' || !cur.current_card || cur.iccid_status !== 'verified') {
+      return { drifted: true, reason: '原槽位当前无已就绪 SIM 卡（状态：' + metaForState(cur.state).label + '），草稿已保留。', cur };
+    }
+    if (cur.slot_version !== comp.slotVersion) {
+      return {
+        drifted: true,
+        reason: '槽位版本已变化（可能经历了拔插或重启），草稿已保留。请重新确认目标卡片后再发送。',
+        cur
+      };
+    }
+    return { drifted: false, reason: '', cur };
+  }
+
+  function updateSMSComposerDriftBanner() {
+    const comp = state.composer;
+    const box = $('#sms-drift-slot');
+    if (!comp || !box) return;
+    clear(box);
+    const drift = composerDriftState(comp);
+    if (!drift.drifted) return;
+    const alert = el('div', { class: 'alert-box warn' }, [
+      el('strong', { text: '目标卡片状态已变化，需要重新确认' }),
+      el('span', { text: drift.reason })
+    ]);
+    if (drift.cur && drift.cur.online && drift.cur.state === 'ready' && drift.cur.current_card && drift.cur.iccid_status === 'verified') {
+      alert.appendChild(el('div', { class: 'btn-row' }, [
+        el('button', {
+          type: 'button',
+          class: 'btn sm primary',
+          text: '确认改用当前卡片：' + (drift.cur.current_card.name || 'SIM 卡') + ' (' + maskTail(drift.cur.current_card.iccid) + ')',
+          onClick: () => {
+            comp.expectedICCID = drift.cur.current_card.iccid;
+            comp.cardName = drift.cur.current_card.name || 'SIM 卡';
+            comp.slotVersion = drift.cur.slot_version;
+            comp.clientMsgID = genClientMsgID();
+            comp.outcome = null;
+            renderSMSComposerBody();
+          }
+        })
+      ]));
+    }
+    box.appendChild(alert);
+  }
+
+  function renderSMSComposerBody() {
+    const comp = state.composer;
+    if (!comp) return;
+    const bound = el('div', { class: 'bound-chip' }, [
+      el('div', { class: 'bc-title' }, [
+        el('span', { text: comp.readerName + ' · ' + (comp.cardName || 'SIM 卡') }),
+        statusPill('已绑定', 'blue')
+      ]),
+      el('div', { class: 'bc-sub', text: 'ICCID ' + maskTail(comp.expectedICCID) + ' · 原始槽位版本 ' + maskTail(comp.slotVersion) })
+    ]);
+
+    const driftSlot = el('div', { id: 'sms-drift-slot' });
+    const outcomeSlot = el('div', { id: 'sms-outcome-slot' });
+    if (comp.outcome) {
+      const o = comp.outcome;
+      outcomeSlot.appendChild(el('div', { class: 'alert-box ' + o.tone }, [
+        el('strong', { text: o.title }),
+        el('span', { text: o.detail })
+      ]));
+    }
+
+    const toInput = el('input', {
+      id: 'sms-to',
+      class: 'form-input',
+      type: 'text',
+      placeholder: '例如 +18005550100',
+      value: comp.recipient,
+      onInput: (e) => {
+        comp.recipient = e.target.value;
+        if (comp.submitted) {
+          comp.submitted = false;
+          comp.clientMsgID = genClientMsgID();
+        }
+      }
+    });
+    const textInput = el('textarea', {
+      id: 'sms-body',
+      class: 'form-textarea',
+      placeholder: '输入短信内容（UTF-8）',
+      value: comp.text,
+      onInput: (e) => {
+        comp.text = e.target.value;
+        if (comp.submitted) {
+          comp.submitted = false;
+          comp.clientMsgID = genClientMsgID();
+        }
+      }
+    });
+    const sendBtn = el('button', {
+      id: 'sms-send-btn',
+      type: 'submit',
+      class: 'btn primary',
+      disabled: comp.sending,
+      text: comp.sending ? '发送中...' : '发送短信'
+    });
+
+    const form = el('form', {
+      onSubmit: async (e) => {
+        e.preventDefault();
+        if (comp.sending) return;
+        const recipient = comp.recipient.trim();
+        if (!recipient || !comp.text) {
+          comp.outcome = { tone: 'warn', title: '请填写完整', detail: '收件号码与短信内容均不能为空。' };
+          renderSMSComposerBody();
+          return;
+        }
+        comp.sending = true;
+        comp.submitted = true;
+        sendBtn.disabled = true;
+        sendBtn.textContent = '发送中...';
+        try {
+          const res = await apiFetch('/api/v2/readers/' + encodeURIComponent(comp.readerID) + '/sms', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'If-Match': comp.slotVersion
+            },
+            body: JSON.stringify({
+              slot_version: comp.slotVersion,
+              expected_iccid: comp.expectedICCID,
+              recipient: recipient,
+              text: comp.text,
+              client_msg_id: comp.clientMsgID
+            })
+          });
+          const d = res.data || {};
+          if (res.ok) {
+            const ds = d.delivery_state || 'accepted';
+            const title = ds === 'delivered' ? '对端已送达' : '已受理（尚未收到对端送达回执）';
+            comp.outcome = {
+              tone: 'ok',
+              title: title + (d.duplicate ? ' · 重复提交已去重' : ''),
+              detail: '卡 ' + maskTail(comp.expectedICCID) + ' · 目标 ' + recipient + ' · 消息ID ' + maskTail(d.message && d.message.id)
+            };
+          } else if (res.status === 500 && d.delivery_state === 'history_save_failed') {
+            comp.outcome = {
+              tone: 'err',
+              title: '已提交至引擎，但本地历史保存失败',
+              detail: '系统不会自动重发，以免重复计费。请先核对运营商账单或对端是否收到。'
+            };
+          } else if (res.status === 504 || d.delivery_state === 'unknown') {
+            comp.outcome = {
+              tone: 'warn',
+              title: '发送结果未知（超时或断线）',
+              detail: '系统不会自动重发，避免重复计费。草稿已保留供核对。'
+            };
+          } else if (res.status === 412 || res.status === 409) {
+            comp.outcome = {
+              tone: 'warn',
+              title: '目标槽位已变化，本次发送已拒绝（0 次发送）',
+              detail: ((d.error && d.error.message) || '槽位版本或 ICCID 不匹配') + '。草稿已保留，未自动改用新卡。'
+            };
+            scheduleRefresh();
+          } else {
+            comp.outcome = {
+              tone: 'err',
+              title: '发送失败',
+              detail: (d.error && d.error.message) || ('HTTP ' + res.status)
+            };
+          }
+        } catch (err) {
+          comp.outcome = {
+            tone: 'warn',
+            title: '网络中断，发送结果未知',
+            detail: '系统不会自动重发，请先刷新短信历史确认。'
+          };
+        } finally {
+          comp.sending = false;
+          renderSMSComposerBody();
+          if (state.page === 2) scheduleRefresh();
+        }
+      }
+    }, [
+      el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'sms-to', text: '收件号码' }), toInput]),
+      el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'sms-body', text: '短信正文' }), textInput]),
+      el('div', { class: 'btn-row' }, [
+        sendBtn,
+        el('button', { type: 'button', class: 'btn', text: '取消', onClick: () => $('#drawer').close() })
+      ]),
+      el('p', { class: 'help', text: '发送请求严格携带原始 slot_version 与 expected_iccid。即使后台换卡或错过 SSE，旧表单也绝不会被新卡发送。' })
+    ]);
+
+    openDrawer('发送短信', [bound, driftSlot, outcomeSlot, form], '', { kind: 'sms_compose', id: comp.readerID });
+    updateSMSComposerDriftBanner();
+  }
+
+  function openSMSComposer(readerID) {
+    const r = state.readers.find((x) => x.reader_id === readerID);
+    if (!r || !r.online || !r.current_card || r.state !== 'ready') {
+      snack('当前读卡器未就绪，无法打开短信发送框');
+      return;
+    }
+    state.composer = {
+      readerID: r.reader_id,
+      readerName: r.display_name,
+      cardName: r.current_card.name || 'SIM 卡',
+      expectedICCID: r.current_card.iccid,
+      slotVersion: r.slot_version,
+      recipient: '',
+      text: '',
+      clientMsgID: genClientMsgID(),
+      sending: false,
+      submitted: false,
+      outcome: null
+    };
+    renderSMSComposerBody();
+  }
+
+  function openDialDrawer(readerID) {
+    const r = state.readers.find((x) => x.reader_id === readerID);
+    if (!r || !r.online || !r.current_card || r.state !== 'ready') {
+      snack('当前读卡器未就绪，无法发起拨号');
+      return;
+    }
+    const frozen = { readerID: r.reader_id, readerName: r.display_name, iccid: r.current_card.iccid, cardName: r.current_card.name || 'SIM 卡', slotVersion: r.slot_version };
+    const destInput = el('input', { id: 'dial-dest', class: 'form-input', type: 'text', placeholder: '例如 +18005550100' });
+    const statusBox = el('div');
+    const form = el('form', {
+      onSubmit: async (e) => {
+        e.preventDefault();
+        clear(statusBox);
+        const dest = destInput.value.trim();
+        if (!dest) return;
+        try {
+          const data = await apiJSON('/api/v2/readers/' + encodeURIComponent(frozen.readerID) + '/dial', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'If-Match': frozen.slotVersion },
+            body: JSON.stringify({ slot_version: frozen.slotVersion, expected_iccid: frozen.iccid, destination: dest })
+          });
+          snack('已发起拨号 · 会话 ' + maskTail(data.session_id));
+          $('#drawer').close();
+          scheduleRefresh();
+        } catch (err) {
+          statusBox.appendChild(el('div', { class: 'alert-box err', text: err.message }));
+        }
+      }
+    }, [
+      el('div', { class: 'bound-chip' }, [
+        el('div', { class: 'bc-title', text: frozen.readerName + ' · ' + frozen.cardName }),
+        el('div', { class: 'bc-sub', text: 'ICCID ' + maskTail(frozen.iccid) + ' · 版本 ' + maskTail(frozen.slotVersion) })
+      ]),
+      statusBox,
+      el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'dial-dest', text: '被叫号码' }), destInput]),
+      el('div', { class: 'btn-row' }, [
+        el('button', { type: 'submit', class: 'btn primary', text: '呼叫' }),
+        el('button', { type: 'button', class: 'btn', text: '取消', onClick: () => $('#drawer').close() })
+      ])
+    ]);
+    openDrawer('发起拨号', form, '', { kind: 'dial', id: frozen.readerID });
+  }
+
+  function updatePolicyConflictHint() {
+    const pd = state.policyDraft;
+    const slot = $('#policy-conflict-slot');
+    if (!pd || !slot) return;
+    const cur = state.cards.find((x) => x.iccid === pd.iccid);
+    if (!cur) return;
+    if (cur.policy_version !== pd.expectedPolicyVersion) {
+      clear(slot);
+      slot.appendChild(el('div', { class: 'alert-box warn' }, [
+        el('strong', { text: '检测到策略版本已更新（服务器版本 v' + cur.policy_version + '，草稿基于 v' + pd.expectedPolicyVersion + '）' }),
+        el('span', { text: '已保留你当前的修改草稿，未静默覆盖。请点击“载入最新并重新确认”。' }),
+        el('div', { class: 'btn-row' }, [
+          el('button', { type: 'button', class: 'btn sm primary', text: '载入最新并重新确认', onClick: () => openCardDrawer(pd.iccid) })
+        ])
+      ]));
+    }
+  }
+
   function openCardDrawer(iccid) {
     const c = state.cards.find((x) => x.iccid === iccid);
     if (!c) return;
+    const pd = {
+      iccid: c.iccid,
+      expectedPolicyVersion: c.policy_version || 1,
+      name: c.name || '',
+      autoStart: Boolean(c.auto_start),
+      proxyMode: c.proxy_mode || 'auto',
+      fallbackToReaderExt: Boolean(c.fallback_to_reader_ext),
+      imei: c.imei || '',
+      userAgent: c.user_agent || '',
+      pin: '',
+      clearPIN: false
+    };
+    state.policyDraft = pd;
+
+    const conflictSlot = el('div', { id: 'policy-conflict-slot' });
+    const nameIn = el('input', { id: 'pol-name', class: 'form-input', type: 'text', value: pd.name, onInput: (e) => { pd.name = e.target.value; } });
+    const autoIn = el('input', { id: 'pol-auto', type: 'checkbox', checked: pd.autoStart, onChange: (e) => { pd.autoStart = e.target.checked; } });
+    const fbIn = el('input', { id: 'pol-fb', type: 'checkbox', checked: pd.fallbackToReaderExt, onChange: (e) => { pd.fallbackToReaderExt = e.target.checked; } });
+    const modeSel = el('select', { id: 'pol-proxy', class: 'form-select', onChange: (e) => { pd.proxyMode = e.target.value; } }, [
+      el('option', { value: 'auto', text: 'auto（按国家自动匹配，缺出口等待）' }),
+      el('option', { value: 'direct', text: 'direct（显式直连）' })
+    ]);
+    modeSel.value = pd.proxyMode === 'direct' ? 'direct' : 'auto';
+    const imeiIn = el('input', { id: 'pol-imei', class: 'form-input', type: 'text', placeholder: '留空继承读卡器默认 IMEI', value: pd.imei, onInput: (e) => { pd.imei = e.target.value; } });
+    const uaIn = el('input', { id: 'pol-ua', class: 'form-input', type: 'text', placeholder: '留空继承读卡器默认 User-Agent', value: pd.userAgent, onInput: (e) => { pd.userAgent = e.target.value; } });
+    const pinIn = el('input', { id: 'pol-pin', class: 'form-input', type: 'password', placeholder: c.has_pin ? '已配置（留空不改）' : '可选 PIN', onInput: (e) => { pd.pin = e.target.value; } });
+    const clrPinIn = el('input', { id: 'pol-clrpin', type: 'checkbox', checked: pd.clearPIN, onChange: (e) => { pd.clearPIN = e.target.checked; } });
+
+    const form = el('form', {
+      onSubmit: async (e) => {
+        e.preventDefault();
+        const body = {
+          expected_policy_version: pd.expectedPolicyVersion,
+          name: pd.name,
+          auto_start: pd.autoStart,
+          proxy_mode: pd.proxyMode,
+          fallback_to_reader_ext: pd.fallbackToReaderExt,
+          imei: pd.imei,
+          user_agent: pd.userAgent,
+          clear_pin: pd.clearPIN
+        };
+        if (!pd.clearPIN && pd.pin.trim() !== '') body.pin = pd.pin.trim();
+        const res = await apiFetch('/api/v2/cards/' + encodeURIComponent(c.iccid), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        if (res.ok) {
+          snack('卡片策略已保存（v' + res.data.policy_version + '）');
+          $('#drawer').close();
+          scheduleRefresh();
+        } else if (res.status === 409) {
+          clear(conflictSlot);
+          const latestVer = res.data.current_policy_version;
+          conflictSlot.appendChild(el('div', { class: 'alert-box warn' }, [
+            el('strong', { text: '策略版本冲突（服务器已更新至 v' + latestVer + '）' }),
+            el('span', { text: '已保留你当前的修改草稿，未静默覆盖。请先重新确认后再保存。' }),
+            el('div', { class: 'btn-row' }, [
+              el('button', { type: 'button', class: 'btn sm', text: '载入最新', onClick: () => openCardDrawer(c.iccid) }),
+              el('button', {
+                type: 'button', class: 'btn sm primary', text: '确认覆盖至 v' + latestVer,
+                onClick: () => { pd.expectedPolicyVersion = latestVer; clear(conflictSlot); snack('已更新目标版本为 v' + latestVer + '，请再次点击保存'); }
+              })
+            ])
+          ]));
+        } else {
+          clear(conflictSlot);
+          conflictSlot.appendChild(el('div', { class: 'alert-box err', text: (res.data && res.data.error && res.data.error.message) || ('HTTP ' + res.status) }));
+        }
+      }
+    }, [
+      conflictSlot,
+      el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'pol-name', text: '卡片名称' }), nameIn]),
+      el('div', { class: 'form-row-2' }, [
+        el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'pol-proxy', text: '代理模式' }), modeSel]),
+        el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'pol-pin', text: 'SIM PIN' }), pinIn])
+      ]),
+      el('label', { class: 'form-check' }, [autoIn, '插入此卡时自动启动 VoWiFi']),
+      el('label', { class: 'form-check' }, [fbIn, '无卡绑定分机接听时回落读卡器分机']),
+      c.has_pin ? el('label', { class: 'form-check' }, [clrPinIn, '清除已保存的 SIM PIN']) : null,
+      el('div', { class: 'form-row-2' }, [
+        el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'pol-imei', text: '卡级 IMEI' }), imeiIn]),
+        el('div', { class: 'form-field' }, [el('label', { class: 'form-label', for: 'pol-ua', text: '卡级 User-Agent' }), uaIn])
+      ]),
+      el('div', { class: 'btn-row' }, [
+        el('button', { type: 'submit', class: 'btn primary', text: '保存策略（v' + pd.expectedPolicyVersion + '）' }),
+        el('button', { type: 'button', class: 'btn', text: '取消', onClick: () => $('#drawer').close() })
+      ])
+    ]);
+
     const nodes = [
       renderSlabCardArchive(c),
       sectionGroup('身份信息', [
         kvRow('ICCID', maskTail(c.iccid)),
         kvRow('身份来源', c.active_reader_id ? '当前已核验' : '仅历史缓存'),
         kvRow('当前读卡器', c.active_reader_id ? linkButton(c.active_reader_name || c.active_reader_id, () => openReaderDrawer(c.active_reader_id)) : '无'),
-        c.cached_eid ? kvRow('关联 EID（缓存）', linkButton(maskTail(c.cached_eid) + ' · 未核验芯片', () => openEUICCDrawer(c.cached_eid))) : null
+        c.cached_eid ? kvRow('关联 EID（缓存）', linkButton(maskTail(c.cached_eid) + ' · 未核验芯片', () => openEUICCDrawer(c.cached_eid))) : null,
+        kvRow('策略版本', 'v' + (c.policy_version || 1))
       ]),
-      sectionGroup('卡片策略（3A 只读）', [
-        kvRow('运营商', c.spn || (c.mcc ? 'MCC ' + c.mcc : '未知')),
-        kvRow('自动启动', c.auto_start ? '已开启' : '已关闭'),
-        kvRow('代理模式', c.proxy_mode || 'auto'),
-        kvRow('SIM PIN', c.has_pin ? '已配置（已隐藏）' : '未配置'),
-        kvRow('状态', c.active_reader_id ? metaForState(c.active_state).label : '离线')
-      ]),
-      el('p', { class: 'help', text: '策略和历史跟随 ICCID。更换读卡器槽位后仍使用同一份卡片档案，不会复制给新卡。' })
+      el('section', { class: 'group' }, [el('h3', { text: '卡片策略编辑（CAS 版本保护）' }), form])
     ];
-    openDrawer('SIM 卡片档案', nodes, '', { kind: 'card', id: c.iccid });
+
+    if (!c.active_reader_id) {
+      nodes.push(el('div', { class: 'card-action-divider' }, [
+        el('p', { class: 'inline-note', text: '离线卡片删除默认保留短信/通话历史，并停用关联的卡绑定 SIP 分机。' }),
+        el('div', { class: 'btn-row' }, [
+          el('button', {
+            type: 'button', class: 'btn danger sm', text: '删除离线档案',
+            onClick: async () => {
+              if (!window.confirm('确认删除离线卡片档案？短信与通话历史将被保留，卡绑定分机将停用。')) return;
+              try {
+                await apiJSON('/api/v2/cards/' + encodeURIComponent(c.iccid), { method: 'DELETE' });
+                snack('已删除离线卡片档案（历史已保留）');
+                $('#drawer').close();
+                scheduleRefresh();
+              } catch (err) {
+                snack('删除失败：' + err.message);
+              }
+            }
+          })
+        ])
+      ]));
+    }
+    openDrawer('SIM 卡片档案', nodes, '', { kind: 'card_edit', id: c.iccid });
+  }
+
+  function openSIPExtDrawer(ext) {
+    const isEdit = Boolean(ext);
+    const model = {
+      username: isEdit ? ext.username : '',
+      password: '',
+      bindType: isEdit ? ext.bind_type : 'card',
+      cardICCID: isEdit ? (ext.card_iccid || '') : (state.cards[0] ? state.cards[0].iccid : ''),
+      readerID: isEdit ? (ext.reader_id || '') : (state.readers[0] ? state.readers[0].reader_id : ''),
+      priority: isEdit ? (ext.priority || 100) : 10,
+      enabled: isEdit ? Boolean(ext.enabled) : true,
+      smsSend: isEdit ? Boolean(ext.sms_send_enabled) : false,
+      smsRecv: isEdit ? Boolean(ext.sms_receive_enabled) : false
+    };
+    const errSlot = el('div');
+    const renderForm = () => {
+      const userIn = el('input', { class: 'form-input', type: 'text', value: model.username, disabled: isEdit, placeholder: '例如 1003', onInput: (e) => { model.username = e.target.value; } });
+      const pwdIn = el('input', { class: 'form-input', type: 'password', placeholder: isEdit ? '留空不改密码' : '设置分机密码', onInput: (e) => { model.password = e.target.value; } });
+      const bindSel = el('select', { class: 'form-select', disabled: isEdit, onChange: (e) => { model.bindType = e.target.value; if (model.bindType === 'reader') { model.smsSend = false; model.smsRecv = false; } renderForm(); } }, [
+        el('option', { value: 'card', text: '卡片绑定（ICCID · 支持授权短信）' }),
+        el('option', { value: 'reader', text: '读卡器绑定（仅语音 · 禁短信）' })
+      ]);
+      bindSel.value = model.bindType;
+      const targetField = model.bindType === 'card'
+        ? el('div', { class: 'form-field' }, [
+          el('label', { class: 'form-label', text: '绑定 SIM 卡' }),
+          (() => {
+            const sel = el('select', { class: 'form-select', disabled: isEdit, onChange: (e) => { model.cardICCID = e.target.value; } });
+            state.cards.forEach((c) => sel.appendChild(el('option', { value: c.iccid, text: (c.name || 'SIM 卡') + ' (' + maskTail(c.iccid) + ')' })));
+            sel.value = model.cardICCID;
+            return sel;
+          })()
+        ])
+        : el('div', { class: 'form-field' }, [
+          el('label', { class: 'form-label', text: '绑定读卡器' }),
+          (() => {
+            const sel = el('select', { class: 'form-select', disabled: isEdit, onChange: (e) => { model.readerID = e.target.value; } });
+            state.readers.forEach((r) => sel.appendChild(el('option', { value: r.reader_id, text: r.display_name })));
+            sel.value = model.readerID;
+            return sel;
+          })()
+        ]);
+      const isReader = model.bindType === 'reader';
+      const form = el('form', {
+        onSubmit: async (e) => {
+          e.preventDefault();
+          clear(errSlot);
+          try {
+            if (isEdit) {
+              const payload = { priority: Number(model.priority) || 100, enabled: model.enabled, sms_send_enabled: isReader ? false : model.smsSend, sms_receive_enabled: isReader ? false : model.smsRecv };
+              if (model.password.trim()) payload.password = model.password.trim();
+              await apiJSON('/api/v2/sip/extensions/' + encodeURIComponent(ext.id), {
+                method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+              });
+            } else {
+              await apiJSON('/api/v2/sip/extensions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  username: model.username.trim(),
+                  password: model.password.trim(),
+                  bind_type: model.bindType,
+                  card_iccid: model.bindType === 'card' ? model.cardICCID : '',
+                  reader_id: model.bindType === 'reader' ? model.readerID : '',
+                  priority: Number(model.priority) || 100,
+                  enabled: model.enabled,
+                  sms_send_enabled: isReader ? false : model.smsSend,
+                  sms_receive_enabled: isReader ? false : model.smsRecv
+                })
+              });
+            }
+            snack(isEdit ? '分机已更新' : '分机已创建');
+            $('#drawer').close();
+            scheduleRefresh();
+          } catch (err) {
+            errSlot.appendChild(el('div', { class: 'alert-box err', text: err.message }));
+          }
+        }
+      }, [
+        errSlot,
+        el('div', { class: 'form-field' }, [el('label', { class: 'form-label', text: '分机用户名' }), userIn]),
+        el('div', { class: 'form-field' }, [el('label', { class: 'form-label', text: '密码' }), pwdIn]),
+        el('div', { class: 'form-field' }, [el('label', { class: 'form-label', text: '绑定模式' }), bindSel]),
+        targetField,
+        el('label', { class: 'form-check' }, [el('input', { type: 'checkbox', checked: model.enabled, onChange: (e) => { model.enabled = e.target.checked; } }), '启用该分机']),
+        el('label', { class: 'form-check' + (isReader ? ' disabled' : '') }, [el('input', { type: 'checkbox', checked: model.smsSend, disabled: isReader, onChange: (e) => { model.smsSend = e.target.checked; } }), '允许发送短信（仅卡绑定可用）']),
+        el('label', { class: 'form-check' + (isReader ? ' disabled' : '') }, [el('input', { type: 'checkbox', checked: model.smsRecv, disabled: isReader, onChange: (e) => { model.smsRecv = e.target.checked; } }), '允许接收短信（仅卡绑定可用）']),
+        el('div', { class: 'btn-row' }, [
+          el('button', { type: 'submit', class: 'btn primary', text: isEdit ? '保存分机' : '创建分机' }),
+          el('button', { type: 'button', class: 'btn', text: '取消', onClick: () => $('#drawer').close() })
+        ])
+      ]);
+      openDrawer(isEdit ? ('编辑分机 ' + ext.username) : '新增 SIP 分机', form, '', { kind: 'sip_ext', id: isEdit ? ext.id : 'new' });
+    };
+    renderForm();
   }
 
   function openEUICCDrawer(eid) {
@@ -1052,6 +1959,7 @@
       state.query = '';
       window.scrollTo(0, 0);
       render();
+      if (idx === 2 || idx === 3) scheduleRefresh();
     }));
     openDrawer('功能导航', items, 'scenes', null);
   }
@@ -1115,6 +2023,8 @@
     });
     $('#drawer').addEventListener('close', () => {
       state.drawerOpenRef = null;
+      state.composer = null;
+      state.policyDraft = null;
     });
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && state.authenticated) scheduleRefresh();
